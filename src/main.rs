@@ -143,6 +143,19 @@ fn start(args: Arguments) -> Result<()> {
         )
         .with_writer(std::io::stdout.and(Mutex::new(log)))
         .init();
+    match config::migrate_world_layout(&args.directory, &settings, &properties.level_name) {
+        Ok(Some(path)) => {
+            tracing::info!(path = %path.display(), "Moved the world into the world container")
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return Err(format!(
+                "could not move the world into {}: {error}",
+                settings.world_container
+            )
+            .into());
+        }
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(settings.network_threads)
@@ -237,7 +250,7 @@ async fn run_program(
         tracing::info!(directory=%prepared.directory.display(), reused=prepared.reused, "Game data ready");
     }
     if let Some(source) = args.import_blocks {
-        let destination = args.directory.join(&properties.level_name);
+        let destination = settings.world_path(&args.directory, &properties.level_name);
         let data_directory = args.directory.join(&settings.data_directory);
         let report =
             managed_tasks::blocking(lifecycle, &stop, "import world blocks", move |stop| {

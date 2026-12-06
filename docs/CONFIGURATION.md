@@ -45,11 +45,18 @@ Before running managed Java, Zerqon checks the JRE files against the sizes and S
 | `gamemode` | `creative` | Initial mode for new players: `creative` or `survival`; existing players keep their saved mode |
 | `view-distance` | `4` | Chunk view radius, 1–32 |
 | `network-compression-threshold` | `256` | Compression threshold in bytes; `-1` disables it |
-| `level-name` | `world` | World subdirectory name; path separators are rejected |
+| `level-name` | `world` | Main world directory inside `worlds/`; player data is stored in this world |
 | `level-type` | `normal` in newly created files | `normal` or `flat`; older files without this key retain `flat` |
 | `level-seed` | `0` | Unsigned 64-bit seed, 0–18,446,744,073,709,551,615 |
+| `white-list` | `false` | Allow only players from `whitelist.json` (operators always join); `/whitelist on|off` updates this key |
+| `enforce-whitelist` | `false` | Disconnect players who are not whitelisted when the list changes |
+| `op-permission-level` | `4` | Level 1–4 granted by `/op` |
+| `allow-flight` | `false` | Allow flying in survival; otherwise hovering in the air for 4 seconds disconnects the player |
+| `player-idle-timeout` | `0` | Disconnect players idle for this many minutes; `0` disables it |
 
-The parser accepts `key=value` lines and `#`/`!` comments. Unknown and duplicate keys are rejected. It does not support Java `.properties` escapes or continued lines. Configuration files are limited to 1 MiB.
+Bans, IP bans and the whitelist use the vanilla files `banned-players.json`, `banned-ips.json` and `whitelist.json`; `usercache.json` remembers names of players who joined. Set `online-mode=false` for offline (non-licensed) accounts: names are not verified and UUIDs are derived from the name, as in vanilla.
+
+The parser accepts `key=value` lines and `#`/`!` comments. Keys from vanilla that Zerqon does not use yet are reported once at startup and ignored; duplicate keys are rejected. It does not support Java `.properties` escapes or continued lines. Configuration files are limited to 1 MiB.
 
 `level-type=normal` selects the native Rust terrain generator: hills, mountains, oceans, rivers, climate biomes, caves, ores and trees. It is a custom initial generator; the same seed does not reproduce a vanilla Minecraft world. A normal world keeps its original generator type and seed; changing them is rejected. To create normal terrain alongside an existing flat or imported world, choose a new unused `level-name`. Existing worlds are preserved and are not converted. Keep `normal-generator.json` and `IMPORT_INCOMPLETE` with the world backup; the latter also prevents older builds from extending it with flat chunks.
 
@@ -79,6 +86,8 @@ This file uses TOML. Missing keys use defaults; unknown keys are errors.
 | `java_heap_mib` | `512` | Maximum heap of the Java plugin host, 64–65536 MiB |
 | `java_request_timeout_ms` | `5000` | Time limit for one Java plugin host request, 100–60000 ms |
 | `java_startup_timeout_seconds` | `30` | Java plugin host startup limit, 1–600 seconds |
+| `connection_throttle_ms` | `4000` | Minimum time between logins from one remote IP address; `0` disables it |
+| `world_container` | `worlds` | Directory that holds the world folders (`world`, later `world_nether`, `world_the_end`); a world in the old location is moved here on startup |
 | `auto_download_runtime` | `true` | Download a private Java 25 runtime when needed; custom paths are never replaced |
 | `max_entities` | `128` | Maximum mobs, from 1 to 10,000 |
 | `spawn_mobs` | `true` | Natural passive mob spawning near players |
@@ -135,13 +144,13 @@ An older `playerdata/UUID.zinv` is imported on that player's first login. Its gr
 
 Creative is the default for new players. In Creative, ordinary blocks, logs, dry slabs and stairs can be placed and broken, including stair connections across chunk boundaries. Placement checks the held item, range and entity collisions. `gamemode=survival` enables ordinary inventory actions and personal crafting from items supplied with `/give`; it refuses creative item creation and flight requests. Basic Survival mining and placement are available. Hunger and full loot rules are still being developed. TNT damage, death and respawn work during the player session; health is not saved across reconnects yet. Runtime `/gamemode` changes, fluids, random block ticks and interactive containers are not implemented yet. See [world storage](WORLD_STORAGE.md) before restoring a backup or moving to an older build.
 
-`/tps` reports the recent coordinator tick rate and average measured tick work. The built-in Rust CPU profiler uses `/spark profiler start` and `/spark profiler stop` on Linux. It saves reports in `profiles/`; see [Profiling](PROFILING.md). The append-only `logs/latest.log` is not automatically rotated. `RUST_LOG` selects log verbosity, for example `info` or `zerqon=debug`.
+`/tps` reports the recent coordinator tick rate and average measured tick work. The built-in Rust CPU profiler uses `/spark profiler start` and `/spark profiler stop` on Linux. It saves reports in `profiles/`; see [Profiling](PROFILING.md). On startup the previous `logs/latest.log` is compressed to `logs/YYYY-MM-DD-N.log.gz`; the newest 64 archives are kept. `RUST_LOG` selects log verbosity, for example `info` or `zerqon=debug`.
 
 ## Русский
 
 | Генерация в `server.properties` | Значение | Назначение |
 |---|---|---|
-| `level-name` | `world` | Подкаталог мира; для нового мира укажите ещё не занятое имя |
+| `level-name` | `world` | Папка основного мира внутри `worlds/`; в нём же хранятся данные игроков |
 | `level-type` | `normal` в новых файлах | `normal` или `flat`; отсутствие ключа в старом конфиге сохраняет `flat` |
 | `level-seed` | `0` | Целое число без знака от 0 до 18 446 744 073 709 551 615 |
 

@@ -41,6 +41,7 @@ pub struct Settings {
     pub chunk_cache_capacity: usize,
     pub work_queue_capacity: usize,
     pub data_directory: String,
+    pub world_container: String,
     pub server_brand: String,
     pub plugin_fuel: u64,
     pub plugin_memory_mib: usize,
@@ -78,6 +79,7 @@ impl Default for Settings {
             chunk_cache_capacity: 256,
             work_queue_capacity: 128,
             data_directory: ".cache/vanilla/26.3".into(),
+            world_container: "worlds".into(),
             server_brand: "zerqon".into(),
             plugin_fuel: 1_000_000,
             plugin_memory_mib: 16,
@@ -166,6 +168,11 @@ impl Settings {
         {
             return Err(ConfigError::Invalid(
                 "timeout or plugin fuel outside allowed range".into(),
+            ));
+        }
+        if !valid_directory_name(&self.world_container) {
+            return Err(ConfigError::Invalid(
+                "world_container must be a portable directory name".into(),
             ));
         }
         if self.server_brand.trim().is_empty()
@@ -523,6 +530,32 @@ pub fn initialize(directory: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
+impl Settings {
+    pub fn world_path(&self, directory: &Path, level: &str) -> std::path::PathBuf {
+        directory.join(&self.world_container).join(level)
+    }
+}
+
+pub fn migrate_world_layout(
+    directory: &Path,
+    settings: &Settings,
+    level: &str,
+) -> io::Result<Option<std::path::PathBuf>> {
+    let legacy = directory.join(level);
+    let target = settings.world_path(directory, level);
+    let is_world = ["chunks.redb", "storage-format.json", "world.lock"]
+        .iter()
+        .any(|marker| legacy.join(marker).is_file());
+    if !is_world || target.exists() {
+        return Ok(None);
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&legacy, &target)?;
+    Ok(Some(target))
+}
+
 pub fn set_property(path: &Path, key: &str, value: &str) -> Result<(), ConfigError> {
     let text = read_config(path)?;
     let mut found = false;
@@ -824,6 +857,35 @@ mod tests {
             Properties::parse("online-mode=true\nunknown=value\ndifficulty=hard\n").unwrap();
         assert_eq!(parsed.unknown_keys, ["unknown", "difficulty"]);
         assert!(Properties::parse("").unwrap().unknown_keys.is_empty());
+    }
+
+    #[test]
+    fn legacy_world_moves_into_the_world_container_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = Settings::default();
+        assert!(
+            migrate_world_layout(directory.path(), &settings, "world")
+                .unwrap()
+                .is_none()
+        );
+        std::fs::create_dir(directory.path().join("world")).unwrap();
+        std::fs::write(directory.path().join("world/chunks.redb"), b"data").unwrap();
+        let moved = migrate_world_layout(directory.path(), &settings, "world")
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved, directory.path().join("worlds/world"));
+        assert!(moved.join("chunks.redb").is_file());
+        assert!(!directory.path().join("world").exists());
+        assert!(
+            migrate_world_layout(directory.path(), &settings, "world")
+                .unwrap()
+                .is_none()
+        );
+        let invalid = Settings {
+            world_container: "../escape".into(),
+            ..Settings::default()
+        };
+        assert!(invalid.validate().is_err());
     }
 
     #[test]

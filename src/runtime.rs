@@ -448,7 +448,7 @@ impl State {
             Arc::clone(&entity_ids),
         );
         let world = if let Some(data) = &data {
-            let path = directory.join(&properties.level_name);
+            let path = settings.world_path(directory, &properties.level_name);
             tracing::info!(level = %properties.level_name, generator = properties.level_type.as_str(), seed = properties.level_seed, "Opening world");
             let normal = properties.level_type == crate::config::LevelType::Normal;
             let seed = properties.level_seed;
@@ -519,7 +519,9 @@ impl State {
             (Some(world), Some(data), Some(blocks)) => Some(
                 Mobs::open(
                     MobConfig {
-                        path: directory.join(&properties.level_name).join("entities.zqe"),
+                        path: settings
+                            .world_path(directory, &properties.level_name)
+                            .join("entities.zqe"),
                         capacity: settings.max_entities,
                         natural_spawning: settings.spawn_mobs,
                         visibility_radius: f64::from(properties.view_distance) * 16.0,

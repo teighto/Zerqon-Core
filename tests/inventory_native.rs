@@ -906,7 +906,7 @@ fn saved_inventory(directory: &Path, uuid: Uuid) -> SavedInventory {
 }
 
 fn saved_inventory_in_mode(directory: &Path, uuid: Uuid, mode: &str) -> SavedInventory {
-    let world = WorldStore::open(directory.join("world")).unwrap();
+    let world = WorldStore::open(directory.join("worlds/world")).unwrap();
     let snapshot = world
         .snapshot_domain(&[], &[PlayerKey::new(uuid)], &[])
         .unwrap();
@@ -1004,7 +1004,7 @@ async fn native_inventory_creative_clicks_give_swap_drop_and_restart() {
         assert!(
             !directory
                 .path()
-                .join("world/playerdata")
+                .join("worlds/world/playerdata")
                 .join(format!("{uuid}.zinv"))
                 .exists(),
             "fresh player created a second inventory authority"
@@ -1012,7 +1012,7 @@ async fn native_inventory_creative_clicks_give_swap_drop_and_restart() {
         assert!(
             !directory
                 .path()
-                .join("world/playerdata")
+                .join("worlds/world/playerdata")
                 .join(format!("{}.zinv", Uuid::from_bytes([0x55; 16])))
                 .exists()
         );
@@ -1023,7 +1023,7 @@ async fn native_inventory_creative_clicks_give_swap_drop_and_restart() {
         assert_eq!(saved.inventory["selected"], 1);
         assert_eq!(saved.inventory["slots"][37]["item"], "minecraft:stone");
         assert_eq!(saved.inventory["slots"][37]["count"], 25);
-        let world = WorldStore::open(directory.path().join("world")).unwrap();
+        let world = WorldStore::open(directory.path().join("worlds/world")).unwrap();
         let forged = world
             .snapshot_domain(&[], &[PlayerKey::new(Uuid::from_bytes([0x55; 16]))], &[])
             .unwrap();
@@ -1278,7 +1278,7 @@ async fn native_crafting_overflow_creates_durable_items_and_closes_without_loss(
         let saved = saved_inventory(directory.path(), uuid);
         assert_eq!(saved_count(&saved, "minecraft:oak_planks"), 64);
         assert_eq!(saved_count(&saved, "minecraft:stone"), 2240);
-        let world = WorldStore::open(directory.path().join("world")).unwrap();
+        let world = WorldStore::open(directory.path().join("worlds/world")).unwrap();
         let rows = world.scan_drops(None, 64).unwrap();
         let mut contents = BTreeMap::<String, i64>::new();
         for row in rows {
@@ -1510,7 +1510,7 @@ async fn native_survival_policy_blocks_forged_privileges_and_unfinished_digs_but
         assert_eq!(saved_count(&saved, "minecraft:oak_log"), 1);
         assert_eq!(saved_count(&saved, "minecraft:stone"), 0);
         saved_inventory_in_mode(directory.path(), observer_uuid, "survival");
-        let world = WorldStore::open(directory.path().join("world")).unwrap();
+        let world = WorldStore::open(directory.path().join("worlds/world")).unwrap();
         let chunks = world
             .snapshot_domain(&[ChunkKey::new(0, 0)], &[], &[])
             .unwrap();
@@ -1710,7 +1710,7 @@ async fn native_editor_selection_fill_replace_and_tnt_survive_restart() {
     }
 
     fn assert_air(directory: &Path, air: u32) {
-        let store = WorldStore::open(directory.join("world")).unwrap();
+        let store = WorldStore::open(directory.join("worlds/world")).unwrap();
         for x in -2i32..=1 {
             for z in -2i32..=1 {
                 let chunk = store
@@ -1861,7 +1861,7 @@ async fn native_tnt_falls_damages_entities_and_allows_survival_respawn() {
     }
 
     fn assert_pig_absent(directory: &Path, uuid: Uuid) {
-        let bytes = std::fs::read(directory.join("world/entities.zqe")).unwrap();
+        let bytes = std::fs::read(directory.join("worlds/world/entities.zqe")).unwrap();
         assert_eq!(&bytes[..8], b"ZQENTITY");
         let length = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
         assert_eq!(bytes.len(), 46 + length);
@@ -2332,7 +2332,7 @@ async fn native_flint_ignites_targeted_tnt_in_both_hands_and_saves_survival_wear
             .expect("flint durability was not persisted");
         assert_eq!(saved_damage["value"], serde_json::json!({"type":"damage","value":2}));
         {
-            let world = WorldStore::open(directory.path().join("world")).unwrap();
+            let world = WorldStore::open(directory.path().join("worlds/world")).unwrap();
             for [x,y,z] in [[2i32,64,0], [-2,64,0], [-3,64,0]] {
                 assert_eq!(world.load(x.div_euclid(16),z.div_euclid(16)).unwrap().unwrap().get_block(x.rem_euclid(16) as u8,y,z.rem_euclid(16) as u8), Some(air as u32));
             }
@@ -2465,7 +2465,7 @@ async fn playable_survival_mining_placement_feeding_and_zombie_attack() {
         drop(client);
         server.stop().await;
         drop(server);
-        let world = WorldStore::open(directory.path().join("world")).unwrap();
+        let world = WorldStore::open(directory.path().join("worlds/world")).unwrap();
         assert!(
             world
                 .load(0, 0)
@@ -2578,7 +2578,7 @@ async fn animals_breed_and_keep_baby_age_and_food_after_restart() {
         drop(client);
         server.stop().await;
         drop(server);
-        let saved = std::fs::read(directory.path().join("world/entities.zqe")).unwrap();
+        let saved = std::fs::read(directory.path().join("worlds/world/entities.zqe")).unwrap();
         let snapshot: zerqon_entities::Snapshot = serde_json::from_slice(&saved[46..]).unwrap();
         assert_eq!(snapshot.schema, 2);
         assert_eq!(snapshot.entities.len(), 3);
@@ -2604,7 +2604,7 @@ async fn animals_breed_and_keep_baby_age_and_food_after_restart() {
         server.command("tps");
         drop(client);
         server.stop().await;
-        let saved = std::fs::read(directory.path().join("world/entities.zqe")).unwrap();
+        let saved = std::fs::read(directory.path().join("worlds/world/entities.zqe")).unwrap();
         let snapshot: zerqon_entities::Snapshot = serde_json::from_slice(&saved[46..]).unwrap();
         assert_eq!(snapshot.entities.len(), 3);
         assert!(
@@ -2669,7 +2669,7 @@ async fn normal_world_building_interaction_and_real_item_pickup_persist() {
         client.chat_containing("TPS").await;
     }
     fn live_drops(directory: &Path) -> Vec<zerqon_world::DropSnapshot> {
-        let store = WorldStore::open(directory.join("world")).unwrap();
+        let store = WorldStore::open(directory.join("worlds/world")).unwrap();
         let mut cursor = None;
         let mut live = Vec::new();
         loop {
@@ -2765,7 +2765,7 @@ async fn normal_world_building_interaction_and_real_item_pickup_persist() {
         loop {let (id,body)=collector.read().await;collector.inspect(id,&body).await;if real_count(&collector.snapshot,cobble)==67{break;}}
         drop(collector);server.stop().await;drop(server);
         assert!(live_drops(directory.path()).is_empty(),"picked overflow returned after stop");
-        let world=WorldStore::open(directory.path().join("world")).unwrap();assert_eq!(world.load(dirt[0].div_euclid(16),dirt[2].div_euclid(16)).unwrap().unwrap().get_block(dirt[0].rem_euclid(16) as u8,y,dirt[2].rem_euclid(16) as u8),Some(block_id("minecraft:dirt") as u32));
+        let world=WorldStore::open(directory.path().join("worlds/world")).unwrap();assert_eq!(world.load(dirt[0].div_euclid(16),dirt[2].div_euclid(16)).unwrap().unwrap().get_block(dirt[0].rem_euclid(16) as u8,y,dirt[2].rem_euclid(16) as u8),Some(block_id("minecraft:dirt") as u32));
     }).await.expect("normal building and item ownership scenario timed out");
 }
 #[tokio::test]
@@ -2887,7 +2887,7 @@ async fn playable_workbench_shared_storage_break_and_restart() {
         server.player_left("Menus").await;
         server.stop().await;
         {
-            let store = WorldStore::open(directory.path().join("world")).unwrap();
+            let store = WorldStore::open(directory.path().join("worlds/world")).unwrap();
             let chunk = store.load(0, 0).unwrap().unwrap();
             let payload: serde_json::Value =
                 serde_json::from_slice(chunk.block_entity(2, 64, 2).unwrap()).unwrap();
@@ -3046,7 +3046,7 @@ async fn furnaces_smelt_in_closed_menus_and_resume_after_restart() {
         drop(client);
         drop(server);
         {
-            let store = WorldStore::open(directory.path().join("world")).unwrap();
+            let store = WorldStore::open(directory.path().join("worlds/world")).unwrap();
             let chunk = store.load(0, 0).unwrap().unwrap();
             let saved: serde_json::Value =
                 serde_json::from_slice(chunk.block_entity(2, 64, 0).unwrap()).unwrap();
@@ -3080,7 +3080,7 @@ async fn furnaces_smelt_in_closed_menus_and_resume_after_restart() {
         drop(client);
         server.player_left("Smelter").await;
         server.stop().await;
-        let store = WorldStore::open(directory.path().join("world")).unwrap();
+        let store = WorldStore::open(directory.path().join("worlds/world")).unwrap();
         let saved = store
             .snapshot_domain(&[], &[PlayerKey::new(uuid)], &[])
             .unwrap();
@@ -3328,7 +3328,7 @@ async fn world_clock_beds_weather_and_respawn() {
         server.player_left("Neighbor").await;
         server.stop().await;
         {
-            let store = WorldStore::open(dir.path().join("world")).unwrap();
+            let store = WorldStore::open(dir.path().join("worlds/world")).unwrap();
             let key = PlayerKey::new(uuid);
             let read = store.snapshot_domain(&[], &[key], &[]).unwrap();
             let mut record: serde_json::Value =

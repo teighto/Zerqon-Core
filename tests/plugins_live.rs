@@ -676,7 +676,7 @@ async fn truncated_signed_commands_cannot_modify_the_world() {
     drop(client);
     drop(guest);
     server.stop().await;
-    let store = zerqon_world::WorldStore::open(directory.path().join("world")).unwrap();
+    let store = zerqon_world::WorldStore::open(directory.path().join("worlds/world")).unwrap();
     assert_eq!(
         store
             .load(0, 0)
@@ -913,7 +913,7 @@ async fn creative_block_placement_uses_the_held_item_and_reaches_the_client() {
     client.reply("tps", "TPS").await;
     drop(client);
     server.stop().await;
-    let store = zerqon_world::WorldStore::open(directory.path().join("world")).unwrap();
+    let store = zerqon_world::WorldStore::open(directory.path().join("worlds/world")).unwrap();
     assert_eq!(
         store
             .load(0, 0)
@@ -1317,7 +1317,7 @@ async fn summoned_mob_has_real_motion_damage_and_persisted_lifecycle() {
     drop(second);
     drop(first);
     server.stop().await;
-    assert!(directory.path().join("world/entities.zqe").is_file());
+    assert!(directory.path().join("worlds/world/entities.zqe").is_file());
     let (mut restarted, address) = Server::start(directory.path(), &data);
     let (mut first, _) = Client::join(&address, "LiveOp").await;
     let restored = first.mob(101).await;
@@ -1457,7 +1457,7 @@ async fn failed_mob_shutdown_save_still_disables_plugins_and_terminates_java() {
     client
         .until(|packet| packet_entity(packet, 35) == Some(pig.id))
         .await;
-    let path = directory.path().join("world/entities.zqe");
+    let path = directory.path().join("worlds/world/entities.zqe");
     fs::write(&path, b"shutdown regression corrupt snapshot").unwrap();
     let log_path = directory.path().join("logs/latest.log");
     timeout(Duration::from_secs(12), async {

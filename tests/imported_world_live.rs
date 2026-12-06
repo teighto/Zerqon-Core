@@ -349,7 +349,7 @@ async fn imported_spawn_sparse_view_and_boundary_corrections_survive_restart() {
         "{}",
         String::from_utf8_lossy(&import.stderr)
     );
-    let world = directory.join("world");
+    let world = directory.join("worlds/world");
     let chunks_before: BTreeMap<_, _> = snapshot(&world)
         .into_iter()
         .filter(|(path, _)| path.extension().is_some_and(|ext| ext == "zqc"))
@@ -463,24 +463,28 @@ async fn imported_spawn_sparse_view_and_boundary_corrections_survive_restart() {
         .unwrap();
     for (name, missing) in [("missing-spawn", true), ("corrupt-spawn", false)] {
         let rejected = temporary.path().join(name);
-        fs::create_dir_all(rejected.join("world")).unwrap();
+        fs::create_dir_all(rejected.join("worlds/world")).unwrap();
         for config in ["server.properties", "server.settings", "eula.txt"] {
             fs::copy(directory.join(config), rejected.join(config)).unwrap();
         }
         for metadata in ["world-metadata.json", "import-report.json"] {
-            fs::copy(world.join(metadata), rejected.join("world").join(metadata)).unwrap();
+            fs::copy(
+                world.join(metadata),
+                rejected.join("worlds/world").join(metadata),
+            )
+            .unwrap();
         }
         copy_tree(
             &world.join("source-data"),
-            &rejected.join("world/source-data"),
+            &rejected.join("worlds/world/source-data"),
         );
         for (path, bytes) in &chunks_before {
             if path == spawn_path {
                 if !missing {
-                    fs::write(rejected.join("world").join(path), b"corrupt").unwrap();
+                    fs::write(rejected.join("worlds/world").join(path), b"corrupt").unwrap();
                 }
             } else {
-                fs::write(rejected.join("world").join(path), bytes).unwrap();
+                fs::write(rejected.join("worlds/world").join(path), bytes).unwrap();
             }
         }
         startup_failure(

@@ -241,8 +241,12 @@ async fn play_session(
     .unwrap();
     assert!(status.success());
     if normal {
-        assert!(directory.join("world/normal-generator.json").is_file());
-        let store = zerqon_world::WorldStore::open(directory.join("world")).unwrap();
+        assert!(
+            directory
+                .join("worlds/world/normal-generator.json")
+                .is_file()
+        );
+        let store = zerqon_world::WorldStore::open(directory.join("worlds/world")).unwrap();
         let [x, y, z] = spawn_position.map(|value| value.floor() as i32);
         let spawn_chunk = store
             .load(x.div_euclid(16), z.div_euclid(16))

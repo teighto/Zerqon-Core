@@ -51,7 +51,7 @@ async fn first_launch_creates_config_but_requires_explicit_eula_before_any_downl
             .count(),
         0
     );
-    assert!(!directory.path().join("world").exists());
+    assert!(!directory.path().join("worlds/world").exists());
     assert!(!directory.path().join("logs/latest.log").exists());
     assert!(
         std::fs::read_to_string(directory.path().join("eula.txt"))
@@ -190,5 +190,5 @@ async fn accepted_fresh_launch_prepares_data_starts_and_stops_without_python() {
             .join(".cache/vanilla/26.3/prepared.json")
             .is_file()
     );
-    assert!(directory.path().join("world/world.lock").is_file());
+    assert!(directory.path().join("worlds/world/world.lock").is_file());
 }
