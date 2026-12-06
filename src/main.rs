@@ -46,6 +46,7 @@ mod runtime;
 mod rust_plugins;
 mod server;
 mod server_queries;
+mod setup;
 mod shutdown_signals;
 mod tnt;
 mod tnt_packets;
@@ -97,13 +98,30 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Zerqon: {error}");
+            setup::pause_on_exit();
             ExitCode::FAILURE
         }
     }
 }
 
-fn start(args: Arguments) -> Result<()> {
+fn start(mut args: Arguments) -> Result<()> {
+    let plain = !args.init && !args.check_config && !args.status_only && args.import_blocks.is_none();
+    if plain
+        && args.directory == Path::new(".")
+        && let Some(target) = setup::windows_install(&args.directory)?
+    {
+        std::env::set_current_dir(&target)?;
+        args.directory = target;
+    }
+    let fresh = !args.directory.join("server.properties").exists();
     config::initialize(&args.directory)?;
+    let unpacked = setup::extract(&args.directory)?;
+    if unpacked > 0 {
+        println!("Unpacked {unpacked} bundled files");
+    }
+    if fresh && plain && !args.no_console && setup::interactive() {
+        setup::first_run(&args.directory)?;
+    }
     if args.init {
         println!(
             "Created Zerqon configuration in {}",
@@ -121,7 +139,10 @@ fn start(args: Arguments) -> Result<()> {
         println!("Configuration is valid");
         return Ok(());
     }
-    let accepted = config::accepted_eula(&args.directory.join("eula.txt"))?;
+    let mut accepted = config::accepted_eula(&args.directory.join("eula.txt"))?;
+    if !accepted && plain && !args.no_console && setup::interactive() {
+        accepted = setup::accept_eula(&args.directory)?;
+    }
     if !accepted {
         return Err(
             "Read https://aka.ms/MinecraftEULA and set eula=true in eula.txt before starting"

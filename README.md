@@ -53,9 +53,11 @@ chmod +x zerqon
 ./zerqon
 ```
 
-On Windows, run `START.cmd` or `zerqon.exe`. Join with Minecraft Java 26.3 at `localhost:25565`. [Gameplay and commands](docs/GAMEPLAY.md#english)
+The release is a single file with the Java plugin libraries built in. On Linux, `./zerqon` installs into the current folder and is then used to start the server. On Windows, run `zerqon-<version>-windows-x86_64.exe`: it asks for an install folder, copies itself there as `zerqon.exe`, unpacks the libraries and creates a desktop shortcut. Join with Minecraft Java 26.3 at `localhost:25565`. [Gameplay and commands](docs/GAMEPLAY.md#english)
 
-The first start creates the configuration files. Read the [Minecraft EULA](https://aka.ms/MinecraftEULA), set `eula=true` if you agree, then start again. Zerqon prepares the game data automatically and downloads Java 25 if needed. Downloads normally stay in `.cache/`. On Windows, Java uses a [separate user cache](docs/CONFIGURATION.md) when the server path contains non-ASCII characters. Python is not needed to run the server.
+The first start in a terminal asks for the [Minecraft EULA](https://aka.ms/MinecraftEULA), network access, the port, offline accounts and the default game mode; answers go to `server.properties`. Without a terminal, set `eula=true` in `eula.txt`. Zerqon prepares the game data automatically and downloads Java 25 if needed. Downloads normally stay in `.cache/`. Worlds are stored in `worlds/`. Python is not needed to run the server.
+
+`python scripts/build-single.py` builds the single-file release after `scripts/build-java-plugins.py`.
 
 Set the port in `server.properties` and the thread counts in `server.settings`. Type `stop` in the console to shut down.
 
@@ -139,9 +141,9 @@ chmod +x zerqon
 ./zerqon
 ```
 
-На Windows запустите `START.cmd` или `zerqon.exe`. На том же компьютере подключайтесь из Minecraft Java 26.3 к `localhost:25565`. [Игровые механики и команды](docs/GAMEPLAY.md#русский)
+Релиз — один файл, Java-библиотеки для плагинов встроены в него. На Linux `./zerqon` устанавливает сервер в текущую папку и дальше им же сервер запускается. На Windows запустите `zerqon-<версия>-windows-x86_64.exe`: он спросит папку установки, скопирует себя туда как `zerqon.exe`, распакует библиотеки и создаст ярлык на рабочем столе. Подключайтесь из Minecraft Java 26.3 к `localhost:25565`. [Игровые механики и команды](docs/GAMEPLAY.md#русский)
 
-Первый запуск создаёт настройки. Прочитайте [Minecraft EULA](https://aka.ms/MinecraftEULA), при согласии установите `eula=true` и запустите сервер ещё раз. Игровые данные и нужная Java 25 загрузятся автоматически. Обычно загрузки хранятся в `.cache/`. Если путь сервера содержит кириллицу или другие символы вне ASCII, на Windows Java скачивается в [отдельный кеш пользователя](docs/CONFIGURATION.md). Python для запуска не нужен.
+Первый запуск в консоли спрашивает согласие с [Minecraft EULA](https://aka.ms/MinecraftEULA), доступ по сети, порт, офлайн-аккаунты и режим игры; ответы записываются в `server.properties`. Без консоли укажите `eula=true` в `eula.txt`. Игровые данные и нужная Java 25 загрузятся автоматически, обычно в `.cache/`. Миры хранятся в папке `worlds/`. Python для запуска не нужен.
 
 Порт задаётся в `server.properties`, потоки в `server.settings`. Для остановки введите `stop` в консоли.
 
