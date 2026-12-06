@@ -376,6 +376,7 @@ pub(crate) struct PreparedPlayerChange<'guard, 'lease> {
     generation: u64,
     batch: PacketBatch,
     equipment: Bytes,
+    screen: Vec<Bytes>,
 }
 
 pub(crate) struct MixedPlayerPublication {
@@ -383,6 +384,7 @@ pub(crate) struct MixedPlayerPublication {
     key: SessionKey,
     batch: PacketBatch,
     equipment: Bytes,
+    screen: Vec<Bytes>,
 }
 
 impl MixedInventoryLease {
@@ -408,13 +410,43 @@ impl MixedInventoryLease {
             return Err(zerqon_inventory::InventoryError::InteractionDenied.into());
         }
         let result = match id {
-            18 => record.inventory.click_with_crafting(
-                catalog,
-                &decode_click(body, catalog, DecodeLimits::default())?,
-                policy,
-                &crafting.recipes,
-                &crafting.remainders,
-            )?,
+            18 => {
+                let request = decode_click(body, catalog, DecodeLimits::default())?;
+                if let Some(menu) = &mut record.menu {
+                    if request.container_id != menu.id {
+                        return Err(zerqon_inventory::InventoryError::WrongContainer.into());
+                    }
+                    let layout = menu.layout();
+                    let cooking = menu.cooking_kind();
+                    let contents = if layout == zerqon_inventory::MenuLayout::Crafting {
+                        &mut record.table
+                    } else {
+                        &mut menu.contents
+                    };
+                    record.inventory.click_menu(
+                        zerqon_inventory::MenuSlots {
+                            contents,
+                            view: &mut menu.view,
+                            layout,
+                        },
+                        catalog,
+                        &request,
+                        policy,
+                        cooking.map_or(&crafting.table_recipes, |kind| {
+                            crafting.cooking.recipes(kind)
+                        }),
+                        &crafting.remainders,
+                    )?
+                } else {
+                    record.inventory.click_with_crafting(
+                        catalog,
+                        &request,
+                        policy,
+                        &crafting.recipes,
+                        &crafting.remainders,
+                    )?
+                }
+            }
             57 => record.inventory.creative_set_with_crafting(
                 catalog,
                 &decode_creative_slot(body, catalog, DecodeLimits::default())?,
@@ -425,10 +457,10 @@ impl MixedInventoryLease {
                 let mut remaining = body;
                 let id = zerqon_protocol::codec::get_varint(&mut remaining)
                     .map_err(zerqon_inventory::ItemError::from)?;
-                if id != 0 || !remaining.is_empty() {
+                if id != record.menu.as_ref().map_or(0, |menu| menu.id) || !remaining.is_empty() {
                     return Err(zerqon_inventory::InventoryError::WrongContainer.into());
                 }
-                record.inventory.close_crafting(catalog, policy)?
+                return Ok(crate::menus::close_owned(record, catalog, true)?);
             }
             _ => {
                 return Err(InventoryServiceError::Unavailable(
@@ -440,6 +472,50 @@ impl MixedInventoryLease {
     }
     pub(crate) fn catalog(&self) -> &ItemCatalog {
         &self.service().catalog
+    }
+    pub(crate) fn crafting(&self) -> &CraftingData {
+        &self.service().crafting
+    }
+
+    pub(crate) fn refresh_storage(
+        &self,
+        menu: &crate::menus::OpenMenu,
+    ) -> Result<(), InventoryServiceError> {
+        self.service().refresh_storage(self.session().uuid, menu)
+    }
+
+    pub(crate) fn storage_viewers(
+        &self,
+        position: [i32; 3],
+    ) -> Result<usize, InventoryServiceError> {
+        let sessions = self
+            .service()
+            .sessions
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?
+            .values()
+            .filter(|session| {
+                session.uuid != self.session().uuid && !session.closed.load(Ordering::Acquire)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut count = 0;
+        for session in sessions {
+            if session
+                .inventory
+                .lock()
+                .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?
+                .as_ref()
+                .and_then(|player| player.0.record.menu.as_ref())
+                .is_some_and(|menu| {
+                    matches!(menu.kind, crate::menus::MenuKind::Storage { .. })
+                        && menu.positions().contains(&position)
+                })
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     fn service(&self) -> &InventoryService {
@@ -533,6 +609,10 @@ impl<'lease> MixedPlayerGuard<'lease> {
             || durable.record.inventory.slots()[1..] != current.record.inventory.slots()[1..]
             || durable.record.inventory.cursor() != current.record.inventory.cursor()
             || durable.record.inventory.selected() != current.record.inventory.selected()
+            || durable.record.table != current.record.table
+            || durable.record.location != current.record.location
+            || durable.record.experience != current.record.experience
+            || durable.record.respawn_bed != current.record.respawn_bed
         {
             return Err(crate::managed_tasks::CleanupError(
                 "mixed player snapshot diverged from the locked session".into(),
@@ -549,7 +629,21 @@ impl<'lease> MixedPlayerGuard<'lease> {
         let service = self.lease.service();
         let session = self.lease.session();
         let write = service.store.encode_write(session.uuid, &record)?;
-        let (batch, equipment) = packets(session.id, &record.inventory, &service.catalog)?;
+        let (batch, equipment) =
+            record_packets(session.id, &record, &service.catalog, &service.crafting)?;
+        let before = self.current().record.menu.as_ref().map(|menu| menu.id);
+        let after = record.menu.as_ref().map(|menu| menu.id);
+        let screen = if before != after {
+            if let Some(menu) = &record.menu {
+                vec![crate::menus::open_packet(menu).into()]
+            } else {
+                before
+                    .map(|id| vec![crate::menus::close_packet(id).into()])
+                    .unwrap_or_default()
+            }
+        } else {
+            Vec::new()
+        };
         let generation = session
             .generation
             .load(Ordering::Relaxed)
@@ -562,6 +656,7 @@ impl<'lease> MixedPlayerGuard<'lease> {
             generation,
             batch,
             equipment,
+            screen,
         })
     }
 }
@@ -591,12 +686,20 @@ impl PreparedPlayerChange<'_, '_> {
                 generation: self.generation,
             }),
             equipment: self.equipment,
+            screen: self.screen,
         }
     }
 }
 
 impl MixedPlayerPublication {
     pub(crate) fn enqueue(self) -> Result<(), InventoryServiceError> {
+        if !self.screen.is_empty() {
+            self.players.dispatch_batches(vec![(
+                self.key.uuid,
+                self.key.session_id,
+                self.screen,
+            )])?;
+        }
         self.players
             .set_equipment(self.key.uuid, self.key.session_id, self.equipment)?;
         self.players
@@ -622,6 +725,161 @@ impl MutationRate {
     }
 }
 impl InventoryService {
+    pub(crate) fn crafting(&self) -> Arc<CraftingData> {
+        Arc::clone(&self.crafting)
+    }
+    pub async fn checkpoint_all(self: &Arc<Self>) -> Result<(), InventoryServiceError> {
+        let sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?
+            .values()
+            .filter(|session| !session.closed.load(Ordering::Acquire))
+            .cloned()
+            .collect();
+        for session in sessions {
+            if self.players.query_snapshot(session.uuid)?.is_none() {
+                continue;
+            }
+            self.checkpoint_session(session).await?;
+        }
+        Ok(())
+    }
+    async fn checkpoint_session(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+    ) -> Result<(), InventoryServiceError> {
+        let gameplay = Arc::clone(&self.gameplay).read_owned().await;
+        let permit = Arc::clone(&self.inflight)
+            .acquire_owned()
+            .await
+            .map_err(|_| InventoryServiceError::Unavailable("I/O workers stopped"))?;
+        let completion = InventoryWork::admit(self, &session, permit, Some(gameplay), false)?;
+        let service = Arc::clone(self);
+        inventory_worker(completion, move || {
+            let _stripe = service.stripes[stripe(session.uuid)]
+                .lock()
+                .map_err(|_| InventoryServiceError::Unavailable("inventory I/O lock poisoned"))?;
+            ensure_open(&session)?;
+            let mut locked = session
+                .inventory
+                .lock()
+                .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
+            let Some(current) = locked.as_mut() else {
+                return Ok(());
+            };
+            let location = service.players.saved_location(session.uuid, session.id)?;
+            if current.0.record.location != Some(location) {
+                let mut next = current.0.record.clone();
+                next.location = Some(location);
+                let revision = storage_result(
+                    &service.store,
+                    service.store.save(session.uuid, current.0.revision, &next),
+                )?;
+                current.0 = PersistedPlayer {
+                    record: next,
+                    revision,
+                };
+            }
+            Ok(())
+        })
+        .await
+    }
+    pub(crate) fn open_menus(&self) -> Result<Vec<(Uuid, i32)>, InventoryServiceError> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut result = Vec::new();
+        for session in sessions.iter() {
+            if !session.closed.load(Ordering::Acquire)
+                && session
+                    .inventory
+                    .lock()
+                    .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?
+                    .as_ref()
+                    .is_some_and(|player| player.0.record.menu.is_some())
+            {
+                result.push((session.uuid, session.id));
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn refresh_storage(
+        &self,
+        except: Uuid,
+        source: &crate::menus::OpenMenu,
+    ) -> Result<(), InventoryServiceError> {
+        let crate::menus::MenuKind::Storage { positions, block } = &source.kind else {
+            return Ok(());
+        };
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for session in sessions
+            .iter()
+            .filter(|session| session.uuid != except && !session.closed.load(Ordering::Acquire))
+        {
+            let mut locked = session
+                .inventory
+                .lock()
+                .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
+            let Some(player) = locked.as_mut() else {
+                continue;
+            };
+            let Some(menu) = &mut player.0.record.menu else {
+                continue;
+            };
+            let crate::menus::MenuKind::Storage {
+                positions: other,
+                block: other_block,
+            } = &menu.kind
+            else {
+                continue;
+            };
+            if block != other_block {
+                continue;
+            }
+            let mut changed = false;
+            let width = crate::menus::container_slots(block);
+            for (part, position) in other.iter().enumerate() {
+                if let Some(source_part) = positions.iter().position(|p| p == position) {
+                    let data = &source.contents[source_part * width..source_part * width + width];
+                    if &menu.contents[part * width..part * width + width] != data {
+                        menu.contents[part * width..part * width + width].clone_from_slice(data);
+                        changed = true;
+                    }
+                    if menu.cooking != source.cooking {
+                        menu.cooking = source.cooking.clone();
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let (batch, _) =
+                    record_packets(session.id, &player.0.record, &self.catalog, &self.crafting)?;
+                let generation = session.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                self.players.dispatch_batches(vec![(
+                    session.uuid,
+                    session.id,
+                    batch.with_inventory_revision(InventoryRevision {
+                        uuid: session.uuid,
+                        entity_id: session.id,
+                        generation,
+                    }),
+                )])?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) async fn reserve_passive(
         self: &Arc<Self>,
         uuid: Uuid,
@@ -663,7 +921,8 @@ impl InventoryService {
         let sessions = self
             .sessions
             .lock()
-            .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?;
+            .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?
+            .clone();
         let mut result = Vec::new();
         for player in players {
             let Some(session) = sessions
@@ -792,7 +1051,7 @@ impl InventoryService {
             if inventory.slots()[1..5].iter().any(Option::is_some) {
                 inventory.refresh_crafting(&catalog, &crafting.recipes)?;
             }
-            let (_, equipment) = packets(id, &inventory, &catalog)?;
+            let (_, equipment) = record_packets(id, &inventory.0.record, &catalog, &crafting)?;
             ensure_open(&session)?;
             *session
                 .inventory
@@ -863,6 +1122,7 @@ impl InventoryService {
         let catalog = Arc::clone(&self.catalog);
         let stripes = Arc::clone(&self.stripes);
         let players = Arc::clone(&self.players);
+        let crafting = Arc::clone(&self.crafting);
         let completion = InventoryWork::admit(self, &session, permit, Some(gameplay), false)?;
         inventory_worker(completion, move||{
             let _stripe=stripes[stripe(session.uuid)].lock().map_err(|_|InventoryServiceError::Unavailable("inventory I/O lock poisoned"))?;
@@ -870,11 +1130,11 @@ impl InventoryService {
             let mut current=session.inventory.lock().map_err(|_|InventoryServiceError::Unavailable("inventory lock poisoned"))?;
             let mut candidate=current.as_ref().ok_or(InventoryServiceError::Unavailable("inventory is loading"))?.clone();
             operation(&mut candidate,&catalog)?;
-            let (packets,equipment)=packets(session.id,&candidate,&catalog)?;
+            let (packets,equipment)=record_packets(session.id,&candidate.0.record,&catalog,&crafting)?;
             let generation=session.generation.load(Ordering::Relaxed).checked_add(1).ok_or(InventoryServiceError::Limit("session generation exhausted"))?;
             let previous=current.as_ref().ok_or(InventoryServiceError::Unavailable("inventory is loading"))?;
             if previous.slots()!=candidate.slots()||previous.cursor()!=candidate.cursor()||previous.selected()!=candidate.selected()
-                || previous.0.record.game_mode != candidate.0.record.game_mode || previous.0.record.previous_game_mode != candidate.0.record.previous_game_mode {
+                || previous.0.record.location != candidate.0.record.location || previous.0.record.game_mode != candidate.0.record.game_mode || previous.0.record.previous_game_mode != candidate.0.record.previous_game_mode {
                 session.rate.lock().map_err(|_|InventoryServiceError::Unavailable("rate limiter poisoned"))?.admit(Instant::now())?;
                 candidate.0.revision = storage_result(&store, store.save(session.uuid,previous.0.revision,&candidate.0.record))?;
             }
@@ -887,6 +1147,54 @@ impl InventoryService {
     }
 }
 impl InventoryHandle {
+    pub fn respawn_bed(&self) -> Result<Option<[i32; 3]>, InventoryServiceError> {
+        let guard = self
+            .session
+            .inventory
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
+        Ok(guard
+            .as_ref()
+            .ok_or(InventoryServiceError::Unavailable("inventory is loading"))?
+            .0
+            .record
+            .respawn_bed)
+    }
+    pub fn saved_location(
+        &self,
+    ) -> Result<Option<crate::player_record::SavedLocation>, InventoryServiceError> {
+        let current = self
+            .session
+            .inventory
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
+        Ok(current
+            .as_ref()
+            .ok_or(InventoryServiceError::Unavailable("inventory is loading"))?
+            .0
+            .record
+            .location)
+    }
+    pub fn has_pending_table(&self) -> Result<bool, InventoryServiceError> {
+        let current = self
+            .session
+            .inventory
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
+        Ok(current
+            .as_ref()
+            .ok_or(InventoryServiceError::Unavailable("inventory is loading"))?
+            .0
+            .record
+            .table
+            .iter()
+            .any(Option::is_some))
+    }
+    pub async fn checkpoint(&self) -> Result<(), InventoryServiceError> {
+        self.service
+            .checkpoint_session(Arc::clone(&self.session))
+            .await
+    }
     pub(crate) async fn reserve_mixed_io(&self) -> Result<MixedIoPermit, InventoryServiceError> {
         let permit = Arc::clone(&self.service.inflight)
             .acquire_owned()
@@ -1112,6 +1420,33 @@ impl InventoryHandle {
     ) -> crate::Result<crate::mining::Profile> {
         crate::mining::profile(block, held, &self.service.catalog)
     }
+    pub fn food_in_hand(
+        &self,
+        hand: zerqon_inventory::Hand,
+    ) -> Result<Option<(usize, ItemStack, zerqon_inventory::Food)>, InventoryServiceError> {
+        ensure_open(&self.session)?;
+        let current = self
+            .session
+            .inventory
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
+        let current = current
+            .as_ref()
+            .ok_or(InventoryServiceError::Unavailable("inventory is loading"))?;
+        if current.0.record.menu.is_some() {
+            return Ok(None);
+        }
+        let slot = match hand {
+            zerqon_inventory::Hand::Main => 36 + usize::from(current.selected()),
+            zerqon_inventory::Hand::Off => 45,
+        };
+        Ok(current.slots()[slot].as_ref().and_then(|stack| {
+            self.service
+                .catalog
+                .food(stack.item())
+                .map(|food| (slot, stack.clone(), food.clone()))
+        }))
+    }
     pub async fn consume_hand(
         &self,
         hand: zerqon_inventory::Hand,
@@ -1204,6 +1539,7 @@ impl InventoryHandle {
     pub async fn full_sync(&self) -> Result<PacketBatch, InventoryServiceError> {
         let session = Arc::clone(&self.session);
         let catalog = Arc::clone(&self.service.catalog);
+        let crafting = Arc::clone(&self.service.crafting);
         let permit = Arc::clone(&self.service.inflight)
             .acquire_owned()
             .await
@@ -1218,13 +1554,15 @@ impl InventoryHandle {
             let inventory = inventory
                 .as_ref()
                 .ok_or(InventoryServiceError::Unavailable("inventory is loading"))?;
-            packets(session.id, inventory, &catalog).map(|(packets, _)| {
-                packets.with_inventory_revision(InventoryRevision {
-                    uuid: session.uuid,
-                    entity_id: session.id,
-                    generation: session.generation.load(Ordering::Acquire),
-                })
-            })
+            record_packets(session.id, &inventory.0.record, &catalog, &crafting).map(
+                |(packets, _)| {
+                    packets.with_inventory_revision(InventoryRevision {
+                        uuid: session.uuid,
+                        entity_id: session.id,
+                        generation: session.generation.load(Ordering::Acquire),
+                    })
+                },
+            )
         })
         .await
     }
@@ -1383,16 +1721,34 @@ fn stripe(uuid: Uuid) -> usize {
     ((value ^ (value >> 64)) as usize) % 64
 }
 
-fn packets(
+fn record_packets(
     id: i32,
-    inventory: &PlayerInventory,
+    record: &PlayerRecord,
     catalog: &ItemCatalog,
+    crafting: &CraftingData,
 ) -> Result<(PacketBatch, Bytes), InventoryServiceError> {
+    let inventory = &record.inventory;
+    let contents = record
+        .menu
+        .as_ref()
+        .map(|menu| {
+            inventory.menu_contents(
+                if menu.layout() == zerqon_inventory::MenuLayout::Crafting {
+                    &record.table
+                } else {
+                    &menu.contents
+                },
+                menu.layout(),
+                catalog,
+                &crafting.table_recipes,
+            )
+        })
+        .transpose()?;
     let mut content = vec![18];
     content.extend(encode_content_body(
-        0,
+        record.menu.as_ref().map_or(0, |menu| menu.id),
         inventory.state_id(),
-        inventory.slots(),
+        contents.as_deref().unwrap_or(inventory.slots()),
         inventory.cursor(),
         catalog,
     )?);
@@ -1404,10 +1760,30 @@ fn packets(
             "combined inventory snapshot exceeds 256 KiB",
         ));
     }
-    Ok((
-        vec![content.into(), held.into(), equipment.clone()].into(),
-        equipment,
-    ))
+    let mut batch = vec![content.into(), held.into()];
+    if let Some(menu) = &record.menu
+        && let Some(progress) = &menu.cooking
+    {
+        for (index, value) in [
+            progress.fuel_left,
+            progress.fuel_total,
+            progress.elapsed,
+            progress.total,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            batch.push(crate::menus::property_packet(menu.id, index as i16, value as i16).into());
+        }
+    }
+    batch.push(crate::menus::experience_packet(record.experience).into());
+    batch.push(equipment.clone());
+    if batch.iter().map(Bytes::len).sum::<usize>() > MAX_INVENTORY_SYNC_BYTES {
+        return Err(InventoryServiceError::Limit(
+            "combined inventory snapshot exceeds 256 KiB",
+        ));
+    }
+    Ok((batch.into(), equipment))
 }
 
 fn equipment(
@@ -1545,7 +1921,9 @@ mod tests {
     fn test_crafting_data() -> Arc<CraftingData> {
         Arc::new(CraftingData {
             recipes: zerqon_inventory::CraftingRecipes::default(),
+            table_recipes: zerqon_inventory::CraftingRecipes::default(),
             remainders: zerqon_inventory::CraftingRemainders::default(),
+            cooking: zerqon_inventory::CookingBook::default(),
         })
     }
 

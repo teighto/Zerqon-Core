@@ -49,8 +49,20 @@ fn living_entity_feedback_matches_original_26_3_wire_fields() {
     assert!(entity_packets::hurt_animation(300, f32::NAN).is_err());
     assert_eq!(entity_packets::entity_event(300, 18), [34, 0, 0, 1, 44, 18]);
     assert_eq!(
+        entity_packets::using_item(300, 3),
+        [101, 172, 2, 8, 0, 3, 255]
+    );
+    assert_eq!(
         entity_packets::animal_age(300, true),
         [101, 172, 2, 16, 8, 1, 255]
+    );
+    assert_eq!(
+        entity_packets::on_fire(300, true),
+        [101, 172, 2, 0, 0, 1, 255]
+    );
+    assert_eq!(
+        entity_packets::sleep_pose(300, None),
+        [101, 172, 2, 6, 21, 0, 14, 15, 0, 255]
     );
     assert_eq!(
         entity_packets::no_gravity(300, false),

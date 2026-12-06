@@ -157,6 +157,9 @@ impl Section {
             } => (palette, *bits, words),
         }
     }
+    pub fn palette(&self) -> &[u32] {
+        self.palette_data().0
+    }
 
     pub(crate) fn from_palette(
         palette: Vec<u32>,

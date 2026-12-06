@@ -255,7 +255,22 @@ pub fn chunk_with_generator(
     }
     put_varint(section_data.len() as i32, &mut out);
     out.extend_from_slice(&section_data);
-    out.push(0);
+    let entities: Vec<_> = chunk
+        .block_entities()
+        .filter_map(|(x, y, z, _)| {
+            chunk
+                .get_block(x, y, z)
+                .and_then(|state| data.block_entity_type(state))
+                .map(|kind| (x, y, z, kind))
+        })
+        .collect();
+    put_varint(entities.len() as i32, &mut out);
+    for (x, y, z, kind) in entities {
+        out.push((x << 4) | z);
+        out.extend_from_slice(&(y as i16).to_be_bytes());
+        put_varint(kind, &mut out);
+        out.extend_from_slice(&[10, 0]);
+    }
     encode_skylight(&heights, &mut out);
     Ok(out)
 }
@@ -380,6 +395,23 @@ pub fn world_spawn(dimension: &str, [x, y, z]: [i32; 3], rotation: [f32; 2]) -> 
     out.extend_from_slice(&packed.to_be_bytes());
     for value in rotation {
         out.extend_from_slice(&value.to_be_bytes());
+    }
+    out
+}
+pub fn world_time(game: i64, solar: i64, clock: Option<i32>) -> Vec<u8> {
+    let mut out = vec![115];
+    out.extend_from_slice(&game.to_be_bytes());
+    out.push(u8::from(clock.is_some()));
+    if let Some(id) = clock {
+        put_varint(id, &mut out);
+        let mut ticks = solar as u64;
+        while ticks >= 128 {
+            out.push((ticks as u8 & 127) | 128);
+            ticks >>= 7;
+        }
+        out.push(ticks as u8);
+        out.extend_from_slice(&0f32.to_be_bytes());
+        out.extend_from_slice(&1f32.to_be_bytes());
     }
     out
 }

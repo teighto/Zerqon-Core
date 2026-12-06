@@ -1,10 +1,12 @@
 use crate::{
     game_mode::GameMode,
-    player_store::{StoreError, StoredInventory, serialize_payload},
+    player_store::{
+        StoreError, StoredInventory, StoredStack, decode_stack, encode_stack, serialize_payload,
+    },
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zerqon_inventory::{ItemCatalog, PlayerInventory};
+use zerqon_inventory::{ItemCatalog, PlayerInventory, Slot};
 
 use zerqon_world::MAX_PLAYER_RECORD_BYTES as MAX_RECORD_BYTES;
 
@@ -13,6 +15,39 @@ pub struct PlayerRecord {
     pub inventory: PlayerInventory,
     pub game_mode: GameMode,
     pub previous_game_mode: Option<GameMode>,
+    pub table: Vec<Slot>,
+    pub menu: Option<crate::menus::OpenMenu>,
+    pub menu_serial: u8,
+    pub location: Option<SavedLocation>,
+    pub experience: u32,
+    pub respawn_bed: Option<[i32; 3]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedLocation {
+    pub xyz: [f64; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub health: f32,
+    #[serde(default)]
+    pub hunger: crate::hunger::Hunger,
+}
+impl SavedLocation {
+    pub fn position(self) -> crate::players::Position {
+        crate::players::Position {
+            xyz: self.xyz,
+            yaw: self.yaw,
+            pitch: self.pitch,
+            on_ground: false,
+        }
+    }
+    fn valid(self) -> bool {
+        crate::world_view::valid_position(self.position())
+            && self.health.is_finite()
+            && (0.0..=20.0).contains(&self.health)
+            && self.hunger.valid()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -23,6 +58,14 @@ struct StoredPlayerRecord {
     game_mode: GameMode,
     previous_game_mode: Option<GameMode>,
     inventory: StoredInventory,
+    #[serde(default)]
+    table: Vec<Option<StoredStack>>,
+    #[serde(default)]
+    location: Option<SavedLocation>,
+    #[serde(default)]
+    experience: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    respawn_bed: Option<[i32; 3]>,
 }
 
 impl PlayerRecord {
@@ -31,6 +74,12 @@ impl PlayerRecord {
             inventory: PlayerInventory::new(),
             game_mode,
             previous_game_mode: None,
+            table: vec![None; 9],
+            menu: None,
+            menu_serial: 0,
+            location: None,
+            experience: 0,
+            respawn_bed: None,
         }
     }
 
@@ -39,6 +88,12 @@ impl PlayerRecord {
             inventory,
             game_mode: GameMode::Creative,
             previous_game_mode: None,
+            table: vec![None; 9],
+            menu: None,
+            menu_serial: 0,
+            location: None,
+            experience: 0,
+            respawn_bed: None,
         }
     }
 
@@ -48,16 +103,31 @@ impl PlayerRecord {
         player: Uuid,
         catalog: &ItemCatalog,
     ) -> Result<Vec<u8>, StoreError> {
-        if world.is_nil() || player.is_nil() {
+        if world.is_nil()
+            || player.is_nil()
+            || self.table.len() != 9
+            || self.experience > i32::MAX as u32
+        {
             return Err(StoreError::Invalid("nil world or player UUID"));
+        }
+        if self.location.is_some_and(|location| !location.valid()) {
+            return Err(StoreError::Invalid("invalid saved player location"));
         }
         serialize_payload(
             &StoredPlayerRecord {
-                schema: 1,
+                schema: 2,
+                experience: self.experience,
+                respawn_bed: self.respawn_bed,
+                location: self.location,
                 world,
                 game_mode: self.game_mode,
                 previous_game_mode: self.previous_game_mode,
                 inventory: StoredInventory::capture(player, &self.inventory, catalog)?,
+                table: self
+                    .table
+                    .iter()
+                    .map(|slot| encode_stack(slot, catalog))
+                    .collect::<std::result::Result<_, _>>()?,
             },
             MAX_RECORD_BYTES,
         )
@@ -76,17 +146,49 @@ impl PlayerRecord {
         if world.is_nil()
             || player.is_nil()
             || stored.world != world
-            || stored.schema != 1
+            || !matches!(stored.schema, 1 | 2)
             || stored.inventory.schema() != 2
+            || stored.experience > i32::MAX as u32
+            || stored.respawn_bed.is_some_and(|[x, y, z]| {
+                x.unsigned_abs() > 30_000_000
+                    || z.unsigned_abs() > 30_000_000
+                    || !(-64..320).contains(&y)
+            })
         {
             return Err(StoreError::Invalid(
                 "player record identity or schema mismatch",
             ));
         }
+        let table = if stored.schema == 1 {
+            if !stored.table.is_empty() {
+                return Err(StoreError::Invalid("legacy player contains table state"));
+            }
+            vec![None; 9]
+        } else {
+            if stored.table.len() != 9 {
+                return Err(StoreError::Invalid(
+                    "crafting table requires nine input slots",
+                ));
+            }
+            stored
+                .table
+                .into_iter()
+                .map(|slot| decode_stack(slot, catalog))
+                .collect::<std::result::Result<_, _>>()?
+        };
+        if stored.location.is_some_and(|location| !location.valid()) {
+            return Err(StoreError::Invalid("invalid saved player location"));
+        }
         Ok(Self {
             inventory: stored.inventory.restore(player, catalog)?,
             game_mode: stored.game_mode,
             previous_game_mode: stored.previous_game_mode,
+            table,
+            menu: None,
+            menu_serial: 0,
+            location: stored.location,
+            experience: stored.experience,
+            respawn_bed: stored.respawn_bed,
         })
     }
 }
@@ -163,6 +265,12 @@ mod tests {
                     inventory: populated(&catalog),
                     game_mode: mode,
                     previous_game_mode: previous,
+                    table: vec![None; 9],
+                    menu: None,
+                    menu_serial: 0,
+                    location: None,
+                    experience: 0,
+                    respawn_bed: None,
                 };
                 let bytes = record.encode(world, player, &catalog).unwrap();
                 let restored = PlayerRecord::decode(&bytes, world, player, &catalog).unwrap();
@@ -271,7 +379,7 @@ mod tests {
         let original: Value =
             serde_json::from_slice(&record.encode(world, player, &catalog).unwrap()).unwrap();
         for (pointer, replacement) in [
-            ("/schema", json!(2)),
+            ("/schema", json!(3)),
             ("/game_mode", json!("spectator")),
             ("/previous_game_mode", json!("adventure")),
             ("/inventory/schema", json!(1)),

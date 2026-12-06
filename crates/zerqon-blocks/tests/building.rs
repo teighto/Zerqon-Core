@@ -537,7 +537,7 @@ proptest! {
 }
 
 #[test]
-fn secondary_stair_changes_cannot_leave_unsupported_fence_connections_stale() {
+fn secondary_stair_changes_update_fence_connections() {
     let origin = Position::new(0, 0, 0);
     let floor = Position::new(0, -1, 1);
     let fence = Position::new(-1, 0, 0);
@@ -562,8 +562,20 @@ fn secondary_stair_changes_cannot_leave_unsupported_fence_connections_stale() {
         secondary_use: false,
         properties: &properties,
     };
-    assert!(
-        matches!(catalog().plan_placement(&view,&context(),&request),Err(BuildError::UnsupportedBlock(position))if position==fence)
+    let plan = catalog()
+        .plan_placement(&view, &context(), &request)
+        .unwrap();
+    let updated = plan
+        .changes()
+        .iter()
+        .find(|change| change.position == fence)
+        .expect("changed stair must update adjacent fence");
+    assert_eq!(
+        catalog()
+            .state(updated.replacement)
+            .unwrap()
+            .property("east"),
+        Some("true")
     );
 }
 

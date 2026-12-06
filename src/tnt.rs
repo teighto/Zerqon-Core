@@ -406,6 +406,10 @@ impl TntService {
         for (&position, &state) in &snapshot {
             edits.push((position, state, state));
             if self.data.is_air(state)
+                || self
+                    .blocks
+                    .state(zerqon_blocks::StateId(state))
+                    .is_ok_and(|block| block.has_block_entity())
                 || self.shields(state)
                 || !ray_clear(block, position, &snapshot, |state| self.shields(state))
             {

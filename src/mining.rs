@@ -76,7 +76,7 @@ pub fn profile(block: &str, held: &Slot, catalog: &ItemCatalog) -> Result<Profil
         let key = match key {
             "stone" => "cobblestone",
             "deepslate" => "cobbled_deepslate",
-            "grass_block" | "podzol" | "mycelium" | "dirt_path" => "dirt",
+            "grass_block" | "podzol" | "mycelium" | "dirt_path" | "farmland" => "dirt",
             "coal_ore" | "deepslate_coal_ore" => "coal",
             "iron_ore" | "deepslate_iron_ore" => "raw_iron",
             "copper_ore" | "deepslate_copper_ore" => "raw_copper",
@@ -97,4 +97,73 @@ pub fn profile(block: &str, held: &Slot, catalog: &ItemCatalog) -> Result<Profil
         drop,
         wear: definition.hardness > 0.0 && tool.is_some_and(|tool| tool.max_damage.is_some()),
     })
+}
+
+pub fn harvest(
+    state: zerqon_blocks::State<'_>,
+    tool: &Slot,
+    catalog: &ItemCatalog,
+    mut roll: u64,
+) -> Result<Option<Vec<ItemStack>>> {
+    let mut next_roll = || {
+        roll = roll.wrapping_add(0x9e3779b97f4a7c15);
+        let mut x = roll;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+        x ^ (x >> 31)
+    };
+    let mut items = Vec::new();
+    if let Some(crop) = zerqon_blocks::Crop::from_block(state.key()) {
+        let age = state
+            .property("age")
+            .and_then(|age| age.parse::<u8>().ok())
+            .ok_or("Invalid crop age")?;
+        if age < crop.mature_age() {
+            items.push((crop.seed(), 1));
+        } else {
+            let bonus = (0..3).filter(|_| next_roll() % 7 < 4).count() as u8;
+            match crop {
+                zerqon_blocks::Crop::Wheat | zerqon_blocks::Crop::Beetroot => {
+                    items.push((
+                        if crop == zerqon_blocks::Crop::Wheat {
+                            "minecraft:wheat"
+                        } else {
+                            "minecraft:beetroot"
+                        },
+                        1,
+                    ));
+                    items.push((crop.seed(), 1 + bonus));
+                }
+                zerqon_blocks::Crop::Carrot | zerqon_blocks::Crop::Potato => {
+                    items.push((crop.seed(), 2 + bonus));
+                    if crop == zerqon_blocks::Crop::Potato && next_roll().is_multiple_of(50) {
+                        items.push(("minecraft:poisonous_potato", 1));
+                    }
+                }
+            }
+        }
+    } else if state.key() == "minecraft:short_grass" {
+        if tool
+            .as_ref()
+            .is_some_and(|item| Some(item.item()) == catalog.item_id("minecraft:shears"))
+        {
+            items.push(("minecraft:short_grass", 1));
+        } else if next_roll().is_multiple_of(8) {
+            items.push(("minecraft:wheat_seeds", 1));
+        }
+    } else {
+        return Ok(None);
+    }
+    let stacks = items
+        .into_iter()
+        .map(|(name, n)| {
+            ItemStack::new(
+                catalog.item_id(name).ok_or("Missing crop item")?,
+                n,
+                ValidatedPatch::default(),
+            )
+            .map_err(Into::into)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(stacks))
 }

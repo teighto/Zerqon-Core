@@ -232,6 +232,38 @@ pub fn player_metadata(id: i32, skin_layers: u8) -> Vec<u8> {
     packet.extend_from_slice(&[16, 0, skin_layers & 0x7f, 255]);
     packet
 }
+pub fn using_item(id: i32, flags: u8) -> Vec<u8> {
+    let mut packet = vec![101];
+    put_varint(id, &mut packet);
+    packet.extend_from_slice(&[8, 0, flags, 255]);
+    packet
+}
+pub fn on_fire(id: i32, active: bool) -> Vec<u8> {
+    let mut packet = vec![101];
+    put_varint(id, &mut packet);
+    packet.extend_from_slice(&[0, 0, u8::from(active), 255]);
+    packet
+}
+pub fn sleep_pose(id: i32, bed: Option<[i32; 3]>) -> Vec<u8> {
+    let mut out = vec![101];
+    put_varint(id, &mut out);
+    out.extend_from_slice(&[
+        6,
+        21,
+        if bed.is_some() { 2 } else { 0 },
+        14,
+        15,
+        u8::from(bed.is_some()),
+    ]);
+    if let Some([x, y, z]) = bed {
+        let packed = ((i64::from(x) & 0x3ffffff) << 38)
+            | ((i64::from(z) & 0x3ffffff) << 12)
+            | (i64::from(y) & 0xfff);
+        out.extend_from_slice(&packed.to_be_bytes());
+    }
+    out.push(255);
+    out
+}
 
 pub fn health(health: f32, food: i32, saturation: f32) -> Vec<u8> {
     let mut packet = vec![106];

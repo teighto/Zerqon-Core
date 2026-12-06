@@ -1,4 +1,6 @@
 mod catalog;
+mod crops;
+pub use crops::Crop;
 mod geometry;
 mod placement;
 

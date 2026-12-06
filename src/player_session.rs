@@ -585,17 +585,15 @@ impl SessionInner {
                 .clone();
             let inventory_cleanup = match resources {
                 Some(resources) => {
+                    let checkpoint = resources
+                        .inventory
+                        .checkpoint()
+                        .await
+                        .map_err(|error| error.to_string());
                     let returned = if inner.state.drops.is_some() {
                         inner
                             .state
-                            .inventory_packet(
-                                inner.uuid,
-                                inner.id,
-                                &resources.inventory,
-                                19,
-                                vec![0],
-                                true,
-                            )
+                            .close_inventory(inner.uuid, inner.id, &resources.inventory)
                             .await
                             .map_err(|error| error.to_string())
                     } else {
@@ -606,7 +604,7 @@ impl SessionInner {
                         .close_and_drain()
                         .await
                         .map_err(|error| error.to_string());
-                    match (returned, drained) {
+                    match (checkpoint.and(returned), drained) {
                         (Ok(()), result) | (result, Ok(())) => result,
                         (Err(first), Err(second)) => Err(format!("{first}; {second}")),
                     }

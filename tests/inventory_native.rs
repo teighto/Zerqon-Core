@@ -177,6 +177,13 @@ struct TabEntry {
 }
 
 struct Client {
+    sun: Option<u64>,
+    sleeping: Option<[i32; 3]>,
+    raining: bool,
+    container: i32,
+    menu_type: Option<i32>,
+    menu_data: BTreeMap<i16, i16>,
+    experience: i32,
     position: [f64; 3],
     socket: TcpStream,
     uuid: Uuid,
@@ -187,6 +194,7 @@ struct Client {
     tab: BTreeMap<Uuid, TabEntry>,
     block_updates: BTreeMap<[i32; 3], i32>,
     health: Option<f32>,
+    food: Option<(i32, f32)>,
 }
 
 fn read_bool(body: &mut &[u8]) -> bool {
@@ -238,6 +246,20 @@ fn read_stack(data: &mut &[u8]) -> Option<Stack> {
 }
 
 impl Client {
+    async fn menu_click(&mut self, slot: i16, button: u8, mode: i32) -> Snapshot {
+        let mut body = crafting_click_body(slot, button, mode, self.snapshot.state, false);
+        body[0] = self.container as u8;
+        self.send(18, &body).await;
+        self.ordered_snapshot().await
+    }
+    async fn close_menu(&mut self) -> Snapshot {
+        self.send(19, &[self.container as u8]).await;
+        self.ordered_snapshot().await
+    }
+    async fn use_block(&mut self, position: [i32; 3], sequence: i32) {
+        self.send(66, &place_body(position, sequence)).await;
+        self.ordered_snapshot().await;
+    }
     async fn begin(address: &str, name: &str) -> TcpStream {
         let mut socket = TcpStream::connect(address).await.unwrap();
         let mut handshake = vec![0];
@@ -297,6 +319,13 @@ impl Client {
             hands: [None, None],
         };
         let mut client = Self {
+            sun: None,
+            sleeping: None,
+            raining: false,
+            container: 0,
+            menu_type: None,
+            menu_data: BTreeMap::new(),
+            experience: 0,
             position: [0.0; 3],
             socket,
             uuid,
@@ -307,6 +336,7 @@ impl Client {
             tab: BTreeMap::new(),
             block_updates: BTreeMap::new(),
             health: None,
+            food: None,
         };
         loop {
             let (id, body) = client.read().await;
@@ -344,15 +374,80 @@ impl Client {
     async fn inspect(&mut self, id: i32, body: &[u8]) {
         let mut view = body;
         match id {
+            115 => {
+                let game = i64::from_be_bytes(take(&mut view, 8).unwrap().try_into().unwrap());
+                assert!(game >= 0);
+                assert_eq!(get_varint(&mut view).unwrap(), 1);
+                assert_eq!(get_varint(&mut view).unwrap(), 0);
+                let mut solar = 0;
+                for shift in (0..64).step_by(7) {
+                    let b = take(&mut view, 1).unwrap()[0];
+                    solar |= u64::from(b & 127) << shift;
+                    if b < 128 {
+                        break;
+                    }
+                }
+                self.sun = Some(solar);
+                assert_eq!(take(&mut view, 8).unwrap(), [0, 0, 0, 0, 63, 128, 0, 0]);
+                assert!(view.is_empty());
+            }
+            39 if body.first() == Some(&1) => self.raining = true,
+            39 if body.first() == Some(&2) => self.raining = false,
+            101 => {
+                let entity = get_varint(&mut view).unwrap();
+                if entity == self.entity && view.starts_with(&[6, 21]) {
+                    let pose = view[2];
+                    view = &view[3..];
+                    assert_eq!(take(&mut view, 2).unwrap(), [14, 15]);
+                    self.sleeping = if read_bool(&mut view) {
+                        Some(read_block_position(&mut view))
+                    } else {
+                        None
+                    };
+                    assert_eq!(pose, if self.sleeping.is_some() { 2 } else { 0 });
+                    assert_eq!(view, [255]);
+                }
+            }
+            60 => {
+                self.menu_data.clear();
+                self.container = get_varint(&mut view).unwrap();
+                self.menu_type = Some(get_varint(&mut view).unwrap());
+                assert!(self.container > 0);
+            }
+            17 => {
+                let closed = get_varint(&mut view).unwrap();
+                if closed == self.container {
+                    self.container = 0;
+                    self.menu_type = None;
+                }
+            }
             106 => {
                 let health = f32::from_be_bytes(take(&mut view, 4).unwrap().try_into().unwrap());
                 assert!(health.is_finite() && (0.0..=20.0).contains(&health));
-                assert!((0..=20).contains(&get_varint(&mut view).unwrap()));
+                let food = get_varint(&mut view).unwrap();
+                assert!((0..=20).contains(&food));
                 let saturation =
                     f32::from_be_bytes(take(&mut view, 4).unwrap().try_into().unwrap());
                 assert!(saturation.is_finite() && (0.0..=20.0).contains(&saturation));
                 assert!(view.is_empty());
                 self.health = Some(health);
+                self.food = Some((food, saturation));
+            }
+            19 => {
+                let container = get_varint(&mut view).unwrap();
+                let index = i16::from_be_bytes(take(&mut view, 2).unwrap().try_into().unwrap());
+                let value = i16::from_be_bytes(take(&mut view, 2).unwrap().try_into().unwrap());
+                assert!(view.is_empty());
+                if container == self.container {
+                    self.menu_data.insert(index, value);
+                }
+            }
+            105 => {
+                let fraction = f32::from_be_bytes(take(&mut view, 4).unwrap().try_into().unwrap());
+                assert!((0.0..=1.0).contains(&fraction));
+                assert!(get_varint(&mut view).unwrap() >= 0);
+                self.experience = get_varint(&mut view).unwrap();
+                assert!(self.experience >= 0 && view.is_empty());
             }
             50 => {
                 self.entity = i32::from_be_bytes(take(&mut view, 4).unwrap().try_into().unwrap());
@@ -471,10 +566,19 @@ impl Client {
                 write_frame(&mut self.socket, &ack, None).await.unwrap();
             }
             18 => {
-                assert_eq!(get_varint(&mut view).unwrap(), 0);
+                assert_eq!(get_varint(&mut view).unwrap(), self.container);
                 self.snapshot.state = get_varint(&mut view).unwrap();
                 let count = get_varint(&mut view).unwrap();
-                assert_eq!(count, 46);
+                assert_eq!(
+                    count,
+                    match self.menu_type {
+                        Some(2) => 63,
+                        Some(5) => 90,
+                        Some(12) | None => 46,
+                        Some(14 | 10 | 22) => 39,
+                        other => panic!("unexpected menu type {other:?}"),
+                    }
+                );
                 self.snapshot.slots = (0..count).map(|_| read_stack(&mut view)).collect();
                 self.snapshot.cursor = read_stack(&mut view);
                 assert!(view.is_empty());
@@ -812,7 +916,7 @@ fn saved_inventory_in_mode(directory: &Path, uuid: Uuid, mode: &str) -> SavedInv
     let payload = snapshot.players[0].data().unwrap().to_vec();
     assert!((1..=MAX_PLAYER_RECORD_BYTES).contains(&payload.len()));
     let record: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-    assert_eq!(record["schema"], 1);
+    assert_eq!(record["schema"], 2);
     assert_eq!(record["world"], world.uuid().unwrap().to_string());
     assert_eq!(record["game_mode"], mode);
     assert!(record["previous_game_mode"].is_null());
@@ -2663,4 +2767,604 @@ async fn normal_world_building_interaction_and_real_item_pickup_persist() {
         assert!(live_drops(directory.path()).is_empty(),"picked overflow returned after stop");
         let world=WorldStore::open(directory.path().join("world")).unwrap();assert_eq!(world.load(dirt[0].div_euclid(16),dirt[2].div_euclid(16)).unwrap().unwrap().get_block(dirt[0].rem_euclid(16) as u8,y,dirt[2].rem_euclid(16) as u8),Some(block_id("minecraft:dirt") as u32));
     }).await.expect("normal building and item ownership scenario timed out");
+}
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft26.3 data"]
+async fn playable_workbench_shared_storage_break_and_restart() {
+    timeout(Duration::from_secs(70), async {
+        let directory = tempfile::tempdir().unwrap();
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3");
+        let catalog = zerqon_inventory::ItemCatalog::load(&data).unwrap();
+        let id = |key: &str| catalog.item_id(&format!("minecraft:{key}")).unwrap().0 as i32;
+        let stack = |key: &str, count| item_stack(id(key), count);
+        let mut server = Server::start_in_mode(directory.path(), "creative");
+        let mut client = Client::join(&server.address, "Menus").await;
+        let table = [2, 64, 0];
+        let chest = [2, 64, 2];
+        let other_chest = [1, 64, 2];
+        let barrel = [-2, 64, 2];
+        for (index, (name, position)) in [
+            ("crafting_table", table),
+            ("chest", chest),
+            ("chest", other_chest),
+            ("barrel", barrel),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            client.creative_stack(36, stack(name, 1)).await;
+            client
+                .use_block(
+                    [position[0], position[1] - 1, position[2]],
+                    700 + index as i32,
+                )
+                .await;
+            assert!(
+                client
+                    .block_updates
+                    .get(&position)
+                    .is_some_and(|state| *state > 0),
+                "{name}: {:?}",
+                client.block_updates
+            );
+        }
+        client.creative_stack(36, stack("oak_planks", 8)).await;
+        client.creative_stack(37, stack("stick", 2)).await;
+        client.use_block(table, 710).await;
+        assert_eq!(client.menu_type, Some(12));
+        client.menu_click(37, 0, 0).await;
+        for slot in [1, 2, 3] {
+            client.menu_click(slot, 1, 0).await;
+        }
+        client.menu_click(37, 0, 0).await;
+        client.menu_click(38, 0, 0).await;
+        for slot in [5, 8] {
+            client.menu_click(slot, 1, 0).await;
+        }
+        assert_eq!(client.snapshot.slots[0], stack("wooden_pickaxe", 1));
+        client.menu_click(0, 0, 1).await;
+        assert!(client.snapshot.slots[..10].iter().all(Option::is_none));
+        client.menu_click(37, 0, 0).await;
+        client.menu_click(1, 0, 0).await;
+        let closed = client.close_menu().await;
+        assert_eq!(client.container, 0);
+        assert_eq!(real_count(&closed, id("oak_planks")), 5);
+        assert_eq!(real_count(&closed, id("wooden_pickaxe")), 1);
+        let pick = closed
+            .slots
+            .iter()
+            .position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|stack| stack.item == id("wooden_pickaxe"))
+            })
+            .unwrap();
+        client.use_block(chest, 711).await;
+        assert_eq!(client.menu_type, Some(5));
+        client.menu_click((54 + pick - 9) as i16, 0, 1).await;
+        assert_eq!(client.snapshot.slots[0], stack("wooden_pickaxe", 1));
+        let mut viewer = Client::join(&server.address, "Viewer").await;
+        viewer.use_block(other_chest, 712).await;
+        assert_eq!(viewer.menu_type, Some(5));
+        assert_eq!(viewer.snapshot.slots[0], stack("wooden_pickaxe", 1));
+        viewer.menu_click(0, 0, 1).await;
+        client.ordered_snapshot().await;
+        assert!(client.snapshot.slots[..54].iter().all(Option::is_none));
+        let other_pick = viewer
+            .snapshot
+            .slots
+            .iter()
+            .position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|stack| stack.item == id("wooden_pickaxe"))
+            })
+            .unwrap();
+        viewer.menu_click(other_pick as i16, 0, 1).await;
+        client.ordered_snapshot().await;
+        assert_eq!(client.snapshot.slots[0], stack("wooden_pickaxe", 1));
+        viewer.close_menu().await;
+        client.close_menu().await;
+        client.creative_stack(36, stack("diamond", 7)).await;
+        client.use_block(barrel, 713).await;
+        assert_eq!(client.menu_type, Some(2));
+        client.menu_click(54, 0, 1).await;
+        assert_eq!(client.snapshot.slots[0], stack("diamond", 7));
+        client.close_menu().await;
+        client.creative_stack(36, None).await;
+        client.send(41, &destroy_body(0, barrel, 714)).await;
+        client.ordered_snapshot().await;
+        assert_eq!(client.block_updates[&barrel], 0);
+        let moved = [-2.5_f64, 64.0, 0.5];
+        let mut movement = Vec::new();
+        for coordinate in moved {
+            movement.extend_from_slice(&coordinate.to_be_bytes());
+        }
+        movement.push(1);
+        client.send(30, &movement).await;
+        client.ordered_snapshot().await;
+        drop(viewer);
+        server.player_left("Viewer").await;
+        drop(client);
+        server.player_left("Menus").await;
+        server.stop().await;
+        {
+            let store = WorldStore::open(directory.path().join("world")).unwrap();
+            let chunk = store.load(0, 0).unwrap().unwrap();
+            let payload: serde_json::Value =
+                serde_json::from_slice(chunk.block_entity(2, 64, 2).unwrap()).unwrap();
+            assert_eq!(payload["slots"][0]["item"], "minecraft:wooden_pickaxe");
+            let items = store.scan_drops(None, 64).unwrap();
+            assert!(
+                items.iter().any(|item| item.data().is_some_and(|bytes| {
+                    let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                    value["stack"]["item"] == "minecraft:diamond" && value["stack"]["count"] == 7
+                })),
+                "broken barrel contents were lost"
+            );
+        }
+        let mut server = Server::start(directory.path());
+        let mut client = Client::join(&server.address, "Menus").await;
+        assert_eq!(client.position, moved);
+        let mut movement = Vec::new();
+        for coordinate in [0.5_f64, 64.0, 0.5] {
+            movement.extend_from_slice(&coordinate.to_be_bytes());
+        }
+        movement.push(1);
+        client.send(30, &movement).await;
+        client.ordered_snapshot().await;
+        client.use_block(chest, 715).await;
+        assert_eq!(client.menu_type, Some(5));
+        assert_eq!(client.snapshot.slots[0], stack("wooden_pickaxe", 1));
+        client.menu_click(0, 0, 1).await;
+        client.close_menu().await;
+        assert_eq!(real_count(&client.snapshot, id("wooden_pickaxe")), 1);
+        client.command("gamemode survival").await;
+        client.chat_containing("Permission denied").await;
+        server.command("gamemode survival Menus");
+        assert_eq!(client.next_abilities().await.flags, 0);
+        server.command("give Menus oak_planks 3");
+        client.sync().await;
+        client.creative_stack(36, stack("diamond", 64)).await;
+        assert_eq!(real_count(&client.snapshot, id("oak_planks")), 3);
+        client.use_block([3, 63, 0], 716).await;
+        assert_eq!(real_count(&client.snapshot, id("oak_planks")), 2);
+        client.send(41, &destroy_body(0, [3, 64, 0], 717)).await;
+        client.ordered_snapshot().await;
+        tokio::time::sleep(Duration::from_millis(3200)).await;
+        client.send(41, &destroy_body(3, [3, 64, 0], 718)).await;
+        client.ordered_snapshot().await;
+        assert_eq!(client.block_updates[&[3, 64, 0]], 0);
+        client.use_block(table, 719).await;
+        client.menu_click(37, 0, 0).await;
+        client.menu_click(5, 0, 0).await;
+        assert_eq!(client.snapshot.slots[5], stack("oak_planks", 2));
+        server.child.kill().unwrap();
+        server.child.wait().unwrap();
+        drop(client);
+        drop(server);
+        let mut server = Server::start(directory.path());
+        let mut client = Client::join(&server.address, "Menus").await;
+        client.ordered_snapshot().await;
+        assert_eq!(client.login_mode.unwrap().current, 0);
+        assert_eq!(client.container, 0);
+        assert_eq!(real_count(&client.snapshot, id("oak_planks")), 2);
+        drop(client);
+        server.player_left("Menus").await;
+        server.stop().await;
+    })
+    .await
+    .expect("playable menu scenario timed out");
+}
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft26.3 data"]
+async fn furnaces_smelt_in_closed_menus_and_resume_after_restart() {
+    timeout(Duration::from_secs(70), async {
+        let directory = tempfile::tempdir().unwrap();
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3");
+        let catalog = zerqon_inventory::ItemCatalog::load(&data).unwrap();
+        let item = |key: &str, count| {
+            item_stack(
+                catalog.item_id(&format!("minecraft:{key}")).unwrap().0 as i32,
+                count,
+            )
+        };
+        let mut server = Server::start_in_mode(directory.path(), "creative");
+        let mut client = Client::join(&server.address, "Smelter").await;
+        let furnace = [2, 64, 0];
+        let blast = [2, 64, 2];
+        let smoker = [-2, 64, 0];
+        for (index, (name, position)) in [
+            ("furnace", furnace),
+            ("blast_furnace", blast),
+            ("smoker", smoker),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            client.creative_stack(36, item(name, 1)).await;
+            client
+                .use_block([position[0], 63, position[2]], 800 + index as i32)
+                .await;
+            assert!(
+                client
+                    .block_updates
+                    .get(&position)
+                    .is_some_and(|state| *state > 0),
+                "{name} was not placed"
+            );
+        }
+        for (index, (position, ingredient, menu_type)) in [
+            (furnace, "raw_gold", 14),
+            (blast, "raw_iron", 10),
+            (smoker, "beef", 22),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            client.creative_stack(36, item("coal", 1)).await;
+            client.creative_stack(37, item(ingredient, 2)).await;
+            client.creative_stack(38, item("dirt", 6)).await;
+            client.use_block(position, 810 + index as i32).await;
+            assert_eq!(client.menu_type, Some(menu_type));
+            client.menu_click(32, 0, 0).await;
+            client.menu_click(2, 0, 0).await;
+            assert!(client.snapshot.slots[2].is_none());
+            assert_eq!(client.snapshot.cursor, item("dirt", 6));
+            client.menu_click(1, 0, 0).await;
+            assert!(client.snapshot.slots[1].is_none());
+            assert_eq!(client.snapshot.cursor, item("dirt", 6));
+            client.menu_click(32, 0, 0).await;
+            client.menu_click(31, 0, 1).await;
+            assert_eq!(client.snapshot.slots[0], item(ingredient, 2));
+            client.menu_click(30, 0, 1).await;
+            client.close_menu().await;
+        }
+        client.use_block(blast, 820).await;
+        timeout(Duration::from_secs(12), async {
+            loop {
+                let (id, body) = client.read().await;
+                client.inspect(id, &body).await;
+                if client.snapshot.slots[2] == item("iron_ingot", 1) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("blast furnace did not cook");
+        assert_eq!(client.menu_data.get(&3), Some(&100));
+        client.close_menu().await;
+        client.use_block(furnace, 821).await;
+        assert!(
+            client.snapshot.slots[2].is_none(),
+            "ordinary furnace finished as fast as blast furnace"
+        );
+        assert_eq!(client.menu_data.get(&3), Some(&200));
+        assert!(client.menu_data[&2] > 0);
+        let before = client.menu_data[&2];
+        let uuid = client.uuid;
+        server.child.kill().unwrap();
+        server.child.wait().unwrap();
+        drop(client);
+        drop(server);
+        {
+            let store = WorldStore::open(directory.path().join("world")).unwrap();
+            let chunk = store.load(0, 0).unwrap().unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(chunk.block_entity(2, 64, 0).unwrap()).unwrap();
+            assert!(saved["cooking"]["elapsed"].as_i64().unwrap() >= i64::from(before));
+            assert!(saved["slots"][1].is_null(), "consumed coal reappeared");
+        }
+        let mut server = Server::start(directory.path());
+        let mut client = Client::join(&server.address, "Smelter").await;
+        client.use_block(furnace, 822).await;
+        timeout(Duration::from_secs(12), async {
+            loop {
+                if client.snapshot.slots[2] == item("gold_ingot", 1) {
+                    break;
+                }
+                let (id, body) = client.read().await;
+                client.inspect(id, &body).await;
+            }
+        })
+        .await
+        .expect("saved furnace did not resume cooking");
+        client.menu_click(2, 0, 1).await;
+        assert_eq!(client.experience, 1);
+        assert!(client.snapshot.slots[2].is_none());
+        client.close_menu().await;
+        client.use_block(smoker, 823).await;
+        assert_eq!(client.menu_type, Some(22));
+        assert!(client.snapshot.slots[2].as_ref().is_some_and(
+            |stack| Some(stack.item) == item("cooked_beef", 1).as_ref().map(|v| v.item)
+        ));
+        client.close_menu().await;
+        drop(client);
+        server.player_left("Smelter").await;
+        server.stop().await;
+        let store = WorldStore::open(directory.path().join("world")).unwrap();
+        let saved = store
+            .snapshot_domain(&[], &[PlayerKey::new(uuid)], &[])
+            .unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(saved.players[0].data().unwrap()).unwrap();
+        assert_eq!(record["experience"], 1);
+    })
+    .await
+    .expect("furnace gameplay timed out");
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn survival_eating_after_sprinting_survives_restart() {
+    async fn give_and_select(
+        server: &mut Server,
+        player: &mut Client,
+        catalog: &zerqon_inventory::ItemCatalog,
+        name: &str,
+        n: u8,
+    ) {
+        server.command(&format!("give Hiker {name} {n}"));
+        player.sync().await;
+        let id = catalog.item_id(&format!("minecraft:{name}")).unwrap().0 as i32;
+        let slot = player.snapshot.slots[36..45]
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|s| s.item == id))
+            .expect("given item in hotbar");
+        player.send(54, &(slot as i16).to_be_bytes()).await;
+        player.ordered_snapshot().await;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = Server::start_in_mode(directory.path(), "survival");
+    let mut player = Client::join(&server.address, "Hiker").await;
+    server.command("give Hiker mushroom_stew 1");
+    player.sync().await;
+    let stew = player.snapshot.slots[36].clone().unwrap();
+    let use_food = |seq| {
+        let mut body = vec![0, seq];
+        body.extend_from_slice(&[0; 8]);
+        body
+    };
+    player.send(67, &use_food(1)).await;
+    player.ordered_snapshot().await;
+    assert_eq!(player.food, Some((20, 5.0)));
+    player.send(43, &[65]).await;
+    for step in 0..70 {
+        let mut body = Vec::new();
+        for coordinate in [if step % 2 == 0 { 4.5_f64 } else { 0.5 }, 64.0, 0.5] {
+            body.extend_from_slice(&coordinate.to_be_bytes());
+        }
+        body.push(1);
+        player.send(30, &body).await;
+    }
+    player.send(43, &[0]).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    player.ordered_snapshot().await;
+    let hungry = player.food.unwrap();
+    assert!(
+        hungry.0 < 20 && hungry.1 == 0.0,
+        "sprinting left food at {hungry:?}"
+    );
+    player.send(67, &use_food(2)).await;
+    player.send(41, &destroy_body(6, [0, 0, 0], 3)).await;
+    tokio::time::sleep(Duration::from_millis(1900)).await;
+    player.ordered_snapshot().await;
+    assert_eq!(player.food.unwrap(), hungry);
+    assert_eq!(player.snapshot.slots[36], Some(stew.clone()));
+    player.send(67, &use_food(4)).await;
+    tokio::time::sleep(Duration::from_millis(2150)).await;
+    player.ordered_snapshot().await;
+    let fed = player.food.unwrap();
+    assert_eq!(fed.0, (hungry.0 + 6).min(20));
+    assert!((fed.1 - 7.2).abs() < 0.001);
+    let catalog = zerqon_inventory::ItemCatalog::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3"),
+    )
+    .unwrap();
+    assert_eq!(
+        player.snapshot.slots[36],
+        item_stack(catalog.item_id("minecraft:bowl").unwrap().0 as i32, 1)
+    );
+    drop(player);
+    server.player_left("Hiker").await;
+    server.stop().await;
+    let mut server = Server::start(directory.path());
+    let mut player = Client::join(&server.address, "Hiker").await;
+    assert_eq!(player.food, Some(fed));
+    assert_eq!(
+        player.snapshot.slots[36],
+        item_stack(catalog.item_id("minecraft:bowl").unwrap().0 as i32, 1)
+    );
+    let blocks = zerqon_blocks::Catalog::embedded().unwrap();
+    let soil = [2, 63, 1];
+    let plant = [2, 64, 1];
+    give_and_select(&mut server, &mut player, &catalog, "wooden_hoe", 1).await;
+    player.use_block(soil, 9).await;
+    assert_eq!(
+        blocks
+            .state(zerqon_blocks::StateId(player.block_updates[&soil] as u32))
+            .unwrap()
+            .key(),
+        "minecraft:farmland"
+    );
+    assert_eq!(player.snapshot.hands[0].as_ref().unwrap().damage, 1);
+    give_and_select(&mut server, &mut player, &catalog, "wheat_seeds", 1).await;
+    player.use_block(soil, 10).await;
+    assert_eq!(
+        blocks
+            .state(zerqon_blocks::StateId(player.block_updates[&plant] as u32))
+            .unwrap()
+            .property("age"),
+        Some("0")
+    );
+    give_and_select(&mut server, &mut player, &catalog, "bone_meal", 4).await;
+    for seq in 11..15 {
+        player.use_block(plant, seq).await;
+    }
+    assert_eq!(
+        blocks
+            .state(zerqon_blocks::StateId(player.block_updates[&plant] as u32))
+            .unwrap()
+            .property("age"),
+        Some("7")
+    );
+    player.send(41, &destroy_body(0, plant, 16)).await;
+    player.ordered_snapshot().await;
+    assert_eq!(player.block_updates[&plant], 0);
+    give_and_select(&mut server, &mut player, &catalog, "water_bucket", 1).await;
+    let mut use_bucket = vec![0, 17];
+    use_bucket.extend_from_slice(&(-90.0_f32).to_be_bytes());
+    use_bucket.extend_from_slice(&42.0_f32.to_be_bytes());
+    player.send(67, &use_bucket).await;
+    player.ordered_snapshot().await;
+    assert_eq!(
+        blocks
+            .state(zerqon_blocks::StateId(
+                player.block_updates[&[2, 64, 0]] as u32
+            ))
+            .unwrap()
+            .key(),
+        "minecraft:water"
+    );
+    assert_eq!(
+        player.snapshot.hands[0],
+        item_stack(catalog.item_id("minecraft:bucket").unwrap().0 as i32, 1)
+    );
+    use_bucket[1] = 18;
+    player.send(67, &use_bucket).await;
+    player.ordered_snapshot().await;
+    assert_eq!(player.block_updates[&[2, 64, 0]], 0);
+    assert_eq!(
+        player.snapshot.hands[0],
+        item_stack(
+            catalog.item_id("minecraft:water_bucket").unwrap().0 as i32,
+            1
+        )
+    );
+    drop(player);
+    server.player_left("Hiker").await;
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn world_clock_beds_weather_and_respawn() {
+    timeout(Duration::from_secs(75), async {
+        async fn until(client: &mut Client, ready: impl Fn(&Client) -> bool) {
+            timeout(Duration::from_secs(12), async {
+                while !ready(client) {
+                    let (id, body) = client.read().await;
+                    client.inspect(id, &body).await;
+                }
+            })
+            .await
+            .expect("world state did not reach the expected value");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = Server::start_in_mode(dir.path(), "survival");
+        let mut first = Client::join(&server.address, "Sleeper").await;
+        let mut second = Client::join(&server.address, "Neighbor").await;
+        let start = first.position;
+        assert!(first.sun.is_some());
+        server.command("give Sleeper red_bed 1");
+        first.sync().await;
+        server.command("give Neighbor straw_bed 1");
+        second.sync().await;
+        first.use_block([2, 63, 0], 31).await;
+        second.use_block([-2, 63, 0], 32).await;
+        let foot = [2, 64, 0];
+        let head = [2, 64, 1];
+        let straw_foot = [-2, 64, 0];
+        let straw_head = [-2, 64, 1];
+        let blocks = zerqon_blocks::Catalog::embedded().unwrap();
+        for (pos, part) in [(foot, "foot"), (head, "head")] {
+            let state = blocks
+                .state(zerqon_blocks::StateId(first.block_updates[&pos] as u32))
+                .unwrap();
+            assert_eq!(state.key(), "minecraft:red_bed");
+            assert_eq!(state.property("part"), Some(part));
+        }
+        first.use_block(foot, 33).await;
+        assert!(first.sleeping.is_none());
+        server.command("time set night");
+        until(&mut first, |c| {
+            c.sun.is_some_and(|s| (13000..14000).contains(&s))
+        })
+        .await;
+        first.use_block(foot, 34).await;
+        assert_eq!(first.sleeping, Some(head));
+        second.use_block(head, 35).await;
+        assert!(second.sleeping.is_none());
+        let mut leave = Vec::new();
+        put_varint(first.entity, &mut leave);
+        leave.extend_from_slice(&[0, 0]);
+        first.send(42, &leave).await;
+        until(&mut first, |c| c.sleeping.is_none() && c.position != start).await;
+        first.ordered_snapshot().await;
+        first.use_block(head, 36).await;
+        assert_eq!(first.sleeping, Some(head));
+        tokio::time::sleep(Duration::from_millis(5150)).await;
+        first.ordered_snapshot().await;
+        assert_eq!(first.sleeping, Some(head));
+        assert!(first.sun.unwrap() < 24000);
+        second.use_block(straw_foot, 37).await;
+        until(&mut second, |c| {
+            c.sun.is_some_and(|s| (24000..24500).contains(&s)) && c.sleeping.is_none()
+        })
+        .await;
+        until(&mut first, |c| {
+            c.block_updates.get(&straw_head) == Some(&0) && c.sleeping.is_none()
+        })
+        .await;
+        assert_eq!(first.block_updates[&straw_foot], 0);
+        server.command("weather thunder 60s");
+        until(&mut first, |c| c.raining).await;
+        first.use_block(head, 38).await;
+        assert_eq!(first.sleeping, Some(head));
+        first.send(42, &leave).await;
+        until(&mut first, |c| c.sleeping.is_none()).await;
+        let uuid = first.uuid;
+        drop(first);
+        server.player_left("Sleeper").await;
+        drop(second);
+        server.player_left("Neighbor").await;
+        server.stop().await;
+        {
+            let store = WorldStore::open(dir.path().join("world")).unwrap();
+            let key = PlayerKey::new(uuid);
+            let read = store.snapshot_domain(&[], &[key], &[]).unwrap();
+            let mut record: serde_json::Value =
+                serde_json::from_slice(read.players[0].data().unwrap()).unwrap();
+            assert_eq!(record["respawn_bed"], serde_json::json!(head));
+            record["location"]["xyz"] = serde_json::json!(start);
+            record["location"]["health"] = 0.into();
+            store
+                .commit_domain(
+                    Uuid::new_v4(),
+                    &read,
+                    &[],
+                    &[zerqon_world::PlayerWrite {
+                        key,
+                        replacement: serde_json::to_vec(&record).unwrap().into(),
+                    }],
+                    &[],
+                )
+                .unwrap();
+        }
+        let mut server = Server::start(dir.path());
+        let mut first = Client::join(&server.address, "Sleeper").await;
+        assert!(first.raining && first.sun.unwrap() >= 24000);
+        assert_eq!(first.health, Some(0.0));
+        first.send(12, &[0]).await;
+        until(&mut first, |c| {
+            c.health == Some(20.0) && c.position != start
+        })
+        .await;
+        assert_eq!(first.position, [3.5, 64.0, 1.5]);
+        server.command("weather clear");
+        until(&mut first, |c| !c.raining).await;
+        drop(first);
+        server.player_left("Sleeper").await;
+        server.stop().await;
+    })
+    .await
+    .expect("daylight scenario timed out");
 }

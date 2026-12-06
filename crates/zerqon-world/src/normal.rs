@@ -12,6 +12,7 @@ pub struct NormalPalette {
     pub deepslate: u32,
     pub dirt: u32,
     pub grass: u32,
+    pub short_grass: u32,
     pub sand: u32,
     pub sandstone: u32,
     pub gravel: u32,
@@ -121,6 +122,22 @@ impl NormalGenerator {
                 }
             }
         }
+        for (index, column) in columns.iter().enumerate() {
+            let surface = (column.height - MIN_Y) as usize * 256 + index;
+            let above = surface + 256;
+            if blocks[surface] == self.palette.grass
+                && blocks.get(above) == Some(&self.palette.air)
+                && hash(
+                    self.seed,
+                    origin_x + (index % 16) as i64,
+                    91,
+                    origin_z + (index / 16) as i64,
+                )
+                .is_multiple_of(9)
+            {
+                blocks[above] = self.palette.short_grass;
+            }
+        }
         let sections = std::array::from_fn(|section| {
             let offset = section * SECTION_VOLUME;
             let states = &blocks[offset..offset + SECTION_VOLUME];
@@ -134,6 +151,7 @@ impl NormalGenerator {
             x: chunk_x,
             z: chunk_z,
             sections,
+            block_entities: Default::default(),
         }
     }
 
@@ -415,6 +433,7 @@ mod tests {
             deepslate: 3,
             dirt: 4,
             grass: 5,
+            short_grass: 22,
             sand: 6,
             sandstone: 7,
             gravel: 8,

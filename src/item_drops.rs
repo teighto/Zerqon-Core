@@ -525,6 +525,61 @@ impl ItemDrops {
 }
 
 impl DropLease {
+    pub fn deliver_animal(
+        &mut self,
+        animal: Uuid,
+        loot: zerqon_entities::AnimalDrop,
+    ) -> Result<bool> {
+        let meat = match loot.kind {
+            zerqon_entities::MobKind::Pig => "minecraft:porkchop",
+            zerqon_entities::MobKind::Cow => "minecraft:beef",
+            _ => return Err("invalid animal drop".into()),
+        };
+        let store = self.service.world.storage();
+        for (name, count) in [(meat, loot.meat), ("minecraft:leather", loot.leather)] {
+            if count == 0 {
+                continue;
+            }
+            let key = DropKey::new(Uuid::new_v3(&animal, name.as_bytes()));
+            let reads = store.snapshot_domain(&[], &[], &[key])?;
+            // A tombstone also means this item was delivered before a restart.
+            if reads.drops[0].revision() != 0 {
+                continue;
+            }
+            let id = self
+                .service
+                .catalog
+                .item_id(name)
+                .ok_or("animal drop missing from registry")?;
+            let stack = zerqon_inventory::ItemStack::new(id, count, Default::default())?;
+            let mut record = mined_record(key, stack, loot.position.map(|v| v.floor() as i32));
+            record.position = loot.position;
+            let cost = self
+                .encode(key, &record)?
+                .data
+                .len()
+                .saturating_mul(2)
+                .saturating_add(4096);
+            if self.live.items.len() >= self.service.maximum
+                || self.live.bytes.saturating_add(cost) > self.service.memory
+            {
+                return Ok(false);
+            }
+            let write = self.stage(key, record)?;
+            let receipt = store
+                .commit_domain(Uuid::new_v4(), &reads, &[], &[], &[write])
+                .inspect_err(|_| {
+                    if store.check_available().is_err() {
+                        self.service.world.stop_after_storage_failure();
+                    }
+                })?;
+            if let Err(error) = self.publish_new(receipt.revision) {
+                self.service.world.stop_after_storage_failure();
+                return Err(error);
+            }
+        }
+        Ok(true)
+    }
     pub fn item(&self, key: DropKey) -> Option<(i32, DropRecord, u64)> {
         self.live
             .items

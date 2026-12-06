@@ -5,6 +5,7 @@ use std::{
 };
 use uuid::Uuid;
 mod navigation;
+pub use navigation::Brain as NavigationState;
 mod physics;
 pub use physics::{
     Movement, PhysicsError, body_bounds, clip_motion, clip_shapes, move_mob, scaled_bounds,
@@ -71,6 +72,11 @@ pub struct Mob {
     pub forced_age: i32,
     #[serde(default)]
     pub love_ticks: u16,
+    #[serde(default, skip_serializing_if = "zero_fire")]
+    pub fire_ticks: u8,
+}
+fn zero_fire(ticks: &u8) -> bool {
+    *ticks == 0
 }
 
 impl Mob {
@@ -94,6 +100,19 @@ pub struct Snapshot {
     pub tick: u64,
     pub random_state: u64,
     pub entities: Vec<Mob>,
+    #[serde(default, deserialize_with = "deserialize_navigation")]
+    pub navigation: BTreeMap<i32, NavigationState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_loot: BTreeMap<Uuid, AnimalDrop>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnimalDrop {
+    pub kind: MobKind,
+    #[serde(with = "array_bits")]
+    pub position: [f64; 3],
+    pub meat: u8,
+    pub leather: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -158,6 +177,10 @@ pub enum EntityChange {
         id: i32,
         health: f32,
     },
+    Burning {
+        id: i32,
+        active: bool,
+    },
     Love {
         id: i32,
     },
@@ -206,8 +229,15 @@ pub struct EntityWorld {
     physics: physics::Scratch,
     blocked: BTreeMap<i32, PhysicsError>,
     brains: BTreeMap<i32, navigation::Brain>,
+    pending_loot: BTreeMap<Uuid, AnimalDrop>,
 }
 impl EntityWorld {
+    pub fn pending_loot(&self) -> &BTreeMap<Uuid, AnimalDrop> {
+        &self.pending_loot
+    }
+    pub fn confirm_loot(&mut self, id: Uuid) {
+        self.pending_loot.remove(&id);
+    }
     pub fn new(seed: u64, capacity: usize) -> Result<Self, EntityError> {
         if !(1..=MAX_ENTITIES).contains(&capacity) {
             return Err(EntityError::Invalid("capacity must be 1..=10000"));
@@ -222,6 +252,7 @@ impl EntityWorld {
             physics: physics::Scratch::default(),
             blocked: BTreeMap::new(),
             brains: BTreeMap::new(),
+            pending_loot: BTreeMap::new(),
         })
     }
     pub fn spawn(
@@ -260,6 +291,7 @@ impl EntityWorld {
             age: 0,
             forced_age: 0,
             love_ticks: 0,
+            fire_ticks: 0,
         };
         self.insert(mob.clone());
         Ok(EntityChange::Spawned(mob))
@@ -653,6 +685,27 @@ impl EntityWorld {
             return Err(EntityError::Invalid("damage must be finite and positive"));
         }
         let mob = self.entities.get_mut(&id).ok_or(EntityError::Missing)?;
+        if amount >= mob.health && !mob.is_baby() && matches!(mob.kind, MobKind::Pig | MobKind::Cow)
+        {
+            if self.pending_loot.len() >= MAX_ENTITIES {
+                return Err(EntityError::Capacity);
+            }
+            let meat = 1 + (random(&mut self.random_state) % 3) as u8;
+            let leather = if mob.kind == MobKind::Cow {
+                (random(&mut self.random_state) % 3) as u8
+            } else {
+                0
+            };
+            self.pending_loot.insert(
+                mob.uuid,
+                AnimalDrop {
+                    kind: mob.kind,
+                    position: mob.position,
+                    meat,
+                    leather,
+                },
+            );
+        }
         mob.health = (mob.health - amount).max(0.0);
         mob.love_ticks = 0;
         let mut changes = vec![EntityChange::Health {
@@ -661,6 +714,36 @@ impl EntityWorld {
         }];
         if mob.health == 0.0 {
             changes.push(self.remove_with_reason(id, RemovalReason::Killed)?);
+        }
+        Ok(changes)
+    }
+    /// Advance one second of sunlight exposure for a loaded zombie.
+    pub fn zombie_sunlight(
+        &mut self,
+        id: i32,
+        sun: bool,
+        wet: bool,
+    ) -> Result<Vec<EntityChange>, EntityError> {
+        let mob = self.entities.get_mut(&id).ok_or(EntityError::Missing)?;
+        if mob.kind != MobKind::Zombie {
+            return Ok(Vec::new());
+        }
+        let was_burning = mob.fire_ticks > 0;
+        if wet {
+            mob.fire_ticks = 0;
+        } else if sun && random(&mut self.random_state).is_multiple_of(3) {
+            mob.fire_ticks = 160;
+        }
+        let damage = mob.fire_ticks > 0;
+        mob.fire_ticks = mob.fire_ticks.saturating_sub(20);
+        let active = mob.fire_ticks > 0;
+        let mut changes = if damage {
+            self.damage(id, 1.0)?
+        } else {
+            Vec::new()
+        };
+        if active != was_burning {
+            changes.push(EntityChange::Burning { id, active });
         }
         Ok(changes)
     }
@@ -785,6 +868,7 @@ impl EntityWorld {
             age: -24000,
             forced_age: 0,
             love_ticks: 0,
+            fire_ticks: 0,
         };
         for parent in [first, second] {
             let mob = self.entities.get_mut(&parent).ok_or(EntityError::Missing)?;
@@ -911,13 +995,37 @@ impl EntityWorld {
             tick: self.tick,
             random_state: self.random_state,
             entities: self.entities.values().cloned().collect(),
+            navigation: self.brains.clone(),
+            pending_loot: self.pending_loot.clone(),
         }
     }
     pub fn restore(snapshot: Snapshot, capacity: usize) -> Result<Self, EntityError> {
         if !matches!(snapshot.schema, 1 | 2) {
             return Err(EntityError::Invalid("unsupported entity snapshot schema"));
         }
+        if snapshot.tick > u64::MAX - 60000
+            || snapshot.navigation.len() > snapshot.entities.len()
+            || (snapshot.schema == 1 && !snapshot.navigation.is_empty())
+        {
+            return Err(EntityError::Invalid("invalid navigation snapshot bounds"));
+        }
         let mut world = Self::new(snapshot.random_state, capacity)?;
+        if snapshot.pending_loot.len() > MAX_ENTITIES
+            || (snapshot.schema == 1 && !snapshot.pending_loot.is_empty())
+            || snapshot.pending_loot.iter().any(|(id, drop)| {
+                id.is_nil()
+                    || !valid_position(drop.position)
+                    || !(1..=3).contains(&drop.meat)
+                    || match drop.kind {
+                        MobKind::Pig => drop.leather != 0,
+                        MobKind::Cow => drop.leather > 2,
+                        MobKind::Zombie => true,
+                    }
+            })
+        {
+            return Err(EntityError::Invalid("invalid pending animal drops"));
+        }
+        world.pending_loot = snapshot.pending_loot;
         if snapshot.entities.len() > capacity {
             return Err(EntityError::Capacity);
         }
@@ -942,6 +1050,8 @@ impl EntityWorld {
                     .all(|v| v.is_finite() && v.abs() <= BORDER)
                 || mob.wander_ticks > 120
                 || mob.attack_cooldown > 20
+                || mob.fire_ticks > 160
+                || (mob.kind != MobKind::Zombie && mob.fire_ticks != 0)
                 || !(-24000..=24000).contains(&mob.age)
                 || !(0..=24000).contains(&mob.forced_age)
                 || mob.love_ticks > 600
@@ -951,12 +1061,41 @@ impl EntityWorld {
             {
                 return Err(EntityError::Invalid("invalid entity snapshot state"));
             }
-            if world.entities.contains_key(&mob.id) || world.identities.contains(&mob.uuid) {
+            if world.entities.contains_key(&mob.id)
+                || world.identities.contains(&mob.uuid)
+                || world.pending_loot.contains_key(&mob.uuid)
+            {
                 return Err(EntityError::Duplicate);
             }
             world.insert(mob);
         }
         world.tick = snapshot.tick;
+        for (id, brain) in snapshot.navigation {
+            let point_valid = |point: [f64; 3]| {
+                point.iter().all(|v| v.is_finite())
+                    && point[0].abs() <= 30_000_016.0
+                    && point[2].abs() <= 30_000_016.0
+                    && (-2048.0..=2048.0).contains(&point[1])
+            };
+            if !world.entities.contains_key(&id)
+                || brain.path.len() > 128
+                || brain.path.iter().any(|point| !point_valid(*point))
+                || !point_valid(brain.flee_from)
+                || brain
+                    .goal
+                    .is_some_and(|goal| !point_valid(goal.map(f64::from)))
+                || brain
+                    .partner
+                    .is_some_and(|partner| partner <= 0 || partner == id)
+                || brain.courtship > 60
+                || [brain.next_path, brain.panic_until, brain.rest_until]
+                    .into_iter()
+                    .any(|deadline| deadline.saturating_sub(world.tick) > 200)
+            {
+                return Err(EntityError::Invalid("invalid navigation snapshot state"));
+            }
+            world.brains.insert(id, brain);
+        }
         Ok(world)
     }
     pub fn try_natural_spawn(
@@ -1179,6 +1318,29 @@ mod array_bits {
     {
         Ok(<[u64; N]>::deserialize(deserializer)?.map(f64::from_bits))
     }
+}
+
+fn deserialize_navigation<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<i32, NavigationState>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+    struct NavigationVisitor;
+    impl<'de> Visitor<'de> for NavigationVisitor {
+        type Value = BTreeMap<i32, NavigationState>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("bounded navigation states keyed by entity ID")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+            let mut result = BTreeMap::new();
+            while let Some((id, state)) = entries.next_entry::<i32, NavigationState>()? {
+                if result.len() >= MAX_ENTITIES || result.insert(id, state).is_some() {
+                    return Err(A::Error::custom("duplicate or excessive navigation state"));
+                }
+            }
+            Ok(result)
+        }
+    }
+    deserializer.deserialize_map(NavigationVisitor)
 }
 mod float_bits {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};

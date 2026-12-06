@@ -1,11 +1,15 @@
 mod catalog;
+mod cooking;
 mod crafting;
+mod food;
 mod inventory;
 mod types;
 mod wire;
 
 pub use catalog::{ComponentDef, ItemCatalog, ItemDef};
+pub use cooking::*;
 pub use crafting::*;
+pub use food::Food;
 pub use inventory::*;
 pub use types::*;
 pub use wire::*;

@@ -14,7 +14,9 @@ const REMAINDERS_SHA256: &str = "bc627336ec9e71cbe791e524d9ce057c7641530d5c43449
 
 pub struct CraftingData {
     pub recipes: CraftingRecipes,
+    pub table_recipes: CraftingRecipes,
     pub remainders: CraftingRemainders,
+    pub cooking: zerqon_inventory::CookingBook,
 }
 
 #[derive(Deserialize)]
@@ -61,10 +63,52 @@ impl CraftingData {
             ));
         }
         Ok(Self {
+            cooking: load_cooking(catalog, &recipes, &tags)?,
             recipes: CraftingRecipes::from_json(catalog, &recipes, &tags)?,
+            table_recipes: CraftingRecipes::from_json_for_grid(catalog, &recipes, &tags, 3)?,
             remainders: compile_remainders(catalog, &facts.remainders)?,
         })
     }
+}
+
+fn load_cooking(
+    catalog: &ItemCatalog,
+    recipes: &BTreeMap<String, Value>,
+    tags: &BTreeMap<String, Value>,
+) -> Result<zerqon_inventory::CookingBook, CraftingDataError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Facts {
+        schema: u32,
+        minecraft: String,
+        protocol: u32,
+        server_sha256: String,
+        fuels: BTreeMap<String, [(u32, f32); 2]>,
+    }
+    let data: Facts = serde_json::from_slice(include_bytes!("../tools/cooking-data/26.3.json"))?;
+    if data.schema != 1
+        || data.minecraft != "26.3"
+        || data.protocol != 777
+        || data.server_sha256 != "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6"
+        || data.fuels.len() != 347
+    {
+        return Err(CraftingDataError::Invalid("cooking fuel identity differs"));
+    }
+    let fuels = data
+        .fuels
+        .into_iter()
+        .map(|(name, values)| {
+            Ok((
+                catalog
+                    .item_id(&name)
+                    .ok_or(CraftingDataError::Invalid("unknown cooking fuel"))?,
+                values.map(|(ticks, speed)| zerqon_inventory::CookingFuel { ticks, speed }),
+            ))
+        })
+        .collect::<Result<_, CraftingDataError>>()?;
+    Ok(zerqon_inventory::CookingBook::from_json(
+        catalog, recipes, tags, fuels,
+    )?)
 }
 
 #[derive(Debug, thiserror::Error)]

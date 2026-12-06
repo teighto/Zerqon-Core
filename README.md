@@ -40,7 +40,7 @@ Ryzen 9 9900X, 32 GB RAM, Samsung 970 EVO Plus; WSL2 with ext4, Rust 1.97 releas
 
 Speed, time and CPU are medians; RSS is the highest observed value. The error bars show the slowest and fastest runs. CPU at 100% means one logical core. RAM describes this storage test; a game server also needs memory for players, plugins and other services.
 
-Reusing chunk buffers improved throughput by 7–35% in this workload. The timer excludes world import, generation, lighting, entities and network delivery. Normal terrain generation in Rust and pregeneration are not ready yet, so there are no speed figures for them.
+Reusing chunk buffers improved throughput by 7–35% in this workload. The timer excludes world import, generation, lighting, entities and network delivery. The Rust generator creates normal terrain. Its generation speed and pregeneration throughput were not measured in this benchmark.
 
 [Measurements and run details](docs/benchmarks/ordinary-chunks.json) · [Repeat the test](https://github.com/teighto/Zerqon-Core/tree/main/crates/zerqon-world#ordinary-terrain-block-loading)
 
@@ -53,7 +53,7 @@ chmod +x zerqon
 ./zerqon
 ```
 
-On Windows, run `zerqon.exe`.
+On Windows, run `START.cmd` or `zerqon.exe`. Join with Minecraft Java 26.3 at `localhost:25565`. [Gameplay and commands](docs/GAMEPLAY.md#english)
 
 The first start creates the configuration files. Read the [Minecraft EULA](https://aka.ms/MinecraftEULA), set `eula=true` if you agree, then start again. Zerqon prepares the game data automatically and downloads Java 25 if needed. Downloads normally stay in `.cache/`. On Windows, Java uses a [separate user cache](docs/CONFIGURATION.md) when the server path contains non-ASCII characters. Python is not needed to run the server.
 
@@ -126,7 +126,7 @@ Ryzen 9 9900X, 32 ГБ RAM, Samsung 970 EVO Plus; WSL2 с ext4, Rust 1.97, relea
 
 Для скорости, времени и CPU указана медиана; для RSS — наибольшее измеренное значение. Отметки на графике показывают самый медленный и самый быстрый прогоны. 100% CPU означает одно логическое ядро. Память указана для этого теста хранилища; игровому серверу дополнительно нужна память для игроков, плагинов и остальных служб.
 
-После удаления лишней копии чанка чтение ускорилось на 7–35% в этом тесте. Импорт мира, генерация, освещение, сущности и отправка по сети в замер не входят. Обычная генерация на Rust и предгенерация пока не готовы, поэтому цифр их скорости ещё нет.
+После удаления лишней копии чанка чтение ускорилось на 7–35% в этом тесте. Импорт мира, генерация, освещение, сущности и отправка по сети в замер не входят. Обычный мир создаёт генератор на Rust. Скорость генерации и предгенерации в этом замере не измерялась.
 
 [Замеры и параметры прогонов](docs/benchmarks/ordinary-chunks.json) · [Как повторить тест](https://github.com/teighto/Zerqon-Core/tree/main/crates/zerqon-world#ordinary-terrain-block-loading)
 
@@ -139,7 +139,7 @@ chmod +x zerqon
 ./zerqon
 ```
 
-На Windows запустите `zerqon.exe`.
+На Windows запустите `START.cmd` или `zerqon.exe`. На том же компьютере подключайтесь из Minecraft Java 26.3 к `localhost:25565`. [Игровые механики и команды](docs/GAMEPLAY.md#русский)
 
 Первый запуск создаёт настройки. Прочитайте [Minecraft EULA](https://aka.ms/MinecraftEULA), при согласии установите `eula=true` и запустите сервер ещё раз. Игровые данные и нужная Java 25 загрузятся автоматически. Обычно загрузки хранятся в `.cache/`. Если путь сервера содержит кириллицу или другие символы вне ASCII, на Windows Java скачивается в [отдельный кеш пользователя](docs/CONFIGURATION.md). Python для запуска не нужен.
 

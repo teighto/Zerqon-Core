@@ -558,6 +558,13 @@ struct ReceivedPacket {
     packet: Result<InboundPacket>,
     counted: bool,
 }
+struct Meal {
+    hand: zerqon_inventory::Hand,
+    stack: zerqon_inventory::ItemStack,
+    slot: usize,
+    finish_tick: u64,
+    mode: crate::game_mode::GameMode,
+}
 
 struct PendingNotice {
     next: crate::updates::NotificationState,
@@ -693,18 +700,24 @@ async fn play(
     let data = state.data.as_ref().ok_or("game data unavailable")?;
     let world = state.world.as_ref().ok_or("world unavailable")?;
     let spawn = world.spawn();
-    let initial = Position {
-        xyz: [
-            f64::from(spawn.position[0]) + 0.5,
-            f64::from(spawn.position[1]),
-            f64::from(spawn.position[2]) + 0.5,
-        ],
-        yaw: spawn.yaw,
-        pitch: spawn.pitch,
-        on_ground: true,
-    };
+    let saved = inventory.saved_location()?;
+    let initial = saved
+        .map(|location| location.position())
+        .unwrap_or(Position {
+            xyz: [
+                f64::from(spawn.position[0]) + 0.5,
+                f64::from(spawn.position[1]),
+                f64::from(spawn.position[2]) + 0.5,
+            ],
+            yaw: spawn.yaw,
+            pitch: spawn.pitch,
+            on_ground: true,
+        });
     let (game_mode, previous_game_mode) = inventory.modes()?;
     registration.initialize_game_mode(game_mode)?;
+    if let Some(location) = saved {
+        registration.restore_health(location.health, location.hunger)?;
+    }
     writer
         .send(&packets::login(
             registration.id(),
@@ -723,8 +736,8 @@ async fn play(
     writer
         .send(&crate::entity_packets::health(
             registration.health()?,
-            20,
-            5.0,
+            i32::from(saved.map_or(20, |s| s.hunger.level)),
+            saved.map_or(5.0, |s| s.hunger.saturation),
         ))
         .await?;
     for packet in inventory.full_sync().await? {
@@ -734,6 +747,11 @@ async fn play(
         let _gameplay = state.gameplay.read().await;
         registration.move_to(initial)?;
         registration.activate()?;
+    }
+    if inventory.has_pending_table()? {
+        state
+            .close_inventory(profile.uuid, registration.id(), inventory)
+            .await?;
     }
     if let Some(mobs) = &state.mobs {
         mobs.synchronize().await?;
@@ -747,6 +765,9 @@ async fn play(
         "list".into(),
         "setblock".into(),
         "give".into(),
+        "gamemode".into(),
+        "time".into(),
+        "weather".into(),
         "speed".into(),
         "/pos1".into(),
         "/pos2".into(),
@@ -769,6 +790,10 @@ async fn play(
             &commands.iter().map(String::as_str).collect::<Vec<_>>(),
         ))
         .await?;
+    writer.send(&world.time_packet()?).await?;
+    for packet in world.weather_packets()? {
+        writer.send(&packet).await?;
+    }
     if world.existing_only() {
         writer
             .send(&packets::world_spawn(
@@ -808,6 +833,9 @@ async fn play(
     let streaming = false;
     let chunk_count = 0;
     let mut maintenance = tokio::time::interval(Duration::from_secs(1));
+    let mut meal: Option<Meal> = None;
+    let mut meal_clock = tokio::time::interval(Duration::from_millis(50));
+    meal_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let last_keepalive = Instant::now();
     let outstanding: Option<(i64, Instant)> = None;
@@ -869,6 +897,7 @@ async fn play(
     )?;
     writer._control_transport = Some(control_transport);
     let _control_binding = session.bind_control(control_sender)?;
+    let mut wake_events = registration.wake_events()?;
     loop {
         let command_running = command.is_some();
         let joining = join.is_some();
@@ -879,6 +908,31 @@ async fn play(
             .as_ref()
             .is_some_and(|chunk| chunk.snapshot.started());
         let (received, from_deferred) = tokio::select! {
+            wake=wake_events.changed()=>{
+                wake?;
+                let position=*wake_events.borrow_and_update();
+                if let Some(position)=position && registration.health()?>0.0{
+                    play.teleport_id=play.teleport_id.checked_add(1).ok_or("teleport identifier exhausted")?;
+                    play.teleport_confirmed=false;
+                    play.position=(position.xyz[0],position.xyz[1],position.xyz[2]);
+                    play.rotation=(position.yaw,position.pitch);
+                    writer.send(&packets::position_rotated(play.teleport_id,position.xyz,[position.yaw,position.pitch])).await?;
+                }
+                continue;
+            },
+            _=meal_clock.tick(), if meal.is_some()=>{
+                let pending=meal.as_ref().expect("meal timer is enabled");
+                let valid=registration.health()?>0.0 && inventory.modes()?.0==pending.mode && inventory.food_in_hand(pending.hand)?.is_some_and(|(slot,stack,_)|slot==pending.slot && stack==pending.stack);
+                if !valid || state.tick.load(std::sync::atomic::Ordering::Acquire)>=pending.finish_tick{
+                    let pending=meal.take().expect("active meal");
+                    if valid{
+                        let result=state.finish_eating(profile.uuid,registration.id(),inventory,pending.hand,pending.stack,pending.slot).await;
+                        item_response(result,&state,inventory,&mut writer).await?;
+                    }
+                    state.players.set_use_flags(profile.uuid,registration.id(),0)?;
+                }
+                continue;
+            },
             _=shutdown.changed()=>{writer.send(&disconnect(32,"Server stopping")).await?;return Ok(());},
             _=disconnected.changed()=>return Err("outbound queue exceeded".into()),
             speed=flight_speed.changed()=>{
@@ -994,7 +1048,24 @@ async fn play(
             && (ordered_work_pending || !deferred.is_empty())
             && matches!(
                 id,
-                1 | 7 | 8 | 12 | 18 | 19 | 26 | 30 | 31 | 32 | 33 | 40 | 41 | 43 | 54 | 57 | 66
+                1 | 7
+                    | 8
+                    | 12
+                    | 18
+                    | 19
+                    | 26
+                    | 30
+                    | 31
+                    | 32
+                    | 33
+                    | 40
+                    | 41
+                    | 42
+                    | 43
+                    | 54
+                    | 57
+                    | 66
+                    | 67
             )
         {
             if is_command {
@@ -1013,14 +1084,26 @@ async fn play(
         }
         let can_interact = play.teleport_confirmed
             && sequence > play.last_ack_sequence
-            && registration.health()? > 0.0;
+            && !wake_events.has_changed()?
+            && registration.can_interact()?;
         match id {
+            42 => {
+                let entity = get_varint(&mut view)?;
+                let action = get_varint(&mut view)?;
+                let _data = get_varint(&mut view)?;
+                if !view.is_empty() || !(0..=6).contains(&action) {
+                    return Err("Invalid player command".into());
+                }
+                if entity == registration.id() && action == 0 {
+                    crate::runtime::daylight::wake(&state, profile.uuid, entity).await?;
+                }
+            }
             43 => {
                 let flags = take(&mut view, 1)?[0];
                 if flags & 128 != 0 || !view.is_empty() {
                     return Err("invalid player input".into());
                 }
-                registration.set_sneaking(flags & 32 != 0)?;
+                registration.set_movement_input(flags)?;
             }
             26 => {
                 let target = get_varint(&mut view)?;
@@ -1058,6 +1141,9 @@ async fn play(
                 if action != 0 || registration.health()? > 0.0 {
                     continue;
                 }
+                state
+                    .close_inventory(profile.uuid, registration.id(), inventory)
+                    .await?;
                 if let Some(batch) = held_outbound.take() {
                     send_outbound_batch(&mut writer, inventory, batch).await?;
                 }
@@ -1065,7 +1151,7 @@ async fn play(
                     send_outbound_batch(&mut writer, inventory, batch).await?;
                 }
                 let spawn = world.spawn();
-                let position = Position {
+                let fallback = Position {
                     xyz: [
                         f64::from(spawn.position[0]) + 0.5,
                         f64::from(spawn.position[1]),
@@ -1075,12 +1161,20 @@ async fn play(
                     pitch: spawn.pitch,
                     on_ground: true,
                 };
-                {
+                let position = {
                     let _gameplay = state.gameplay.write().await;
+                    let position = if let (Some(head), Some(rules)) =
+                        (inventory.respawn_bed()?, &state.blocks)
+                    {
+                        world.bed_exit(head, rules).await?.unwrap_or(fallback)
+                    } else {
+                        fallback
+                    };
                     if !registration.respawn(position)? {
                         continue;
                     }
-                }
+                    position
+                };
                 let (mode, previous) = inventory.modes()?;
                 writer
                     .send(&crate::blast_packets::respawn(
@@ -1206,6 +1300,106 @@ async fn play(
                     &mut writer,
                 )
                 .await?;
+                if let Some(pending) = &meal
+                    && pending.hand == zerqon_inventory::Hand::Main
+                    && !inventory
+                        .food_in_hand(pending.hand)?
+                        .is_some_and(|(slot, stack, _)| {
+                            slot == pending.slot && stack == pending.stack
+                        })
+                {
+                    meal = None;
+                    state
+                        .players
+                        .set_use_flags(profile.uuid, registration.id(), 0)?;
+                }
+            }
+            67 => {
+                let hand = match get_varint(&mut view)? {
+                    0 => zerqon_inventory::Hand::Main,
+                    1 => zerqon_inventory::Hand::Off,
+                    _ => return Err("invalid use-item hand".into()),
+                };
+                let sequence = get_varint(&mut view)?;
+                let yaw = f32::from_be_bytes(take(&mut view, 4)?.try_into()?);
+                let pitch = f32::from_be_bytes(take(&mut view, 4)?.try_into()?);
+                if sequence < 0 || !view.is_empty() || !yaw.is_finite() || !pitch.is_finite() {
+                    return Err("invalid use-item packet".into());
+                }
+                play.inventory_count += 1;
+                if can_interact
+                    && play.inventory_count <= 64
+                    && meal.is_none()
+                    && let Some(item) = inventory.held_stack(hand)?
+                    && matches!(
+                        inventory.item_key(&item)?.as_str(),
+                        "minecraft:bucket" | "minecraft:water_bucket" | "minecraft:lava_bucket"
+                    )
+                {
+                    let result = state
+                        .edit_block(
+                            profile.uuid,
+                            registration.id(),
+                            inventory,
+                            BlockInteraction::Bucket {
+                                hand,
+                                rotation: [yaw, pitch],
+                                item,
+                            },
+                        )
+                        .await;
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        sequence as u32,
+                        result,
+                    )?;
+                    continue;
+                }
+                if can_interact
+                    && play.inventory_count <= 64
+                    && meal.is_none()
+                    && let Some((slot, stack, food)) = inventory.food_in_hand(hand)?
+                {
+                    let mode = inventory.modes()?.0;
+                    let location = state
+                        .players
+                        .saved_location(profile.uuid, registration.id())?;
+                    if location.hunger.level < 20
+                        || food.always_edible
+                        || mode == crate::game_mode::GameMode::Creative
+                    {
+                        let finish_tick = state
+                            .tick
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            .saturating_add(u64::from(food.ticks));
+                        state.players.set_use_flags(
+                            profile.uuid,
+                            registration.id(),
+                            if hand == zerqon_inventory::Hand::Main {
+                                1
+                            } else {
+                                3
+                            },
+                        )?;
+                        meal = Some(Meal {
+                            hand,
+                            stack,
+                            slot,
+                            finish_tick,
+                            mode,
+                        });
+                        meal_clock.reset();
+                    }
+                }
+                block_response(
+                    &state,
+                    profile.uuid,
+                    registration.id(),
+                    sequence as u32,
+                    Ok(()),
+                )?;
             }
             66 => {
                 let request = zerqon_inventory::decode_use_on(view)?;
@@ -1368,6 +1562,38 @@ async fn play(
                 use zerqon_inventory::PlayerAction;
                 let request = zerqon_inventory::decode_player_action(view)?;
                 let action = request.action;
+                if action == PlayerAction::ReleaseUseItem
+                    && let Some(pending) = meal.take()
+                {
+                    if can_interact
+                        && inventory.modes()?.0 == pending.mode
+                        && state.tick.load(std::sync::atomic::Ordering::Acquire)
+                            >= pending.finish_tick
+                    {
+                        let result = state
+                            .finish_eating(
+                                profile.uuid,
+                                registration.id(),
+                                inventory,
+                                pending.hand,
+                                pending.stack,
+                                pending.slot,
+                            )
+                            .await;
+                        item_response(result, &state, inventory, &mut writer).await?;
+                    }
+                    state
+                        .players
+                        .set_use_flags(profile.uuid, registration.id(), 0)?;
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        request.sequence,
+                        Ok(()),
+                    )?;
+                    continue;
+                }
                 if matches!(
                     action,
                     PlayerAction::DropAllItems

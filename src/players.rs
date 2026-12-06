@@ -121,6 +121,8 @@ impl EntityIds {
 }
 
 struct Player {
+    sleep: Option<[i32; 3]>,
+    wake: watch::Sender<Option<Position>>,
     identity: Identity,
     id: i32,
     position: Position,
@@ -135,21 +137,36 @@ struct Player {
     invulnerable_until: std::time::Instant,
     spawn_revision: u64,
     sneaking: bool,
+    sprinting: bool,
+    hunger: crate::hunger::Hunger,
+    use_flags: u8,
 }
 #[derive(Clone)]
 struct ReplicatedPlayer {
+    sleep: Option<[i32; 3]>,
     id: i32,
     position: Position,
     equipment: Option<Bytes>,
     profile: Bytes,
     latency: i32,
     health: f32,
+    use_flags: u8,
     spawn_revision: u64,
 }
 struct TrackingPackets {
     spawn: PacketBatch,
     movement: [Bytes; 2],
     latency: Bytes,
+}
+impl Player {
+    fn health_packet(&self) -> Bytes {
+        entity_packets::health(
+            self.health,
+            i32::from(self.hunger.level),
+            self.hunger.saturation,
+        )
+        .into()
+    }
 }
 pub struct Players {
     inner: Mutex<BTreeMap<Uuid, Player>>,
@@ -176,6 +193,87 @@ fn player_snapshot(player: &Player) -> PlayerSnapshot {
 }
 
 impl Players {
+    pub fn sleep_pose(
+        &self,
+        uuid: Uuid,
+        id: i32,
+        bed: Option<[i32; 3]>,
+    ) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let Some(p) = inner.get_mut(&uuid).filter(|p| p.id == id) else {
+            return Ok(());
+        };
+        if p.sleep == bed {
+            return Ok(());
+        }
+        p.sleep = bed;
+        let pos = p.position;
+        let packet = Bytes::from(entity_packets::sleep_pose(id, bed));
+        for observer in inner
+            .values()
+            .filter(|p| p.active && self.visible(p.position, pos))
+        {
+            enqueue(observer, vec![packet.clone()]);
+        }
+        self.tracking_dirty.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+    pub fn wake_at(&self, uuid: Uuid, id: i32, exit: Option<Position>) -> Result<(), PlayerError> {
+        self.sleep_pose(uuid, id, None)?;
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        if let Some(p) = inner
+            .get_mut(&uuid)
+            .filter(|p| p.id == id && p.active && p.health > 0.0)
+        {
+            let exit = exit.unwrap_or(p.position);
+            p.position = exit;
+            p.wake.send_replace(Some(exit));
+            self.tracking_dirty.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    pub fn change_game_mode(&self, uuid: Uuid, id: i32, mode: GameMode) -> Result<(), PlayerError> {
+        {
+            let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+            let player = inner
+                .get_mut(&uuid)
+                .filter(|p| p.id == id && p.active)
+                .ok_or(PlayerError::Unavailable)?;
+            player.game_mode = mode;
+            player.profile = profile_packet(&player.identity, mode);
+        }
+        let mut tab = vec![71, 4, 1];
+        tab.extend_from_slice(uuid.as_bytes());
+        zerqon_protocol::codec::put_varint(i32::from(mode), &mut tab);
+        self.broadcast(tab.into())?;
+        self.dispatch_batches(vec![(
+            uuid,
+            id,
+            vec![
+                crate::packets::game_event(3, i32::from(mode) as f32).into(),
+                crate::packets::abilities(mode, false).into(),
+            ],
+        )])?;
+        Ok(())
+    }
+    pub fn saved_location(
+        &self,
+        uuid: Uuid,
+        id: i32,
+    ) -> Result<crate::player_record::SavedLocation, PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let player = inner
+            .get(&uuid)
+            .filter(|player| player.id == id)
+            .ok_or(PlayerError::Unavailable)?;
+        Ok(crate::player_record::SavedLocation {
+            xyz: player.position.xyz,
+            yaw: player.position.yaw,
+            pitch: player.position.pitch,
+            health: player.health,
+            hunger: player.hunger,
+        })
+    }
     pub(crate) fn is_sneaking(&self, uuid: Uuid, id: i32) -> Result<bool, PlayerError> {
         Ok(self
             .inner
@@ -184,6 +282,91 @@ impl Players {
             .get(&uuid)
             .filter(|p| p.id == id)
             .is_some_and(|p| p.sneaking))
+    }
+    pub fn hunger_tick(&self) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let mut changed = Vec::new();
+        for player in inner
+            .values_mut()
+            .filter(|p| p.active && p.health > 0.0 && p.game_mode == GameMode::Survival)
+        {
+            let before = (player.health, player.hunger.level, player.hunger.saturation);
+            player.hunger.tick(&mut player.health);
+            if before != (player.health, player.hunger.level, player.hunger.saturation) {
+                enqueue(player, vec![player.health_packet()]);
+            }
+            if before.0 != player.health {
+                let mut packets = vec![entity_packets::mob_health(player.id, player.health).into()];
+                if before.0 > player.health {
+                    let hurt = Bytes::from(
+                        entity_packets::hurt_animation(player.id, 0.0)
+                            .map_err(|_| PlayerError::Invalid)?,
+                    );
+                    enqueue(player, vec![hurt.clone()]);
+                    packets.push(hurt);
+                }
+                changed.push((player.id, player.position, PacketBatch::from(packets)));
+            }
+        }
+        for (id, position, batch) in changed {
+            for observer in inner
+                .values()
+                .filter(|p| p.id != id && p.active && self.visible(p.position, position))
+            {
+                enqueue(observer, batch.clone());
+            }
+        }
+        Ok(())
+    }
+    pub fn exhaust(&self, uuid: Uuid, id: i32, amount: f32) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        if let Some(player) = inner.get_mut(&uuid).filter(|p| {
+            p.id == id && p.active && p.health > 0.0 && p.game_mode == GameMode::Survival
+        }) {
+            player.hunger.exhaust(amount);
+        }
+        Ok(())
+    }
+    pub fn publish_meal(
+        &self,
+        uuid: Uuid,
+        id: i32,
+        hunger: crate::hunger::Hunger,
+    ) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let player = inner
+            .get_mut(&uuid)
+            .filter(|p| p.id == id)
+            .ok_or(PlayerError::Unavailable)?;
+        player.hunger = hunger;
+        enqueue(
+            player,
+            vec![
+                entity_packets::entity_event(id, 9).into(),
+                player.health_packet(),
+            ],
+        );
+        Ok(())
+    }
+    pub fn set_use_flags(&self, uuid: Uuid, id: i32, flags: u8) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let player = inner
+            .get_mut(&uuid)
+            .filter(|p| p.id == id)
+            .ok_or(PlayerError::Unavailable)?;
+        if player.use_flags == flags {
+            return Ok(());
+        }
+        player.use_flags = flags;
+        let pos = player.position;
+        let update = Bytes::from(entity_packets::using_item(id, flags));
+        for viewer in inner
+            .values()
+            .filter(|p| p.active && self.visible(p.position, pos))
+        {
+            enqueue(viewer, vec![update.clone()]);
+        }
+        Ok(())
     }
     pub(crate) fn combat_targets(&self) -> Result<Vec<zerqon_entities::PlayerTarget>, PlayerError> {
         Ok(self
@@ -224,10 +407,11 @@ impl Players {
         let length = dx.hypot(dz).max(0.01);
         let impulse = [dx / length * 0.4, 0.35, dz / length * 0.4];
         player.health = (player.health - damage).max(0.0);
+        player.hunger.exhaust(0.1);
         player.invulnerable_until =
             std::time::Instant::now() + std::time::Duration::from_millis(500);
         let mut packets: Vec<Bytes> = vec![
-            entity_packets::health(player.health, 20, 5.0).into(),
+            player.health_packet(),
             entity_packets::hurt_animation(id, 0.0)
                 .map_err(|_| PlayerError::Invalid)?
                 .into(),
@@ -309,8 +493,9 @@ impl Players {
                 continue;
             };
             player.health = (player.health - effect.damage).max(0.0);
+            player.hunger.exhaust(0.1);
             let mut packets: Vec<Bytes> = vec![
-                entity_packets::health(player.health, 20, 5.0).into(),
+                player.health_packet(),
                 entity_packets::hurt_animation(player.id, 0.0)
                     .map_err(|_| PlayerError::Invalid)?
                     .into(),
@@ -379,12 +564,14 @@ impl Players {
                 (
                     player.identity.uuid,
                     ReplicatedPlayer {
+                        sleep: player.sleep,
                         id: player.id,
                         position: player.position,
                         equipment: player.equipment.clone(),
                         profile: player.profile.clone(),
                         latency: player.latency,
                         health: player.health,
+                        use_flags: player.use_flags,
                         spawn_revision: player.spawn_revision,
                     },
                 )
@@ -596,6 +783,8 @@ impl Players {
         inner.insert(
             uuid,
             Player {
+                sleep: None,
+                wake: watch::channel(None).0,
                 identity,
                 id,
                 position: Position::default(),
@@ -607,6 +796,9 @@ impl Players {
                 latency: 0,
                 game_mode: GameMode::Creative,
                 health: 20.0,
+                hunger: Default::default(),
+                sprinting: false,
+                use_flags: 0,
                 invulnerable_until: std::time::Instant::now(),
                 spawn_revision: 0,
                 sneaking: false,
@@ -654,7 +846,31 @@ impl Players {
     }
 }
 impl PlayerHandle {
-    pub fn set_sneaking(&self, sneaking: bool) -> Result<(), PlayerError> {
+    pub fn wake_events(&self) -> Result<watch::Receiver<Option<Position>>, PlayerError> {
+        let inner = self
+            .players
+            .inner
+            .lock()
+            .map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner
+            .get(&self.uuid)
+            .filter(|p| p.id == self.id)
+            .ok_or(PlayerError::Unavailable)?
+            .wake
+            .subscribe())
+    }
+    pub fn can_interact(&self) -> Result<bool, PlayerError> {
+        let inner = self
+            .players
+            .inner
+            .lock()
+            .map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner
+            .get(&self.uuid)
+            .filter(|p| p.id == self.id)
+            .is_some_and(|p| p.health > 0.0 && p.sleep.is_none()))
+    }
+    pub fn set_movement_input(&self, flags: u8) -> Result<(), PlayerError> {
         let mut inner = self
             .players
             .inner
@@ -664,7 +880,8 @@ impl PlayerHandle {
             .get_mut(&self.uuid)
             .filter(|p| p.id == self.id)
             .ok_or(PlayerError::Unavailable)?;
-        player.sneaking = sneaking;
+        player.sneaking = flags & 32 != 0;
+        player.sprinting = flags & 64 != 0;
         Ok(())
     }
     pub fn health(&self) -> Result<f32, PlayerError> {
@@ -698,6 +915,10 @@ impl PlayerHandle {
             .checked_add(1)
             .ok_or(PlayerError::Capacity)?;
         player.health = 20.0;
+        player.sleep = None;
+        player.hunger = Default::default();
+        player.sprinting = false;
+        player.use_flags = 0;
         player.position = position;
         player.invulnerable_until = std::time::Instant::now() + std::time::Duration::from_secs(3);
         self.players.tracking_dirty.store(true, Ordering::Relaxed);
@@ -721,6 +942,27 @@ impl PlayerHandle {
         }
         player.profile = profile_packet(&player.identity, game_mode);
         player.game_mode = game_mode;
+        Ok(())
+    }
+    pub fn restore_health(
+        &self,
+        health: f32,
+        hunger: crate::hunger::Hunger,
+    ) -> Result<(), PlayerError> {
+        if !health.is_finite() || !(0.0..=20.0).contains(&health) || !hunger.valid() {
+            return Err(PlayerError::Invalid);
+        }
+        let mut inner = self
+            .players
+            .inner
+            .lock()
+            .map_err(|_| PlayerError::Unavailable)?;
+        let player = inner
+            .get_mut(&self.uuid)
+            .filter(|player| player.id == self.id && !player.active)
+            .ok_or(PlayerError::Unavailable)?;
+        player.health = health;
+        player.hunger = hunger;
         Ok(())
     }
     pub fn activate(&self) -> Result<(), PlayerError> {
@@ -761,6 +1003,22 @@ impl PlayerHandle {
             .ok_or(PlayerError::Unavailable)?;
         if player.position == position {
             return Ok(());
+        }
+        if player.active && player.game_mode == GameMode::Survival && player.health > 0.0 {
+            let sprinting = player.sprinting && !player.sneaking && player.hunger.level > 6;
+            if position.on_ground && sprinting {
+                let distance = (position.xyz[0] - player.position.xyz[0])
+                    .hypot(position.xyz[2] - player.position.xyz[2]);
+                player
+                    .hunger
+                    .exhaust((distance * 100.0).round() as f32 * 0.001);
+            }
+            if player.position.on_ground
+                && !position.on_ground
+                && position.xyz[1] > player.position.xyz[1]
+            {
+                player.hunger.exhaust(if sprinting { 0.2 } else { 0.05 });
+            }
         }
         player.position = position;
         self.players.tracking_dirty.store(true, Ordering::Relaxed);
@@ -837,6 +1095,12 @@ fn spawn_packets(uuid: Uuid, player: &ReplicatedPlayer, kind: i32) -> PacketBatc
         .into(),
         entity_packets::player_metadata(player.id, 127).into(),
     ];
+    if player.use_flags != 0 {
+        packets.push(entity_packets::using_item(player.id, player.use_flags).into());
+    }
+    if let Some(bed) = player.sleep {
+        packets.push(entity_packets::sleep_pose(player.id, Some(bed)).into());
+    }
     if player.health != 20.0 || player.spawn_revision > 0 {
         packets.push(entity_packets::mob_health(player.id, player.health).into());
     }

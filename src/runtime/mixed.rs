@@ -42,6 +42,20 @@ struct BlockEdit {
 }
 
 pub(super) enum ItemAction {
+    Bed {
+        position: [i32; 3],
+    },
+    Eat {
+        hand: zerqon_inventory::Hand,
+        expected: zerqon_inventory::ItemStack,
+        slot: usize,
+    },
+    SetGameMode(crate::game_mode::GameMode),
+    OpenMenu {
+        position: [i32; 3],
+    },
+    CloseCurrent,
+    RefreshMenu,
     Throw {
         all: bool,
     },
@@ -53,10 +67,14 @@ pub(super) enum ItemAction {
     },
 }
 struct ItemEdit {
+    bed_danger: bool,
     key: SessionKey,
     action: ItemAction,
     position: crate::players::Position,
     new_key: DropKey,
+    rules: Option<Arc<zerqon_blocks::Catalog>>,
+    alive: bool,
+    tick: u64,
 }
 enum Operation {
     Block(BlockEdit),
@@ -189,7 +207,10 @@ pub(super) async fn edit_item(
     action: ItemAction,
 ) -> Result<()> {
     let world = Arc::clone(state.world.as_ref().ok_or("World unavailable")?);
-    let finishing = matches!(&action, ItemAction::Packet { id: 19, .. });
+    let finishing = matches!(
+        &action,
+        ItemAction::Packet { id: 19, .. } | ItemAction::CloseCurrent
+    );
     let service = state.drops.as_ref().ok_or("Item entities unavailable")?;
     let drops = if finishing {
         service.reserve_cleanup().await?
@@ -202,12 +223,20 @@ pub(super) async fn edit_item(
         return Ok(());
     }
     let gameplay = Arc::clone(&state.gameplay).write_owned().await;
+    let bed_danger = if let ItemAction::Bed { position } = &action
+        && let Some(mobs) = &state.mobs
+    {
+        mobs.unsafe_bed(*position)?
+    } else {
+        false
+    };
     if finishing {
         world.check_health()?;
     } else {
         world.check_available()?;
     }
-    if !finishing && !state.players.is_alive(uuid, entity_id)? {
+    let alive = state.players.is_alive(uuid, entity_id)?;
+    if !finishing && !matches!(&action, ItemAction::RefreshMenu) && !alive {
         return if matches!(&action, ItemAction::Pickup(_)) {
             Ok(())
         } else {
@@ -252,164 +281,21 @@ pub(super) async fn edit_item(
         ignition: None,
         drops: Some(drops),
         operation: Some(Operation::Item(ItemEdit {
+            bed_danger,
             key,
             action,
             position,
             new_key: DropKey::new(Uuid::new_v4()),
+            rules: state.blocks.clone(),
+            alive,
+            tick: state.tick.load(std::sync::atomic::Ordering::Relaxed),
         })),
         phase: Phase::Preparing,
     })
     .await
 }
 
-impl ItemEdit {
-    fn run(
-        self,
-        world: &World,
-        inventory: &MixedInventoryLease,
-        phase: &mut Phase,
-        drops: &mut crate::item_drops::DropLease,
-    ) -> Result<()> {
-        if matches!(&self.action, ItemAction::Packet { id: 19, .. }) {
-            world.check_health()?;
-        } else {
-            world.check_available()?;
-        }
-        let io = inventory.lock_io()?;
-        let mut player = io.lock_player()?;
-        let existing_key = if let ItemAction::Pickup(key) = &self.action {
-            Some(*key)
-        } else {
-            None
-        };
-        let mut reads = world.store.snapshot_domain(
-            &[],
-            &[PlayerKey::new(self.key.uuid)],
-            existing_key.as_slice(),
-        )?;
-        player.check_snapshot(&reads.players[0])?;
-        let mut next = player.current().record.clone();
-        let policy = zerqon_inventory::InventoryPolicy {
-            creative: next.game_mode == crate::game_mode::GameMode::Creative,
-            can_interact: true,
-            allow_drops: true,
-        };
-        let mut remainder = None;
-        let mut amount = 0;
-        let mut writes = Vec::new();
-        let new_stacks = match &self.action {
-            ItemAction::Throw { all } => {
-                let Some(effects) =
-                    next.inventory
-                        .drop_selected(inventory.catalog(), *all, policy)?
-                else {
-                    let revision = player.current().revision;
-                    return Ok(player.prepare_after(next)?.publish(revision).enqueue()?);
-                };
-                effects.drops
-            }
-            ItemAction::Packet {
-                id,
-                body,
-                can_interact,
-            } => inventory.apply_packet(&mut next, *id, body, *can_interact)?,
-            ItemAction::Pickup(key) => {
-                let Some((_, mut record, revision)) = drops.item(*key) else {
-                    return Ok(());
-                };
-                if revision != reads.drops[0].revision() {
-                    return Err(CleanupError(
-                        "Item pickup revision differs from live simulation".into(),
-                    )
-                    .into());
-                }
-                if !crate::item_drops::pickup_allowed(&record, self.key.uuid, self.position.xyz) {
-                    return Ok(());
-                }
-                let result =
-                    next.inventory
-                        .insert_pickup(inventory.catalog(), &record.stack, policy)?;
-                if result.inserted == 0 && result.discarded == 0 {
-                    return Ok(());
-                }
-                amount = i32::from(result.inserted) + i32::from(result.discarded);
-                remainder = result.remainder.map(|stack| {
-                    record.stack = stack;
-                    record
-                });
-                writes.push(DropWrite {
-                    key: *key,
-                    replacement: remainder
-                        .as_ref()
-                        .map(|record| drops.encode(*key, record))
-                        .transpose()?,
-                });
-                Vec::new()
-            }
-        };
-        if new_stacks.len() >= zerqon_world::MAX_DOMAIN_WRITES {
-            return Err("Too many dropped stacks in one action".into());
-        }
-        if !new_stacks.is_empty() {
-            let keys: Vec<_> = (0..new_stacks.len())
-                .map(|i| {
-                    if i == 0 {
-                        self.new_key
-                    } else {
-                        DropKey::new(Uuid::new_v4())
-                    }
-                })
-                .collect();
-            reads = world
-                .store
-                .snapshot_domain(&[], &[PlayerKey::new(self.key.uuid)], &keys)?;
-            player.check_snapshot(&reads.players[0])?;
-            if reads.drops.iter().any(|read| read.revision() != 0) {
-                return Err("New item identity already exists".into());
-            }
-            for (key, stack) in keys.into_iter().zip(new_stacks) {
-                writes.push(drops.stage(
-                    key,
-                    crate::item_drops::thrown_record(key, stack, self.position, self.key.uuid),
-                )?);
-            }
-        }
-        let prepared = player.prepare_after(next)?;
-        *phase = Phase::Committing;
-        let receipt = match world.store.commit_domain(
-            Uuid::new_v4(),
-            &reads,
-            &[],
-            std::slice::from_ref(prepared.write()),
-            &writes,
-        ) {
-            Ok(receipt) => {
-                *phase = Phase::Committed;
-                receipt
-            }
-            Err(error @ (CommitError::Conflict | CommitError::Indeterminate { .. })) => {
-                return Err(CleanupError(format!("Item transaction failed: {error}")).into());
-            }
-            Err(error) => {
-                *phase = Phase::Preparing;
-                return Err(error.into());
-            }
-        };
-        prepared.publish(receipt.revision).enqueue()?;
-        if let Some(key) = existing_key {
-            drops.publish_pickup(
-                key,
-                remainder,
-                receipt.revision,
-                self.key.session_id,
-                amount,
-            )?;
-        } else if !writes.is_empty() {
-            drops.publish_new(receipt.revision)?;
-        }
-        Ok(())
-    }
-}
+mod item;
 
 async fn submit(job: OwnedMixedJob) -> Result<()> {
     let world = Arc::clone(&job.world);
@@ -453,7 +339,12 @@ async fn prepare(
     let world = Arc::clone(state.world.as_ref().ok_or("world unavailable")?);
     world.check_available()?;
     let rules = Arc::clone(state.blocks.as_ref().ok_or("block rules unavailable")?);
-    let drops = if matches!(&action, BlockInteraction::Mined { .. }) {
+    let drops = if matches!(
+        &action,
+        BlockInteraction::Mined { .. }
+            | BlockInteraction::Break(_)
+            | BlockInteraction::Bucket { .. }
+    ) {
         Some(
             state
                 .drops
@@ -488,6 +379,7 @@ async fn prepare(
         .position;
     let secondary_use = state.players.is_sneaking(uuid, entity_id)?;
     let clicked = match &action {
+        BlockInteraction::Bucket { .. } => actor_block(actor_position),
         BlockInteraction::Place(request) => request.block,
         BlockInteraction::Break(request) | BlockInteraction::Mined { request, .. } => request.block,
     };
@@ -547,6 +439,10 @@ async fn prepare(
         phase: Phase::Preparing,
     })
 }
+fn actor_block(position: crate::players::Position) -> zerqon_inventory::BlockPosition {
+    let [x, y, z] = position.xyz.map(|v| v.floor() as i32);
+    zerqon_inventory::BlockPosition { x, y, z }
+}
 
 impl BlockEdit {
     fn run(
@@ -559,6 +455,7 @@ impl BlockEdit {
     ) -> Result<()> {
         world.check_available()?;
         let (clicked, hand) = match &self.action {
+            BlockInteraction::Bucket { hand, .. } => (actor_block(self.actor_position), *hand),
             BlockInteraction::Place(request) => (request.block, request.hand),
             BlockInteraction::Break(request) | BlockInteraction::Mined { request, .. } => {
                 (request.block, zerqon_inventory::Hand::Main)
@@ -646,10 +543,14 @@ impl BlockEdit {
         };
         let correction_face = match &self.action {
             BlockInteraction::Place(request) => Direction::from_id(request.face as u8),
-            BlockInteraction::Break(_) | BlockInteraction::Mined { .. } => None,
+            BlockInteraction::Break(_)
+            | BlockInteraction::Mined { .. }
+            | BlockInteraction::Bucket { .. } => None,
         };
         let mut ignite_tnt = false;
+        let mut bucket_result = None;
         let mut used_block = false;
+        let mut used_hoe = false;
         let plan = (|| -> std::result::Result<zerqon_blocks::EditPlan, BuildError> {
             if let BlockInteraction::Mined {
                 expected,
@@ -664,6 +565,21 @@ impl BlockEdit {
                 return Err(BuildError::Survival);
             }
             match &self.action {
+                BlockInteraction::Bucket { rotation, item, .. } => {
+                    if held.as_ref() != Some(item) {
+                        return Err(BuildError::Invalid);
+                    }
+                    let name = &self.rules.item(item.item().0)?.key;
+                    if let Some((plan, result)) =
+                        self.rules
+                            .plan_bucket(&view, &interaction, *rotation, name)?
+                    {
+                        bucket_result = Some(result);
+                        Ok(plan)
+                    } else {
+                        Ok(zerqon_blocks::EditPlan::unchanged())
+                    }
+                }
                 BlockInteraction::Place(request) => {
                     if !self.secondary_use
                         && let Some(plan) = self.rules.plan_use(&view, &interaction, target)?
@@ -674,6 +590,33 @@ impl BlockEdit {
                     let Some(held) = held.as_ref() else {
                         return Ok(zerqon_blocks::EditPlan::unchanged());
                     };
+                    let item = self.rules.item(held.item().0)?;
+                    if matches!(
+                        item.key.as_str(),
+                        "minecraft:bucket" | "minecraft:lava_bucket" | "minecraft:water_bucket"
+                    ) {
+                        return Ok(zerqon_blocks::EditPlan::unchanged());
+                    }
+                    let face = Direction::from_id(request.face as u8).ok_or(BuildError::Invalid)?;
+                    if let Some(plan) = self.rules.plan_farm(
+                        &view,
+                        &interaction,
+                        target,
+                        face,
+                        &item.key,
+                        self.loot_key.uuid.as_u128() as u32,
+                    )? {
+                        used_hoe = item.key.ends_with("_hoe");
+                        return Ok(plan);
+                    }
+                    if item.key.ends_with("_hoe")
+                        || item.key == "minecraft:bone_meal"
+                        || zerqon_blocks::Crop::from_seed(&item.key).is_some()
+                        || (inventory.catalog().food(held.item()).is_some()
+                            && self.rules.item_block(held.item().0)?.is_none())
+                    {
+                        return Ok(zerqon_blocks::EditPlan::unchanged());
+                    }
                     if crate::ignition_item::is_igniter(inventory.catalog(), held)
                         && view(target)
                             .and_then(|state| self.rules.state(state).ok())
@@ -760,7 +703,64 @@ impl BlockEdit {
             return Ok(());
         }
         let mut drop_writes = Vec::new();
-        let after = if ignite_tnt {
+        let mut after = if let Some(result) = bucket_result {
+            let mut next = record.clone();
+            let catalog = inventory.catalog();
+            let original = held.as_ref().ok_or("Missing bucket")?;
+            let result = zerqon_inventory::ItemStack::new(
+                catalog.item_id(result).ok_or("Missing bucket item")?,
+                1,
+                Default::default(),
+            )?;
+            let index = match hand {
+                zerqon_inventory::Hand::Main => 36 + usize::from(next.inventory.selected()),
+                zerqon_inventory::Hand::Off => 45,
+            };
+            let policy = zerqon_inventory::InventoryPolicy {
+                creative: interaction.creative,
+                can_interact: true,
+                allow_drops: true,
+            };
+            if !interaction.creative && original.count() == 1 {
+                next.inventory
+                    .set_slot(catalog, index as i16, Some(result))?;
+            } else if !interaction.creative
+                || (inventory.catalog().item(original.item())?.key == "minecraft:bucket"
+                    && !next.inventory.slots()[9..]
+                        .iter()
+                        .flatten()
+                        .any(|stack| stack.item() == result.item()))
+            {
+                if !interaction.creative {
+                    next.inventory.set_slot(
+                        catalog,
+                        index as i16,
+                        Some(original.with_count(original.count() - 1)?),
+                    )?;
+                }
+                if let Some(remainder) = next
+                    .inventory
+                    .insert_pickup(catalog, &result, policy)?
+                    .remainder
+                {
+                    drop_writes.push(
+                        drops
+                            .as_mut()
+                            .ok_or("Bucket item reservation missing")?
+                            .stage(
+                                self.loot_key,
+                                crate::item_drops::thrown_record(
+                                    self.loot_key,
+                                    remainder,
+                                    self.actor_position,
+                                    self.key.uuid,
+                                ),
+                            )?,
+                    );
+                }
+            }
+            Some(next)
+        } else if ignite_tnt {
             ignition
                 .as_mut()
                 .ok_or("TNT simulation unavailable")?
@@ -802,7 +802,9 @@ impl BlockEdit {
             let replacement = match &self.action {
                 BlockInteraction::Place(_) => {
                     let stack = held.as_ref().ok_or("No held block")?;
-                    if stack.count() > 1 {
+                    if used_hoe {
+                        crate::ignition_item::wear_tool(inventory.catalog(), stack)?
+                    } else if stack.count() > 1 {
                         Some(stack.with_count(stack.count() - 1)?)
                     } else {
                         None
@@ -824,21 +826,39 @@ impl BlockEdit {
                     } else {
                         held.clone()
                     };
-                    if let Some(drop) = profile.drop {
-                        if reads.drops.iter().any(|read| read.revision() != 0) {
-                            return Err("New item identity already exists".into());
+                    let mut first = true;
+                    for change in plan.changes() {
+                        let state = self.rules.state(change.expected)?;
+                        let pos = change.position;
+                        let harvest = crate::mining::harvest(
+                            state,
+                            held,
+                            inventory.catalog(),
+                            self.loot_key.uuid.as_u128() as u64,
+                        )?;
+                        let stacks = match harvest {
+                            Some(stacks) if self.rules.state(change.replacement)?.is_air() => {
+                                stacks
+                            }
+                            None if pos == target => profile.drop.iter().cloned().collect(),
+                            _ => continue,
+                        };
+                        for stack in stacks {
+                            let key = if first {
+                                first = false;
+                                self.loot_key
+                            } else {
+                                DropKey::new(Uuid::new_v4())
+                            };
+                            let item =
+                                crate::item_drops::mined_record(key, stack, [pos.x, pos.y, pos.z]);
+                            drop_writes.push(
+                                drops
+                                    .as_mut()
+                                    .ok_or("Item reservation missing")?
+                                    .stage(key, item)?,
+                            );
                         }
-                        let record = crate::item_drops::mined_record(
-                            self.loot_key,
-                            drop,
-                            [target.x, target.y, target.z],
-                        );
-                        drop_writes.push(
-                            drops
-                                .as_mut()
-                                .ok_or("Item entity reservation missing")?
-                                .stage(self.loot_key, record)?,
-                        );
                     }
                     if replacement == *held {
                         next.inventory.slots()[slot as usize].clone()
@@ -849,6 +869,7 @@ impl BlockEdit {
                 BlockInteraction::Break(_) => {
                     return Err("Survival mining requires a completed dig".into());
                 }
+                BlockInteraction::Bucket { .. } => return Err("Missing bucket exchange".into()),
             };
             next.inventory.creative_set(
                 inventory.catalog(),
@@ -866,9 +887,6 @@ impl BlockEdit {
         } else {
             None
         };
-        let prepared_player = after
-            .map(|record| player.prepare_after(record))
-            .transpose()?;
         let read_keys: BTreeSet<_> = plan
             .reads()
             .iter()
@@ -891,6 +909,68 @@ impl BlockEdit {
                     .expect("planner read set includes every changed chunk"))
                 .clone()
             });
+            let old = self.rules.state(change.expected)?.key();
+            let new = self.rules.state(change.replacement)?.key();
+            let x = change.position.x.rem_euclid(16) as u8;
+            let z = change.position.z.rem_euclid(16) as u8;
+            if old != new {
+                if crate::menus::container_block(old)
+                    && chunk.block_entity(x, change.position.y, z).is_none()
+                {
+                    return Err(
+                        "This container has no item record; its imported contents are unavailable"
+                            .into(),
+                    );
+                }
+                if let Some(payload) = chunk.block_entity(x, change.position.y, z) {
+                    let (stacks, mut cooking) = crate::menus::decode_container_state(
+                        payload,
+                        world.store.uuid()?,
+                        [change.position.x, change.position.y, change.position.z],
+                        old,
+                        inventory.catalog(),
+                    )?;
+                    if let Some(progress) = &mut cooking {
+                        let xp = progress.claim_experience(
+                            &inventory.crafting().cooking,
+                            self.loot_key.uuid.as_u128() as u64,
+                        )?;
+                        if xp > 0 {
+                            let next = after.get_or_insert_with(|| record.clone());
+                            next.experience = next
+                                .experience
+                                .checked_add(xp)
+                                .filter(|value| *value <= i32::MAX as u32)
+                                .ok_or("Player experience limit exceeded")?;
+                        }
+                    }
+                    for stack in stacks.into_iter().flatten() {
+                        let key = DropKey::new(Uuid::new_v4());
+                        drop_writes.push(
+                            drops
+                                .as_mut()
+                                .ok_or("Container contents require an item reservation")?
+                                .stage(
+                                    key,
+                                    crate::item_drops::mined_record(
+                                        key,
+                                        stack,
+                                        [change.position.x, change.position.y, change.position.z],
+                                    ),
+                                )?,
+                        );
+                    }
+                    chunk.set_block_entity(x, change.position.y, z, None)?;
+                }
+                if crate::menus::container_block(new) {
+                    let payload = crate::menus::empty_container(
+                        world.store.uuid()?,
+                        [change.position.x, change.position.y, change.position.z],
+                        new,
+                    )?;
+                    chunk.set_block_entity(x, change.position.y, z, Some(payload))?;
+                }
+            }
             chunk.set_block(
                 change.position.x.rem_euclid(16) as u8,
                 change.position.y,
@@ -905,6 +985,20 @@ impl BlockEdit {
                 replacement: Arc::new(chunk),
             })
             .collect();
+        if !drop_writes.is_empty() {
+            let drop_keys: Vec<_> = drop_writes.iter().map(|write| write.key).collect();
+            let keys: Vec<_> = reads.chunks.iter().map(|read| read.key()).collect();
+            reads =
+                world
+                    .store
+                    .snapshot_domain(&keys, &[PlayerKey::new(self.key.uuid)], &drop_keys)?;
+            if reads.drops.iter().any(|read| read.revision() != 0) {
+                return Err("New item identity already exists".into());
+            }
+        }
+        let prepared_player = after
+            .map(|record| player.prepare_after(record))
+            .transpose()?;
         let updates: Vec<_> = plan
             .changes()
             .iter()
@@ -942,6 +1036,11 @@ impl BlockEdit {
             }
         };
         let inventory_publication = prepared_player.map(|change| change.publish(receipt.revision));
+        if matches!(self.action, BlockInteraction::Mined { .. }) && !interaction.creative {
+            world
+                .players
+                .exhaust(self.key.uuid, self.key.session_id, 0.005)?;
+        }
         #[cfg(test)]
         if let Some(after_commit) = self.after_commit {
             after_commit();

@@ -90,6 +90,7 @@ fn breeding_persists_age_cooldowns_growth_and_loads_legacy_adults() {
     assert!(restored.breeding_pairs().is_empty());
     let mut baby_only = restored.snapshot();
     baby_only.entities.retain(|mob| mob.id == 3);
+    baby_only.navigation.retain(|id, _| *id == 3);
     let start = baby_only.entities[0].position;
     let mut small = EntityWorld::restore(baby_only, 8).unwrap();
     let lure = zerqon_entities::PlayerTarget {

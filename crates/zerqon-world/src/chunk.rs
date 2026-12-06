@@ -1,4 +1,5 @@
 use crate::{Section, WorldError};
+use std::{collections::BTreeMap, sync::Arc};
 
 pub const MIN_Y: i32 = -64;
 pub const SECTION_COUNT: usize = 24;
@@ -18,6 +19,7 @@ pub struct Chunk {
     pub x: i32,
     pub z: i32,
     pub(crate) sections: [Section; SECTION_COUNT],
+    pub(crate) block_entities: BTreeMap<u32, Arc<[u8]>>,
 }
 
 impl Chunk {
@@ -41,7 +43,12 @@ impl Chunk {
             12..=14 => palette.dirt,
             _ => palette.grass,
         });
-        Self { x, z, sections }
+        Self {
+            x,
+            z,
+            sections,
+            block_entities: BTreeMap::new(),
+        }
     }
     pub fn sections(&self) -> &[Section; SECTION_COUNT] {
         &self.sections
@@ -55,8 +62,61 @@ impl Chunk {
         self.sections[section].set(index, state)
     }
     pub fn heap_bytes(&self) -> usize {
-        self.sections.iter().map(Section::heap_bytes).sum()
+        self.sections.iter().map(Section::heap_bytes).sum::<usize>()
+            + self
+                .block_entities
+                .values()
+                .map(|data| data.len() + 96)
+                .sum::<usize>()
     }
+    pub fn block_entity(&self, x: u8, y: i32, z: u8) -> Option<&[u8]> {
+        let key = entity_key(x, y, z)?;
+        self.block_entities.get(&key).map(AsRef::as_ref)
+    }
+    pub fn set_block_entity(
+        &mut self,
+        x: u8,
+        y: i32,
+        z: u8,
+        data: Option<Vec<u8>>,
+    ) -> Result<(), WorldError> {
+        let key = entity_key(x, y, z).ok_or(WorldError::OutOfBounds)?;
+        if let Some(data) = data {
+            if data.is_empty() || data.len() > 65536 {
+                return Err(WorldError::TransactionLimit("block entity record"));
+            }
+            let current = self
+                .block_entities
+                .values()
+                .map(|data| data.len())
+                .sum::<usize>();
+            let old = self.block_entities.get(&key).map_or(0, |data| data.len());
+            if (!self.block_entities.contains_key(&key) && self.block_entities.len() >= 1024)
+                || current - old + data.len() > 384 * 1024
+            {
+                return Err(WorldError::TransactionLimit("chunk block entities"));
+            }
+            self.block_entities.insert(key, Arc::from(data));
+        } else {
+            self.block_entities.remove(&key);
+        }
+        Ok(())
+    }
+    pub fn block_entities(&self) -> impl Iterator<Item = (u8, i32, u8, &[u8])> {
+        self.block_entities.iter().map(|(&key, data)| {
+            (
+                (key & 15) as u8,
+                (key >> 8) as i32 + MIN_Y,
+                ((key >> 4) & 15) as u8,
+                data.as_ref(),
+            )
+        })
+    }
+}
+
+fn entity_key(x: u8, y: i32, z: u8) -> Option<u32> {
+    coordinates(x, y, z)?;
+    Some(((y - MIN_Y) as u32) << 8 | u32::from(z) << 4 | u32::from(x))
 }
 
 fn coordinates(x: u8, y: i32, z: u8) -> Option<(usize, usize)> {

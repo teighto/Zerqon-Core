@@ -488,6 +488,7 @@ impl RegionReader {
             x: raw.x_pos,
             z: raw.z_pos,
             sections: std::array::from_fn(|_| Section::uniform(air)),
+            block_entities: Default::default(),
         };
         let mut metadata = ChunkMetadata {
             block_entities: raw.block_entities.len(),

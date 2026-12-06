@@ -1,4 +1,4 @@
-//! Pure 2×2 recipe matching and validated crafting remainder definitions.
+//! Bounded 2×2 and 3×3 recipe matching and crafting remainders.
 //! Menu transactions consume ingredients and place outputs atomically.
 
 use crate::{ItemCatalog, ItemError, ItemId, ItemStack, Slot, ValidatedPatch};
@@ -122,6 +122,21 @@ impl CraftingRemainders {
 }
 
 impl CraftingRecipes {
+    pub(crate) fn single_input_outputs(&self) -> BTreeMap<ItemId, (String, ItemStack)> {
+        let mut result = BTreeMap::new();
+        for (id, recipe) in &self.recipes {
+            if let Pattern::Shapeless(ingredients) = &recipe.pattern
+                && ingredients.len() == 1
+            {
+                for item in &ingredients[0] {
+                    result
+                        .entry(*item)
+                        .or_insert_with(|| (id.clone(), recipe.output.clone()));
+                }
+            }
+        }
+        result
+    }
     /// Compile raw recipe JSON and raw item-tag JSON keyed by namespaced IDs.
     /// Tags use `{"values":["item", "#tag", {"id":"item","required":false}]}`.
     /// Ordinary output component patches are deliberately excluded in this slice.
@@ -135,6 +150,18 @@ impl CraftingRecipes {
         recipes: &BTreeMap<String, Value>,
         tags: &BTreeMap<String, Value>,
     ) -> Result<Self, CraftingError> {
+        Self::from_json_for_grid(catalog, recipes, tags, 2)
+    }
+
+    pub fn from_json_for_grid(
+        catalog: &ItemCatalog,
+        recipes: &BTreeMap<String, Value>,
+        tags: &BTreeMap<String, Value>,
+        grid_size: usize,
+    ) -> Result<Self, CraftingError> {
+        if !(2..=3).contains(&grid_size) {
+            return Err(ItemError::Invalid("crafting grid size must be 2 or 3").into());
+        }
         if recipes.len() > MAX_RECIPES || tags.len() > MAX_TAGS {
             return Err(ItemError::Limit("crafting recipe or tag count").into());
         }
@@ -157,9 +184,11 @@ impl CraftingRecipes {
         }
         let mut book = Self::default();
         for (id, value) in recipes {
-            match parse_recipe(value, &mut resolver).map_err(|source| CraftingError::Recipe {
-                recipe_id: id.clone(),
-                source,
+            match parse_recipe(value, &mut resolver, grid_size).map_err(|source| {
+                CraftingError::Recipe {
+                    recipe_id: id.clone(),
+                    source,
+                }
             })? {
                 Ok(recipe) => {
                     book.recipes.insert(id.clone(), recipe);
@@ -186,11 +215,23 @@ impl CraftingRecipes {
         grid: &[Slot; 4],
         catalog: &ItemCatalog,
     ) -> Result<Option<CraftingMatch>, ItemError> {
+        self.find_match_grid(grid, 2, catalog)
+    }
+
+    pub fn find_match_grid(
+        &self,
+        grid: &[Slot],
+        size: usize,
+        catalog: &ItemCatalog,
+    ) -> Result<Option<CraftingMatch>, ItemError> {
+        if !(2..=3).contains(&size) || grid.len() != size * size {
+            return Err(ItemError::Invalid("invalid crafting grid dimensions"));
+        }
         for stack in grid.iter().flatten() {
             catalog.validate_stack(stack)?;
         }
         for (id, recipe) in &self.recipes {
-            if recipe.pattern.matches(grid) {
+            if recipe.pattern.matches(grid, size) {
                 catalog.validate_stack(&recipe.output)?;
                 return Ok(Some(CraftingMatch {
                     recipe_id: id.clone(),
@@ -208,18 +249,21 @@ impl CraftingRecipes {
 }
 
 impl Pattern {
-    fn matches(&self, grid: &[Slot; 4]) -> bool {
+    fn matches(&self, grid: &[Slot], size: usize) -> bool {
         match self {
             Self::Shaped {
                 width,
                 height,
                 cells,
             } => {
-                for offset_y in 0..=2 - height {
-                    for offset_x in 0..=2 - width {
+                if *width > size || *height > size {
+                    return false;
+                }
+                for offset_y in 0..=size - height {
+                    for offset_x in 0..=size - width {
                         for mirror in [false, true] {
                             let matches = grid.iter().enumerate().all(|(index, slot)| {
-                                let (x, y) = (index % 2, index / 2);
+                                let (x, y) = (index % size, index / size);
                                 let ingredient = if x >= offset_x
                                     && y >= offset_y
                                     && x < offset_x + width
@@ -252,30 +296,41 @@ impl Pattern {
                 if grid.iter().flatten().count() != ingredients.len() {
                     return false;
                 }
-                assign_ingredients(ingredients, grid, 0)
+                assign_ingredients(ingredients, grid, 0, &mut [false; 512])
             }
         }
     }
 }
 
-// At most four ingredients: exhaustive assignment has at most 4! leaves and
-// avoids a greedy choice stealing the only valid slot from another ingredient.
-fn assign_ingredients(ingredients: &[Ingredient], grid: &[Slot; 4], used: u8) -> bool {
+fn assign_ingredients(
+    ingredients: &[Ingredient],
+    grid: &[Slot],
+    used: u16,
+    failed: &mut [bool; 512],
+) -> bool {
     let Some((first, remaining)) = ingredients.split_first() else {
         return true;
     };
-    grid.iter().enumerate().any(|(index, slot)| {
+    if failed[usize::from(used)] {
+        return false;
+    }
+    let matched = grid.iter().enumerate().any(|(index, slot)| {
         used & (1 << index) == 0
             && slot
                 .as_ref()
                 .is_some_and(|stack| first.binary_search(&stack.item()).is_ok())
-            && assign_ingredients(remaining, grid, used | (1 << index))
-    })
+            && assign_ingredients(remaining, grid, used | (1 << index), failed)
+    });
+    if !matched {
+        failed[usize::from(used)] = true;
+    }
+    matched
 }
 
 fn parse_recipe(
     value: &Value,
     resolver: &mut TagResolver<'_>,
+    grid_size: usize,
 ) -> Result<Result<Recipe, CraftingExclusionReason>, ItemError> {
     let object = object(value)?;
     let recipe_type = identifier(string(object.get("type"))?)?;
@@ -314,7 +369,7 @@ fn parse_recipe(
         return Ok(Err(CraftingExclusionReason::UnsupportedFields(unknown)));
     }
     let pattern = if shaped {
-        parse_shaped(object, resolver)?
+        parse_shaped(object, resolver, grid_size)?
     } else {
         let values = object
             .get("ingredients")
@@ -325,7 +380,7 @@ fn parse_recipe(
                 "shapeless ingredient count must be 1..9",
             ));
         }
-        if values.len() > 4 {
+        if values.len() > grid_size * grid_size {
             return Ok(Err(CraftingExclusionReason::DoesNotFit));
         }
         Ok(Pattern::Shapeless(
@@ -413,6 +468,7 @@ fn validate_metadata(object: &Map<String, Value>) -> Result<(), ItemError> {
 fn parse_shaped(
     object: &Map<String, Value>,
     resolver: &mut TagResolver<'_>,
+    grid_size: usize,
 ) -> Result<Result<Pattern, CraftingExclusionReason>, ItemError> {
     let raw = object
         .get("pattern")
@@ -488,7 +544,7 @@ fn parse_shaped(
         .rfind(|x| rows.iter().any(|row| row[*x] != ' '))
         .ok_or(ItemError::Invalid("empty shaped pattern"))?;
     let (width, height) = (max_x - min_x + 1, max_y - min_y + 1);
-    if width > 2 || height > 2 {
+    if width > grid_size || height > grid_size {
         return Ok(Err(CraftingExclusionReason::DoesNotFit));
     }
     let mut cells = Vec::with_capacity(width * height);

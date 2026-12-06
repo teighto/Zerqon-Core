@@ -10,7 +10,7 @@ const MAGIC: &[u8; 8] = b"ZQENTITY";
 const FORMAT_VERSION: u16 = 1;
 const PREFIX_BYTES: usize = 14;
 const HEADER_BYTES: usize = PREFIX_BYTES + 32;
-const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTITIES: usize = 10_000;
 
 #[derive(Debug, thiserror::Error)]
@@ -157,7 +157,7 @@ struct LimitedBuffer(Vec<u8>);
 impl Write for LimitedBuffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > (MAX_FILE_BYTES - HEADER_BYTES).saturating_sub(self.0.len()) {
-            return Err(io::Error::other("entity snapshot exceeds 8 MiB"));
+            return Err(io::Error::other("entity snapshot exceeds 16 MiB"));
         }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())

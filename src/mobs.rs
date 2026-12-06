@@ -46,6 +46,58 @@ struct LiveMobs {
 }
 
 impl Mobs {
+    pub(crate) fn unsafe_bed(&self, bed: [i32; 3]) -> Result<bool> {
+        let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
+        Ok(live.engine.entities().any(|mob| {
+            mob.kind == MobKind::Zombie
+                && mob.health > 0.0
+                && (0..3).all(|axis| {
+                    (mob.position[axis] - f64::from(bed[axis]) - 0.5).abs()
+                        <= if axis == 1 { 5.0 } else { 8.0 }
+                })
+        }))
+    }
+    pub(crate) async fn deliver_loot(
+        &self,
+        drops: &Arc<crate::item_drops::ItemDrops>,
+    ) -> Result<()> {
+        if self
+            .live
+            .lock()
+            .map_err(|_| "mob state lock poisoned")?
+            .engine
+            .pending_loot()
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let mut items = drops.reserve().await?;
+        let gameplay = Arc::clone(&self.gameplay).write_owned().await;
+        let live = Arc::clone(&self.live);
+        let path = self.config.path.clone();
+        let capacity = self.config.capacity;
+        self.world
+            .execute(move || {
+                let _gameplay = gameplay;
+                let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
+                let mut delivered = Vec::new();
+                for (&id, drop) in live.engine.pending_loot().iter().take(16) {
+                    if !items.deliver_animal(id, *drop)? {
+                        break;
+                    }
+                    delivered.push(id);
+                }
+                if !delivered.is_empty() {
+                    let before = live.engine.snapshot();
+                    for id in delivered {
+                        live.engine.confirm_loot(id);
+                    }
+                    persist_mutation(&mut live, &path, before, capacity)?;
+                }
+                Ok(())
+            })
+            .await
+    }
     pub(crate) fn blast_targets(&self, center: [f64; 3]) -> Result<Vec<(i32, Uuid)>> {
         let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
         Ok(live
@@ -102,11 +154,16 @@ impl Mobs {
                 let before = live.engine.snapshot();
                 let mut changes = Vec::new();
                 for (id, effect) in effects {
-                    changes.extend(live.engine.damage_with_impulse(
-                        id,
-                        effect.damage,
-                        effect.impulse,
-                    )?);
+                    let result = live
+                        .engine
+                        .damage_with_impulse(id, effect.damage, effect.impulse);
+                    match result {
+                        Ok(delta) => changes.extend(delta),
+                        Err(error) => {
+                            live.engine = EntityWorld::restore(before, capacity)?;
+                            return Err(error.into());
+                        }
+                    }
                 }
                 persist_mutation(&mut live, &path, before, capacity)?;
                 live.batches(&observers, &changes, &data, radius)
@@ -220,6 +277,31 @@ impl Mobs {
                 let view = ChunkView::new(world.cached_chunks()?, blocks);
                 let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
                 let mut changes = live.engine.tick_with_food(&view, &targets, &food);
+                let dark = world.dark_outside()?;
+                if tick.is_multiple_of(20) {
+                    let zombies: Vec<_> = live
+                        .engine
+                        .entities()
+                        .filter(|mob| mob.kind == MobKind::Zombie)
+                        .map(|mob| (mob.id, mob.position))
+                        .collect();
+                    for (id, pos) in zombies {
+                        let [x, y, z] = pos.map(|v| v.floor() as i32);
+                        if !view.loaded_at(x, z)
+                            || !targets.iter().any(|p| {
+                                (p.position[0] - pos[0]).abs() <= radius
+                                    && (p.position[2] - pos[2]).abs() <= radius
+                            })
+                        {
+                            continue;
+                        }
+                        let open = view
+                            .surface_height(x, z)
+                            .is_some_and(|top| top <= pos[1] + 1.74);
+                        let wet = view.water_at(x, y, z) || (open && world.rain_at(x, z)?);
+                        changes.extend(live.engine.zombie_sunlight(id, open && !dark, wet)?);
+                    }
+                }
                 for change in &changes {
                     if let EntityChange::AttackPlayer {
                         attacker,
@@ -256,12 +338,10 @@ impl Mobs {
                 }
                 if natural && live.engine.len() < capacity {
                     let id = ids.next()?;
-                    if let Some(change) = live.engine.try_natural_spawn(
-                        &view,
-                        &targets,
-                        (tick % 24000) >= 13000,
-                        || (id, Uuid::new_v4()),
-                    )? {
+                    if let Some(change) =
+                        live.engine
+                            .try_natural_spawn(&view, &targets, dark, || (id, Uuid::new_v4()))?
+                    {
                         changes.push(change);
                         spawned = true;
                     }
@@ -370,6 +450,7 @@ impl Mobs {
             .ok_or("attacker is no longer connected")?
             .position
             .xyz;
+        let players = Arc::clone(&self.players);
         let live = Arc::clone(&self.live);
         let data = Arc::clone(&self.data);
         let blocks = Arc::clone(&self.blocks);
@@ -399,6 +480,9 @@ impl Mobs {
                 let before = live.engine.snapshot();
                 let changes = live.engine.damage_with_knockback(target, 4.0, attacker)?;
                 persist_mutation(&mut live, &path, before, capacity)?;
+                if !changes.is_empty() {
+                    players.exhaust(uuid, player_id, 0.1)?;
+                }
                 live.last_attack.insert(observer, Instant::now());
                 live.batches(&observers, &changes, &data, radius)
             })
@@ -548,6 +632,11 @@ impl LiveMobs {
                 .collect();
             let mut batch = Vec::new();
             for change in changes {
+                if let EntityChange::Burning { id, active } = change
+                    && previous.contains(id)
+                {
+                    batch.push(entity_packets::on_fire(*id, *active).into());
+                }
                 if let EntityChange::Love { id } = change
                     && previous.contains(id)
                 {
@@ -645,6 +734,9 @@ fn spawn_packets(mob: &Mob, data: &GameData) -> Result<PacketBatch> {
     ];
     if mob.kind != MobKind::Zombie {
         packets.push(entity_packets::animal_age(mob.id, mob.is_baby()).into());
+    }
+    if mob.fire_ticks > 0 {
+        packets.push(entity_packets::on_fire(mob.id, true).into());
     }
     Ok(packets.into())
 }

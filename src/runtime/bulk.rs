@@ -46,7 +46,21 @@ impl World {
     }
 
     async fn apply_bulk(&self, edits: Vec<Edit>) -> Result<usize> {
-        self.check_available()?;
+        self.apply_bulk_inner(edits, false).await
+    }
+    pub(super) async fn remove_straw_bed(&self, halves: [([i32; 3], u32); 2]) -> Result<usize> {
+        let edits = halves
+            .into_iter()
+            .map(|(pos, id)| (pos, Some(id), self.data.flat.air))
+            .collect();
+        self.apply_bulk_inner(edits, true).await
+    }
+    async fn apply_bulk_inner(&self, edits: Vec<Edit>, finishing: bool) -> Result<usize> {
+        if finishing {
+            self.check_health()?;
+        } else {
+            self.check_available()?;
+        }
         let mut grouped = BTreeMap::<ChunkKey, Vec<Edit>>::new();
         let mut positions = BTreeSet::new();
         for edit @ (position, expected, replacement) in edits {
@@ -84,7 +98,7 @@ impl World {
                 if failed.load(Ordering::Acquire) {
                     return Err(WorldError::StorageUnavailable.into());
                 }
-                if *shutdown.borrow() {
+                if !finishing && *shutdown.borrow() {
                     return Err(crate::lifecycle::Stopped.into());
                 }
                 let keys: Vec<_> = grouped.keys().copied().collect();
@@ -118,6 +132,26 @@ impl World {
                             return Err(BulkEditConflict.into());
                         }
                         if old != replacement {
+                            if chunk
+                                .block_entity(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)
+                                .is_some()
+                            {
+                                return Err(
+                                    "Break containers by hand before editing this area".into()
+                                );
+                            }
+                            if let Some(kind) = data.container_key(replacement) {
+                                chunk.set_block_entity(
+                                    x.rem_euclid(16) as u8,
+                                    y,
+                                    z.rem_euclid(16) as u8,
+                                    Some(crate::menus::empty_container(
+                                        store.uuid()?,
+                                        [x, y, z],
+                                        kind,
+                                    )?),
+                                )?;
+                            }
                             chunk.set_block(
                                 x.rem_euclid(16) as u8,
                                 y,

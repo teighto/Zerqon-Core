@@ -81,15 +81,43 @@ pub struct GameData {
     pub normal: Option<NormalPalette>,
     pub plains_biome: i32,
     pub overworld_dimension: i32,
+    pub overworld_clock: Option<i32>,
     pub block_bits: u8,
     pub max_block_state: u32,
     configuration: Vec<Vec<u8>>,
     block_flags: Vec<u8>,
     entity_types: BTreeMap<String, i32>,
     block_defaults: BTreeMap<String, u32>,
+    menu_types: BTreeMap<String, i32>,
+    block_types: BTreeMap<String, i32>,
+    block_entity_states: BTreeMap<u32, i32>,
+    container_types: [Option<i32>; 6],
 }
 
 impl GameData {
+    pub fn container_key(&self, state: u32) -> Option<&'static str> {
+        let kind = self.block_entity_type(state)?;
+        [
+            "minecraft:chest",
+            "minecraft:trapped_chest",
+            "minecraft:barrel",
+            "minecraft:furnace",
+            "minecraft:blast_furnace",
+            "minecraft:smoker",
+        ]
+        .into_iter()
+        .zip(self.container_types)
+        .find_map(|(key, id)| (id == Some(kind)).then_some(key))
+    }
+    pub fn menu_type(&self, name: &str) -> Option<i32> {
+        self.menu_types.get(name).copied()
+    }
+    pub fn block_type(&self, name: &str) -> Option<i32> {
+        self.block_types.get(name).copied()
+    }
+    pub fn block_entity_type(&self, state: u32) -> Option<i32> {
+        self.block_entity_states.get(&state).copied()
+    }
     pub fn entity_type(&self, name: &str) -> Option<i32> {
         self.entity_types.get(name).copied()
     }
@@ -111,6 +139,39 @@ impl GameData {
         let entity_registry = builtins
             .get("minecraft:entity_type")
             .ok_or_else(|| invalid("missing entity type registry"))?;
+        let ids = |key: &str| -> Result<BTreeMap<String, i32>, DataError> {
+            let mut result = BTreeMap::new();
+            let mut seen = HashSet::new();
+            if let Some(registry) = builtins.get(key) {
+                for (name, entry) in &registry.entries {
+                    identifier(name)?;
+                    if !(0..1_048_576).contains(&entry.protocol_id)
+                        || !seen.insert(entry.protocol_id)
+                    {
+                        return Err(invalid("invalid builtin registry ID"));
+                    }
+                    result.insert(name.clone(), entry.protocol_id);
+                }
+            }
+            Ok(result)
+        };
+        let menu_types = ids("minecraft:menu")?;
+        let block_types = ids("minecraft:block")?;
+        let block_entities = ids("minecraft:block_entity_type")?;
+        let container_types = [
+            "minecraft:chest",
+            "minecraft:trapped_chest",
+            "minecraft:barrel",
+            "minecraft:furnace",
+            "minecraft:blast_furnace",
+            "minecraft:smoker",
+        ]
+        .map(|key| block_entities.get(key).copied());
+        let block_entity_states = blocks
+            .iter()
+            .filter_map(|(name, block)| block_entities.get(name).map(|id| (block, *id)))
+            .flat_map(|(block, id)| block.states.iter().map(move |state| (state.id, id)))
+            .collect();
         let mut entity_types = BTreeMap::new();
         let mut entity_ids = HashSet::new();
         for (name, entry) in &entity_registry.entries {
@@ -203,10 +264,20 @@ impl GameData {
             .map(|name| Ok((name.clone(), default(name)?)))
             .collect::<Result<_, DataError>>()?;
         Ok(Self {
+            menu_types,
+            block_types,
+            block_entity_states,
+            container_types,
             flat,
             normal,
             plains_biome,
             overworld_dimension,
+            overworld_clock: registry_data
+                .registries
+                .iter()
+                .find(|r| r.name == "minecraft:world_clock")
+                .and_then(|r| r.entries.iter().position(|e| e.id == "minecraft:overworld"))
+                .map(|i| i as i32),
             block_bits: (u32::BITS - max_block_state.leading_zeros()).max(1) as u8,
             max_block_state,
             configuration,
@@ -247,6 +318,7 @@ fn normal_palette(
     flat: FlatPalette,
 ) -> Result<Option<NormalPalette>, DataError> {
     const BLOCKS: &[&str] = &[
+        "minecraft:short_grass",
         "minecraft:deepslate",
         "minecraft:sand",
         "minecraft:sandstone",
@@ -330,6 +402,7 @@ fn normal_palette(
         stone: flat.stone,
         dirt: flat.dirt,
         grass: flat.grass,
+        short_grass: state("minecraft:short_grass", false)?,
         deepslate: state("minecraft:deepslate", false)?,
         sand: state("minecraft:sand", false)?,
         sandstone: state("minecraft:sandstone", false)?,

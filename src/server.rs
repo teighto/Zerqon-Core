@@ -285,6 +285,19 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
     let started = Instant::now();
     let mut failures = Vec::new();
     let mut cancellation = None;
+    if let Err(error) = crate::runtime::daylight::tick(&state, tick).await {
+        if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
+            cancellation = Some(error);
+        } else {
+            failures.push(format!("world clock: {error}"));
+        }
+    }
+    {
+        let _gameplay = state.gameplay.read().await;
+        if let Err(error) = state.players.hunger_tick() {
+            failures.push(format!("player hunger: {error}"));
+        }
+    }
     if let Err(error) = state.players.tracking_tick() {
         failures.push(format!("player tracking: {error}"));
     }
@@ -324,6 +337,9 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
     if !*state.shutdown.borrow()
         && let Some(drops) = &state.drops
         && let Err(error) = async {
+            if let Some(mobs) = &state.mobs {
+                mobs.deliver_loot(drops).await?;
+            }
             let candidates = drops.tick(tick).await?;
             for (uuid, id, key) in candidates {
                 state.pickup_item(uuid, id, key).await?;
@@ -337,6 +353,44 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         } else {
             failures.push(format!("item tick: {error}"));
         }
+    }
+    if !*state.shutdown.borrow()
+        && tick.is_multiple_of(5)
+        && let Err(error) = state.tick_furnaces(tick).await
+    {
+        if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
+            cancellation = Some(error);
+        } else {
+            failures.push(format!("furnace tick: {error}"));
+        }
+    }
+    if !*state.shutdown.borrow()
+        && tick.is_multiple_of(10)
+        && let Err(error) = crate::runtime::farming::tick(&state, tick).await
+    {
+        if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
+            cancellation = Some(error);
+        } else {
+            failures.push(format!("crop growth: {error}"));
+        }
+    }
+    if !*state.shutdown.borrow()
+        && tick.is_multiple_of(5)
+        && let Err(error) = state.refresh_menus().await
+    {
+        if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
+            cancellation = Some(error);
+        } else {
+            failures.push(format!("container tick: {error}"));
+        }
+    }
+    if !*state.shutdown.borrow()
+        && tick.is_multiple_of(100)
+        && let Some(inventories) = &state.inventories
+        && let Err(error) = inventories.checkpoint_all().await
+        && !*state.shutdown.borrow()
+    {
+        failures.push(format!("player checkpoint: {error}"));
     }
     if !*state.shutdown.borrow()
         && let Err(error) = state.event(zerqon_plugin_api::Event::Tick { tick }).await
@@ -520,6 +574,9 @@ fn record_failure(failures: &mut Vec<String>, omitted: &mut u64, error: String) 
 async fn shutdown_components(state: &State) -> Result<()> {
     state.sessions.drain().await;
     let mut failures = Vec::new();
+    if let Err(error) = crate::runtime::daylight::shutdown(state).await {
+        failures.push(format!("world clock: {error}"));
+    }
     if let Some(world) = &state.world
         && let Err(error) = world.check_health()
     {

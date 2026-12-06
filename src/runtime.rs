@@ -33,7 +33,10 @@ use zerqon_world::{
 };
 
 mod bulk;
+mod cooking;
+pub(crate) mod farming;
 pub use bulk::{BulkEditConflict, MAX_EDIT_BLOCKS, MAX_EDIT_CHUNKS};
+pub(crate) mod daylight;
 mod mixed;
 #[cfg(test)]
 mod review_tests;
@@ -99,6 +102,11 @@ pub enum CommandSource<'a> {
 }
 
 pub enum BlockInteraction {
+    Bucket {
+        hand: zerqon_inventory::Hand,
+        rotation: [f32; 2],
+        item: zerqon_inventory::ItemStack,
+    },
     Place(zerqon_inventory::UseOnRequest),
     Break(zerqon_inventory::PlayerActionRequest),
     Mined {
@@ -158,6 +166,54 @@ struct PlayerEventReceipt {
 }
 
 impl State {
+    pub async fn finish_eating(
+        &self,
+        uuid: Uuid,
+        id: i32,
+        inventory: &InventoryHandle,
+        hand: zerqon_inventory::Hand,
+        expected: zerqon_inventory::ItemStack,
+        slot: usize,
+    ) -> Result<()> {
+        mixed::edit_item(
+            self,
+            uuid,
+            id,
+            Some(inventory),
+            mixed::ItemAction::Eat {
+                hand,
+                expected,
+                slot,
+            },
+        )
+        .await
+    }
+    pub async fn tick_furnaces(&self, tick: u64) -> Result<()> {
+        cooking::tick(self, tick).await
+    }
+    pub async fn close_inventory(
+        &self,
+        uuid: Uuid,
+        id: i32,
+        inventory: &InventoryHandle,
+    ) -> Result<()> {
+        mixed::edit_item(
+            self,
+            uuid,
+            id,
+            Some(inventory),
+            mixed::ItemAction::CloseCurrent,
+        )
+        .await
+    }
+    pub async fn refresh_menus(&self) -> Result<()> {
+        if let Some(inventories) = &self.inventories {
+            for (uuid, id) in inventories.open_menus()? {
+                mixed::edit_item(self, uuid, id, None, mixed::ItemAction::RefreshMenu).await?;
+            }
+        }
+        Ok(())
+    }
     pub async fn inventory_packet(
         &self,
         uuid: Uuid,
@@ -206,6 +262,42 @@ impl State {
         inventory: &crate::player_inventory::InventoryHandle,
         action: BlockInteraction,
     ) -> Result<()> {
+        if let BlockInteraction::Place(request) = &action {
+            let secondary = self.players.is_sneaking(uuid, entity_id)?;
+            let holding = inventory
+                .held_stack(zerqon_inventory::Hand::Main)?
+                .is_some()
+                || inventory.held_stack(zerqon_inventory::Hand::Off)?.is_some();
+            if !(secondary && holding)
+                && let (Some(world), Some(rules)) = (&self.world, &self.blocks)
+            {
+                let position = [request.block.x, request.block.y, request.block.z];
+                let values = world.read_blocks(vec![position]).await?;
+                let block = rules.state(zerqon_blocks::StateId(values[0]))?;
+                if block.key().ends_with("_bed") {
+                    return mixed::edit_item(
+                        self,
+                        uuid,
+                        entity_id,
+                        Some(inventory),
+                        mixed::ItemAction::Bed { position },
+                    )
+                    .await;
+                }
+                if block.key() == "minecraft:crafting_table"
+                    || crate::menus::container_block(block.key())
+                {
+                    return mixed::edit_item(
+                        self,
+                        uuid,
+                        entity_id,
+                        Some(inventory),
+                        mixed::ItemAction::OpenMenu { position },
+                    )
+                    .await;
+                }
+            }
+        }
         mixed::edit_block(self, uuid, entity_id, inventory, action).await
     }
 
@@ -1137,6 +1229,12 @@ impl State {
         };
         let name = name.to_ascii_lowercase();
         let args: Vec<String> = words.map(str::to_owned).collect();
+        if name == "time" {
+            return daylight::command(self, &args, level).await;
+        }
+        if name == "weather" {
+            return daylight::weather_command(self, &args, level).await;
+        }
         if matches!(
             name.as_str(),
             "pos1" | "pos2" | "size" | "set" | "replace" | "desel"
@@ -1168,12 +1266,49 @@ impl State {
                 _ => Ok(vec![tnt.status()]),
             };
         }
+        if name == "gamemode" {
+            if level < 2 {
+                return Ok(vec!["Permission denied".into()]);
+            }
+            if !(1..=2).contains(&args.len()) {
+                return Ok(vec!["Usage: /gamemode creative|survival [player]".into()]);
+            }
+            let mode = match args[0].as_str() {
+                "creative" | "1" => crate::game_mode::GameMode::Creative,
+                "survival" | "0" => crate::game_mode::GameMode::Survival,
+                _ => return Ok(vec!["Use creative or survival".into()]),
+            };
+            let target = args.get(1).map(String::as_str).unwrap_or(sender);
+            let player = self
+                .players
+                .snapshots()?
+                .into_iter()
+                .find(|player| player.name.eq_ignore_ascii_case(target))
+                .ok_or("Player is not connected")?;
+            mixed::edit_item(
+                self,
+                player.uuid,
+                player.id,
+                None,
+                mixed::ItemAction::SetGameMode(mode),
+            )
+            .await?;
+            return Ok(vec![format!(
+                "Set {} to {}",
+                player.name,
+                if mode == crate::game_mode::GameMode::Creative {
+                    "creative"
+                } else {
+                    "survival"
+                }
+            )]);
+        }
         match name.as_str(){
             "tps"=>Ok(vec![self.report()]),
             "spark"=>Ok(self.profiler.execute(&args,level>=4).await?),
             "list"=>Ok(vec![format!("Players ({}): {}",self.online(),self.players.names().join(", "))]),
             "version"=>Ok(vec![format!("Zerqon {} | Minecraft 26.3 | teighto",env!("CARGO_PKG_VERSION"))]),
-            "help"=>Ok(vec!["Commands: /help /version /tps /tpsbar /plugins; editor: //pos1 //pos2 //set //replace //ignite //tntstatus; operator: /give player item [count], /speed 1..10 [player], /summon pig|cow|zombie [x y z], /setblock x y z state, /stop".into()]),
+            "help"=>Ok(vec!["Commands: /help /version /tps /tpsbar /plugins; editor: //pos1 //pos2 //set //replace //ignite //tntstatus; operator: /gamemode creative|survival [player], /give player item [count], /speed 1..10 [player], /summon pig|cow|zombie [x y z], /setblock x y z state, /stop".into()]),
             "plugins"=>{let rust=self.plugins.list().iter().map(|plugin|format!("{} ({})",plugin.name,if plugin.enabled{"enabled"}else{"disabled"})).collect::<Vec<_>>().join(", ");let java=if let Some(java)=&self.java{java.list().await?.iter().map(|plugin|format!("{} ({})",plugin.name,if plugin.enabled{"enabled"}else{"disabled"})).collect::<Vec<_>>().join(", ")}else{"disabled".into()};let callbacks=self.plugins.stats();let reads=self.native_read_budget.snapshot();let controls=self.player_control_budget.snapshot();Ok(vec![format!("Rust: {rust}; Java: {java} | Built-in Rust: {}, {} | Rust callbacks: {}; event bytes: {}; native read memory: {}/{} bytes; control memory: {}/{} bytes",crate::flight_speed::PLUGIN_NAME,crate::world_edit::PLUGIN_NAME,callbacks.callbacks,callbacks.bytes,reads.reserved_bytes,reads.limit_bytes,controls.reserved_bytes,controls.limit_bytes)])},
             "stop"=>{if level<4{return Ok(vec!["Permission denied".into()]);}let _=self.shutdown.send(true);Ok(vec!["Stopping Zerqon".into()])},
             "setblock"=>{
@@ -1340,6 +1475,8 @@ impl Drop for PreparedChunkCompletion {
 }
 
 pub struct World {
+    daylight: Mutex<daylight::Daylight>,
+    cooking_epoch: u64,
     generator: Option<NormalGenerator>,
     generated_spawn: [i32; 3],
     players: Arc<Players>,
@@ -1485,6 +1622,11 @@ impl World {
         generator: Option<NormalGenerator>,
     ) -> Result<Self> {
         let store = WorldStore::open(path)?;
+        let daylight = Mutex::new(daylight::Daylight::open(
+            path,
+            store.uuid()?,
+            store.metadata().map_or(0, |m| m.source_game_time),
+        )?);
         if let Some(metadata) = store.metadata() {
             let [x, _, z] = metadata.spawn.position;
             let spawn = store
@@ -1493,6 +1635,8 @@ impl World {
             validate_chunk(&spawn, &data)?;
         }
         Ok(Self {
+            cooking_epoch: Uuid::new_v4().as_u128() as u64,
+            daylight,
             generator,
             generated_spawn: generator
                 .map_or([0, 64, 0], |generator| normal_spawn(generator, &data)),
@@ -1703,6 +1847,29 @@ impl World {
                     .unwrap_or_else(|| generate_chunk(cx, cz, &data, generator))
             };
             validate_chunk(&chunk, &data)?;
+            if chunk.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8) != Some(block)
+                && chunk
+                    .block_entity(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)
+                    .is_some()
+            {
+                return Err(zerqon_world::WorldError::Storage(
+                    "Break containers by hand before replacing them".into(),
+                ));
+            }
+            if let Some(kind) = data.container_key(block)
+                && chunk
+                    .block_entity(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)
+                    .is_none()
+            {
+                let payload = crate::menus::empty_container(store.uuid()?, [x, y, z], kind)
+                    .map_err(|error| zerqon_world::WorldError::Storage(error.to_string()))?;
+                chunk.set_block_entity(
+                    x.rem_euclid(16) as u8,
+                    y,
+                    z.rem_euclid(16) as u8,
+                    Some(payload),
+                )?;
+            }
             chunk.set_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8, block)?;
             if let Err(error) = store.save(&chunk) {
                 if store.check_available().is_err() {

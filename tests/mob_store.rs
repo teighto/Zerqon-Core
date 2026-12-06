@@ -50,6 +50,31 @@ fn populated() -> EntityWorld {
 }
 
 #[test]
+fn animal_drops_survive_restart_until_claimed() {
+    let mut world = populated();
+    let path = tempfile::tempdir().unwrap();
+    let file = path.path().join("entities.zqe");
+    world.damage(7, 20.0).unwrap();
+    mob_store::save(&file, &world.snapshot()).unwrap();
+    let mut restored = mob_store::load(&file, 8).unwrap().unwrap();
+    assert!(restored.get(7).is_none());
+    let id = Uuid::from_u128(7);
+    let loot = restored.pending_loot()[&id];
+    assert_eq!(loot.kind, MobKind::Pig);
+    assert!((1..=3).contains(&loot.meat));
+    assert_eq!(loot.leather, 0);
+    restored.confirm_loot(id);
+    mob_store::save(&file, &restored.snapshot()).unwrap();
+    assert!(
+        mob_store::load(&file, 8)
+            .unwrap()
+            .unwrap()
+            .pending_loot()
+            .is_empty()
+    );
+}
+
+#[test]
 fn atomic_snapshot_roundtrip_preserves_exact_next_ticks() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("entities.zqe");
@@ -128,7 +153,7 @@ fn oversized_and_advertised_huge_payloads_fail_without_large_allocation() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("entities.zqe");
     let file = File::create(&path).unwrap();
-    file.set_len(8 * 1024 * 1024 + 1).unwrap();
+    file.set_len(16 * 1024 * 1024 + 1).unwrap();
     drop(file);
     assert!(mob_store::load(&path, 8).is_err());
     fs::remove_file(&path).unwrap();

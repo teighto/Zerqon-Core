@@ -26,6 +26,8 @@ pub struct ItemCatalog {
     component_names: HashMap<String, ComponentId>,
     special_click: HashSet<ItemId>,
     equippable: HashSet<ItemId>,
+    cooking_fuel: HashSet<ItemId>,
+    food: HashMap<ItemId, crate::Food>,
     defaults: HashMap<ItemId, BTreeMap<ComponentId, serde_json::Value>>,
 }
 impl ItemCatalog {
@@ -72,6 +74,8 @@ impl ItemCatalog {
         let mut items = Vec::new();
         let mut special_click = HashSet::new();
         let mut equippable = HashSet::new();
+        let mut cooking_fuel = HashSet::new();
+        let mut foods = Vec::new();
         let mut item_defaults = HashMap::new();
         for (key, entry) in registries.items.entries {
             if !valid_identifier(&key) {
@@ -116,6 +120,12 @@ impl ItemCatalog {
                 })
                 .transpose()?;
             let id = ItemId(entry.protocol_id);
+            if let Some((food, remainder)) = crate::food::from_components(&defaults.components)? {
+                foods.push((id, food, remainder));
+            }
+            if defaults.components.contains_key("minecraft:cooking_fuel") {
+                cooking_fuel.insert(id);
+            }
             if defaults
                 .components
                 .contains_key("minecraft:bundle_contents")
@@ -152,6 +162,17 @@ impl ItemCatalog {
         let mut catalog = Self::from_definitions(items, components)?;
         catalog.special_click = special_click;
         catalog.equippable = equippable;
+        catalog.cooking_fuel = cooking_fuel;
+        for (id, mut food, remainder) in foods {
+            food.remainder = remainder
+                .map(|key| {
+                    catalog
+                        .item_id(&key)
+                        .ok_or(ItemError::Invalid("unknown food remainder"))
+                })
+                .transpose()?;
+            catalog.food.insert(id, food);
+        }
         for (item, values) in item_defaults {
             let defaults = values
                 .into_iter()
@@ -183,6 +204,8 @@ impl ItemCatalog {
             component_names: HashMap::new(),
             special_click: HashSet::new(),
             equippable: HashSet::new(),
+            cooking_fuel: HashSet::new(),
+            food: HashMap::new(),
             defaults: HashMap::new(),
         };
         for item in items {
@@ -246,6 +269,12 @@ impl ItemCatalog {
     }
     pub fn item_count(&self) -> usize {
         self.items.len()
+    }
+    pub fn is_cooking_fuel(&self, item: ItemId) -> bool {
+        self.cooking_fuel.contains(&item)
+    }
+    pub fn food(&self, item: ItemId) -> Option<&crate::Food> {
+        self.food.get(&item)
     }
     pub fn component_count(&self) -> usize {
         self.components.len()

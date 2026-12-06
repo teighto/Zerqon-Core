@@ -80,6 +80,77 @@ struct DragState {
 enum SlotAccess {
     Generic,
     PersonalCrafting,
+    Container { top: usize, crafting: bool },
+    Cooking,
+}
+
+impl SlotAccess {
+    fn crafting(self) -> bool {
+        matches!(
+            self,
+            Self::PersonalCrafting | Self::Container { crafting: true, .. }
+        )
+    }
+    fn result(self, index: usize) -> bool {
+        (index == 0 && self.crafting()) || (self == Self::Cooking && index == 2)
+    }
+    fn end(self) -> usize {
+        match self {
+            Self::Container { top, .. } => top + 36,
+            Self::Cooking => 39,
+            _ => MENU_SLOT_COUNT,
+        }
+    }
+    fn main(self) -> usize {
+        match self {
+            Self::Container { top, .. } => top,
+            Self::Cooking => 3,
+            _ => 9,
+        }
+    }
+    fn hotbar(self) -> usize {
+        self.main() + 27
+    }
+    fn offhand(self) -> usize {
+        match self {
+            Self::Container { .. } | Self::Cooking => self.end(),
+            _ => 45,
+        }
+    }
+    fn grid(self) -> usize {
+        if matches!(self, Self::Container { crafting: true, .. }) {
+            3
+        } else {
+            2
+        }
+    }
+    fn writable(self, index: usize) -> bool {
+        index < self.end()
+            && match self {
+                Self::Generic => index >= 9,
+                Self::PersonalCrafting => (1..=4).contains(&index) || index >= 9,
+                Self::Container { crafting, .. } => !crafting || index != 0,
+                Self::Cooking => true,
+            }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuLayout {
+    Storage,
+    Crafting,
+    Cooking,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MenuViewState {
+    drag: Option<DragState>,
+}
+
+pub struct MenuSlots<'a> {
+    pub contents: &'a mut [Slot],
+    pub view: &'a mut MenuViewState,
+    pub layout: MenuLayout,
 }
 
 #[derive(Clone, Copy)]
@@ -90,26 +161,168 @@ enum ReturnSource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerInventory {
-    slots: [Slot; MENU_SLOT_COUNT],
+    slots: Vec<Slot>,
     cursor: Slot,
     selected: u8,
     state_id: u16,
     drag: Option<DragState>,
+    access: SlotAccess,
 }
 
 impl Default for PlayerInventory {
     fn default() -> Self {
         Self {
-            slots: std::array::from_fn(|_| None),
+            slots: vec![None; MENU_SLOT_COUNT],
             cursor: None,
             selected: 0,
             state_id: 0,
             drag: None,
+            access: SlotAccess::Generic,
         }
     }
 }
 
 impl PlayerInventory {
+    fn project_menu(
+        &self,
+        contents: &[Slot],
+        layout: MenuLayout,
+        view: &MenuViewState,
+    ) -> Result<Self, InventoryError> {
+        if self.slots.len() != MENU_SLOT_COUNT || self.access != SlotAccess::Generic {
+            return Err(InventoryError::WrongContainer);
+        }
+        let crafting = layout == MenuLayout::Crafting;
+        if (crafting && contents.len() != 9)
+            || (layout == MenuLayout::Cooking && contents.len() != 3)
+            || (layout == MenuLayout::Storage
+                && (!(9..=54).contains(&contents.len()) || !contents.len().is_multiple_of(9)))
+        {
+            return Err(InventoryError::WrongContainer);
+        }
+        let top = contents.len() + usize::from(crafting);
+        let mut slots = Vec::with_capacity(top + 37);
+        if crafting {
+            slots.push(None);
+        }
+        slots.extend_from_slice(contents);
+        slots.extend_from_slice(&self.slots[9..45]);
+        slots.push(self.slots[45].clone());
+        Ok(Self {
+            slots,
+            cursor: self.cursor.clone(),
+            selected: self.selected,
+            state_id: self.state_id,
+            drag: view.drag.clone(),
+            access: if layout == MenuLayout::Cooking {
+                SlotAccess::Cooking
+            } else {
+                SlotAccess::Container { top, crafting }
+            },
+        })
+    }
+
+    fn accept_menu(&mut self, projected: &Self) {
+        let start = projected.access.main();
+        self.slots[9..45].clone_from_slice(&projected.slots[start..start + 36]);
+        self.slots[45] = projected.slots[projected.access.offhand()].clone();
+        self.cursor = projected.cursor.clone();
+        self.drag = None;
+    }
+
+    pub fn menu_contents(
+        &self,
+        contents: &[Slot],
+        layout: MenuLayout,
+        catalog: &ItemCatalog,
+        recipes: &CraftingRecipes,
+    ) -> Result<Vec<Slot>, InventoryError> {
+        let mut projected = self.project_menu(contents, layout, &MenuViewState::default())?;
+        projected.validate_real_contents(catalog)?;
+        if layout == MenuLayout::Crafting {
+            projected.update_crafting(catalog, recipes)?;
+        }
+        Ok(projected.slots[..projected.access.end()].to_vec())
+    }
+
+    pub fn click_menu(
+        &mut self,
+        menu: MenuSlots<'_>,
+        catalog: &ItemCatalog,
+        request: &ClickRequest,
+        policy: InventoryPolicy,
+        recipes: &CraftingRecipes,
+        remainders: &CraftingRemainders,
+    ) -> Result<InventoryEffects, InventoryError> {
+        let MenuSlots {
+            contents,
+            view,
+            layout,
+        } = menu;
+        let mut projected = self.project_menu(contents, layout, view)?;
+        let mut request = request.clone();
+        request.container_id = 0;
+        let effects = if layout == MenuLayout::Crafting {
+            projected.click_with_crafting(catalog, &request, policy, recipes, remainders)?
+        } else if layout == MenuLayout::Cooking && request.mode == ClickMode::QuickMove {
+            if !policy.can_interact {
+                return Err(InventoryError::InteractionDenied);
+            }
+            validate_request(&request, SlotAccess::Cooking)?;
+            if !(0..=32767).contains(&request.state_id) {
+                return Err(InventoryError::InvalidStateId);
+            }
+            let mut next = projected.clone();
+            if next.drag.take().is_none() {
+                next.quick_move_cooking(catalog, request.slot, recipes)?;
+            }
+            projected.commit(next, Vec::new())
+        } else {
+            projected.click(catalog, &request, policy)?
+        };
+        let mut candidate = self.clone();
+        candidate.accept_menu(&projected);
+        let first = usize::from(layout == MenuLayout::Crafting);
+        contents.clone_from_slice(&projected.slots[first..first + contents.len()]);
+        view.drag = projected.drag.clone();
+        self.commit(candidate, Vec::new());
+        Ok(effects)
+    }
+
+    pub fn close_menu(
+        &mut self,
+        contents: &mut [Slot],
+        view: &mut MenuViewState,
+        layout: MenuLayout,
+        catalog: &ItemCatalog,
+        policy: InventoryPolicy,
+    ) -> Result<InventoryEffects, InventoryError> {
+        let mut projected = self.project_menu(contents, layout, view)?;
+        let mut drops = if layout == MenuLayout::Crafting {
+            projected.close_crafting(catalog, policy)?.drops
+        } else {
+            let mut drops = Vec::new();
+            if let Some(cursor) = projected.cursor.take() {
+                projected.return_to_inventory(
+                    catalog,
+                    cursor,
+                    policy,
+                    &mut drops,
+                    ReturnSource::Closing,
+                )?;
+            }
+            projected.drag = None;
+            drops
+        };
+        let mut candidate = self.clone();
+        candidate.accept_menu(&projected);
+        drops.extend(candidate.close_crafting(catalog, policy)?.drops);
+        let first = usize::from(layout == MenuLayout::Crafting);
+        contents.clone_from_slice(&projected.slots[first..first + contents.len()]);
+        view.drag = None;
+        Ok(self.commit(candidate, drops))
+    }
+
     /// Insert an existing world stack. The caller commits this inventory and
     /// the returned remainder together; Creative overflow is counted explicitly.
     pub fn insert_pickup(
@@ -183,14 +396,18 @@ impl PlayerInventory {
         if !(0..=32767).contains(&request.state_id) {
             return Err(InventoryError::InvalidStateId);
         }
-        validate_request(request, SlotAccess::PersonalCrafting)?;
+        let access = if matches!(self.access, SlotAccess::Container { .. }) {
+            self.access
+        } else {
+            SlotAccess::PersonalCrafting
+        };
+        validate_request(request, access)?;
         let mut next = self.clone();
         next.update_crafting(catalog, recipes)?;
         let mut drops = Vec::new();
         if request.mode != ClickMode::QuickCraft && next.drag.take().is_some() {
             return Ok(self.commit(next, drops));
         }
-        let access = SlotAccess::PersonalCrafting;
         match request.mode {
             ClickMode::QuickCraft => next.quick_craft(
                 catalog,
@@ -216,7 +433,14 @@ impl PlayerInventory {
                 access,
             )?,
             ClickMode::QuickMove => next.quick_move(catalog, request.slot, access)?,
-            ClickMode::Swap => next.swap(request.slot, request.button, access)?,
+            ClickMode::Swap => next.swap(
+                catalog,
+                request.slot,
+                request.button,
+                access,
+                policy,
+                &mut drops,
+            )?,
             ClickMode::Clone => next.clone_stack(catalog, request.slot, policy, access)?,
             ClickMode::Throw => {
                 next.throw(request.slot, request.button, policy, &mut drops, access)?
@@ -265,7 +489,7 @@ impl PlayerInventory {
         if let Some(cursor) = next.cursor.take() {
             next.return_to_inventory(catalog, cursor, policy, &mut drops, ReturnSource::Closing)?;
         }
-        for slot in 1..=4 {
+        for slot in 1..=self.access.grid().pow(2) {
             if let Some(input) = next.slots[slot].take() {
                 next.return_to_inventory(
                     catalog,
@@ -285,7 +509,9 @@ impl PlayerInventory {
         for slot in self
             .slots
             .iter()
-            .skip(1)
+            .skip(usize::from(
+                self.access.crafting() || self.access == SlotAccess::Generic,
+            ))
             .chain(std::iter::once(&self.cursor))
         {
             validate_slot(catalog, slot)?;
@@ -293,8 +519,8 @@ impl PlayerInventory {
         Ok(())
     }
 
-    fn crafting_grid(&self) -> [Slot; 4] {
-        std::array::from_fn(|index| self.slots[index + 1].clone())
+    fn crafting_grid(&self) -> Vec<Slot> {
+        self.slots[1..=self.access.grid().pow(2)].to_vec()
     }
 
     fn update_crafting(
@@ -304,7 +530,7 @@ impl PlayerInventory {
     ) -> Result<(), InventoryError> {
         self.validate_real_contents(catalog)?;
         self.slots[0] = recipes
-            .find_match(&self.crafting_grid(), catalog)?
+            .find_match_grid(&self.crafting_grid(), self.access.grid(), catalog)?
             .map(|matched| matched.output);
         Ok(())
     }
@@ -318,7 +544,9 @@ impl PlayerInventory {
         remainders: &CraftingRemainders,
         drops: &mut Vec<ItemStack>,
     ) -> Result<(), InventoryError> {
-        let Some(first) = recipes.find_match(&self.crafting_grid(), catalog)? else {
+        let Some(first) =
+            recipes.find_match_grid(&self.crafting_grid(), self.access.grid(), catalog)?
+        else {
             return Ok(());
         };
         if request.mode == ClickMode::Clone {
@@ -331,7 +559,7 @@ impl PlayerInventory {
             }
             return Ok(());
         }
-        let budget: usize = self.slots[1..=4]
+        let budget: usize = self.slots[1..=self.access.grid().pow(2)]
             .iter()
             .flatten()
             .map(|stack| usize::from(stack.count()))
@@ -339,7 +567,9 @@ impl PlayerInventory {
         let repeating = request.mode == ClickMode::QuickMove
             || (request.mode == ClickMode::Throw && request.button == 1);
         let mut crafted = 0;
-        while let Some(matched) = recipes.find_match(&self.crafting_grid(), catalog)? {
+        while let Some(matched) =
+            recipes.find_match_grid(&self.crafting_grid(), self.access.grid(), catalog)?
+        {
             if !catalog.same_kind(&first.output, &matched.output)? {
                 break;
             }
@@ -361,7 +591,9 @@ impl PlayerInventory {
                     self.cursor = Some(matched.output.with_count(count as u8)?);
                 }
                 ClickMode::QuickMove => {
-                    let indexes: Vec<_> = (9..45).rev().collect();
+                    let indexes: Vec<_> = (self.access.main()..self.access.hotbar() + 9)
+                        .rev()
+                        .collect();
                     let remaining =
                         self.insert_stack(catalog, &matched.output, &indexes, &indexes)?;
                     if remaining == matched.output.count() {
@@ -371,9 +603,9 @@ impl PlayerInventory {
                 }
                 ClickMode::Swap => {
                     let target = if request.button == 40 {
-                        45
+                        self.access.offhand()
                     } else {
-                        36 + request.button as usize
+                        self.access.hotbar() + request.button as usize
                     };
                     if self.slots[target].is_some() {
                         break;
@@ -506,12 +738,17 @@ impl PlayerInventory {
         catalog: &ItemCatalog,
         stack: &ItemStack,
     ) -> Result<u8, InventoryError> {
-        let selected = 36 + usize::from(self.selected);
-        let main: [usize; 36] =
-            std::array::from_fn(|index| if index < 9 { 36 + index } else { index });
+        let selected = self.access.hotbar() + usize::from(self.selected);
+        let main: [usize; 36] = std::array::from_fn(|index| {
+            if index < 9 {
+                self.access.hotbar() + index
+            } else {
+                self.access.main() + index - 9
+            }
+        });
         let mut merge = [0; 37];
         merge[0] = selected;
-        merge[1] = 45;
+        merge[1] = self.access.offhand();
         for (destination, index) in merge[2..]
             .iter_mut()
             .zip(main.into_iter().filter(|index| *index != selected))
@@ -524,7 +761,7 @@ impl PlayerInventory {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn slots(&self) -> &[Slot; MENU_SLOT_COUNT] {
+    pub fn slots(&self) -> &[Slot] {
         &self.slots
     }
     pub fn cursor(&self) -> &Slot {
@@ -615,7 +852,8 @@ impl PlayerInventory {
         if !(0..=32767).contains(&request.state_id) {
             return Err(InventoryError::InvalidStateId);
         }
-        validate_request(request, SlotAccess::Generic)?;
+        let access = self.access;
+        validate_request(request, access)?;
         if request.mode == ClickMode::Clone && !policy.creative {
             return Err(InventoryError::CreativeRequired);
         }
@@ -631,30 +869,31 @@ impl PlayerInventory {
                 request.button,
                 policy,
                 &mut drops,
-                SlotAccess::Generic,
+                access,
             )?,
-            ClickMode::QuickMove => next.quick_move(catalog, request.slot, SlotAccess::Generic)?,
-            ClickMode::Swap => next.swap(request.slot, request.button, SlotAccess::Generic)?,
-            ClickMode::Clone => {
-                next.clone_stack(catalog, request.slot, policy, SlotAccess::Generic)?
-            }
-            ClickMode::Throw => next.throw(
+            ClickMode::QuickMove => next.quick_move(catalog, request.slot, access)?,
+            ClickMode::Swap => next.swap(
+                catalog,
                 request.slot,
                 request.button,
+                access,
                 policy,
                 &mut drops,
-                SlotAccess::Generic,
             )?,
+            ClickMode::Clone => next.clone_stack(catalog, request.slot, policy, access)?,
+            ClickMode::Throw => {
+                next.throw(request.slot, request.button, policy, &mut drops, access)?
+            }
             ClickMode::QuickCraft => next.quick_craft(
                 catalog,
                 request.slot,
                 request.button,
                 policy,
                 &mut drops,
-                SlotAccess::Generic,
+                access,
             )?,
             ClickMode::PickupAll => {
-                next.pickup_all(catalog, request.slot, request.button, SlotAccess::Generic)?
+                next.pickup_all(catalog, request.slot, request.button, access)?
             }
         }
         Ok(self.commit(next, drops))
@@ -704,6 +943,25 @@ impl PlayerInventory {
         let index = interactive_index(slot, access)?;
         generic_slot(catalog, &self.cursor)?;
         generic_slot(catalog, &self.slots[index])?;
+        if access == SlotAccess::Cooking
+            && index == 2
+            && let (Some(target), Some(cursor)) = (&self.slots[index], &self.cursor)
+        {
+            if catalog.same_kind(target, cursor)? {
+                let amount = target
+                    .count()
+                    .min(
+                        catalog
+                            .effective_max_stack(cursor)?
+                            .saturating_sub(cursor.count()),
+                    )
+                    .min(if button == 0 { u8::MAX } else { 1 });
+                let held = cursor.with_count(cursor.count() + amount)?;
+                self.slots[index] = quantity(target, target.count() - amount)?;
+                self.cursor = Some(held);
+            }
+            return Ok(());
+        }
         match (self.slots[index].clone(), self.cursor.clone()) {
             (None, None) => {}
             (Some(target), None) => {
@@ -716,12 +974,13 @@ impl PlayerInventory {
                 self.cursor = quantity(&target, take)?;
             }
             (None, Some(cursor)) => {
-                let put = if button == 0 { cursor.count() } else { 1 };
+                let put = (if button == 0 { cursor.count() } else { 1 })
+                    .min(slot_limit(catalog, access, index, &cursor)?);
                 self.slots[index] = quantity(&cursor, put)?;
                 self.cursor = quantity(&cursor, cursor.count() - put)?;
             }
             (Some(target), Some(cursor)) if catalog.same_kind(&target, &cursor)? => {
-                let maximum = catalog.effective_max_stack(&target)?;
+                let maximum = slot_limit(catalog, access, index, &cursor)?;
                 let room = maximum.saturating_sub(target.count());
                 let put = cursor
                     .count()
@@ -731,8 +990,10 @@ impl PlayerInventory {
                 self.cursor = quantity(&cursor, cursor.count() - put)?;
             }
             (Some(target), Some(cursor)) => {
-                self.slots[index] = Some(cursor);
-                self.cursor = Some(target);
+                if cursor.count() <= slot_limit(catalog, access, index, &cursor)? {
+                    self.slots[index] = Some(cursor);
+                    self.cursor = Some(target);
+                }
             }
         }
         Ok(())
@@ -748,7 +1009,7 @@ impl PlayerInventory {
         let Some(stack) = self.slots[source].clone() else {
             return Ok(());
         };
-        let supported = if source <= 4 {
+        let supported = if source <= 4 || matches!(access, SlotAccess::Container { .. }) {
             catalog.supports_generic_click(&stack)?
         } else {
             catalog.supports_generic_quick_move(&stack)?
@@ -756,10 +1017,26 @@ impl PlayerInventory {
         if !supported {
             return Err(InventoryError::UnsupportedItemBehavior);
         }
-        let destinations = match source {
-            9..=35 => 36..45,
-            36..=44 => 9..36,
-            _ => 9..45,
+        let destinations: Vec<_> = match access {
+            SlotAccess::Container {
+                top,
+                crafting: false,
+            } => {
+                if source < top {
+                    (top..top + 36).rev().collect()
+                } else {
+                    (0..top).collect()
+                }
+            }
+            _ => {
+                if source >= access.main() && source < access.hotbar() {
+                    (access.hotbar()..access.hotbar() + 9).collect()
+                } else if source >= access.hotbar() && source < access.hotbar() + 9 {
+                    (access.main()..access.hotbar()).collect()
+                } else {
+                    (access.main()..access.hotbar() + 9).collect()
+                }
+            }
         };
         let maximum = catalog.effective_max_stack(&stack)?;
         let mut remaining = stack.count();
@@ -792,14 +1069,103 @@ impl PlayerInventory {
         Ok(())
     }
 
-    fn swap(&mut self, slot: i16, button: i8, access: SlotAccess) -> Result<(), InventoryError> {
+    fn swap(
+        &mut self,
+        catalog: &ItemCatalog,
+        slot: i16,
+        button: i8,
+        access: SlotAccess,
+        policy: InventoryPolicy,
+        drops: &mut Vec<ItemStack>,
+    ) -> Result<(), InventoryError> {
         let source = interactive_index(slot, access)?;
         let target = if button == 40 {
-            45
+            access.offhand()
         } else {
-            36 + button as usize
+            access.hotbar() + button as usize
         };
+        if access == SlotAccess::Cooking && source < 3 {
+            let held = self.slots[target].clone();
+            let current = self.slots[source].clone();
+            if let Some(held) = held {
+                let limit = slot_limit(catalog, access, source, &held)?;
+                if limit == 0 {
+                    return Ok(());
+                }
+                if held.count() > limit {
+                    self.slots[source] = Some(held.with_count(limit)?);
+                    self.slots[target] = quantity(&held, held.count() - limit)?;
+                    if let Some(current) = current {
+                        self.return_to_inventory(
+                            catalog,
+                            current,
+                            policy,
+                            drops,
+                            ReturnSource::Closing,
+                        )?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
         self.slots.swap(source, target);
+        Ok(())
+    }
+
+    fn quick_move_cooking(
+        &mut self,
+        catalog: &ItemCatalog,
+        slot: i16,
+        recipes: &CraftingRecipes,
+    ) -> Result<(), InventoryError> {
+        let source = interactive_index(slot, SlotAccess::Cooking)?;
+        let Some(stack) = self.slots[source].clone() else {
+            return Ok(());
+        };
+        generic_slot(catalog, &Some(stack.clone()))?;
+        let destinations: Vec<usize> = if source < 3 {
+            if source == 2 {
+                (3..39).rev().collect()
+            } else {
+                (3..39).collect()
+            }
+        } else if recipes
+            .find_match(&[Some(stack.clone()), None, None, None], catalog)?
+            .is_some()
+        {
+            vec![0]
+        } else if catalog.is_cooking_fuel(stack.item()) {
+            vec![1]
+        } else if source < 30 {
+            (30..39).collect()
+        } else {
+            (3..30).collect()
+        };
+        let mut remaining = stack.count();
+        for index in destinations.iter().copied() {
+            if let Some(target) = &self.slots[index]
+                && catalog.same_kind(target, &stack)?
+            {
+                let amount = remaining.min(
+                    slot_limit(catalog, SlotAccess::Cooking, index, &stack)?
+                        .saturating_sub(target.count()),
+                );
+                self.slots[index] = Some(target.with_count(target.count() + amount)?);
+                remaining -= amount;
+            }
+        }
+        for index in destinations {
+            if remaining == 0 {
+                break;
+            }
+            if self.slots[index].is_none() {
+                let amount =
+                    remaining.min(slot_limit(catalog, SlotAccess::Cooking, index, &stack)?);
+                self.slots[index] = quantity(&stack, amount)?;
+                remaining -= amount;
+            }
+        }
+        self.slots[source] = quantity(&stack, remaining)?;
         Ok(())
     }
 
@@ -875,14 +1241,15 @@ impl PlayerInventory {
                 });
             }
             1 => {
-                let index = if slot == 0 && access == SlotAccess::PersonalCrafting {
+                let index = if slot == 0 && access.crafting() {
                     0
                 } else {
                     interactive_index(slot, access)?
                 };
                 generic_slot(catalog, &self.slots[index])?;
-                let maximum = catalog.effective_max_stack(&cursor)?;
-                let eligible = index != 0
+                let maximum = slot_limit(catalog, access, index, &cursor)?;
+                let eligible = !access.result(index)
+                    && maximum > 0
                     && match &self.slots[index] {
                         None => true,
                         Some(target) => {
@@ -923,6 +1290,7 @@ impl PlayerInventory {
                 };
                 let mut remaining = usize::from(cursor.count());
                 for index in drag.slots {
+                    let maximum = slot_limit(catalog, access, index, &cursor)?;
                     let target = &self.slots[index];
                     generic_slot(catalog, target)?;
                     if let Some(target) = target
@@ -949,7 +1317,7 @@ impl PlayerInventory {
         button: i8,
         access: SlotAccess,
     ) -> Result<(), InventoryError> {
-        let index = if slot == 0 && access == SlotAccess::PersonalCrafting {
+        let index = if slot == 0 && access.crafting() {
             0
         } else {
             interactive_index(slot, access)?
@@ -962,7 +1330,9 @@ impl PlayerInventory {
             return Ok(());
         }
         let maximum = catalog.effective_max_stack(&cursor)?;
-        if cursor.count() < maximum {
+        if cursor.count() < maximum
+            && !matches!(access, SlotAccess::Container { .. } | SlotAccess::Cooking)
+        {
             let first_unsupported = if access == SlotAccess::PersonalCrafting {
                 5
             } else {
@@ -983,8 +1353,8 @@ impl PlayerInventory {
             }
         }
         let mut carried = cursor.count();
-        let mut indexes: Vec<_> = (1..MENU_SLOT_COUNT)
-            .filter(|index| *index >= 9 || (access == SlotAccess::PersonalCrafting && *index <= 4))
+        let mut indexes: Vec<_> = (0..access.end())
+            .filter(|index| access.writable(*index))
             .collect();
         if button == 1 {
             indexes.reverse();
@@ -1015,6 +1385,24 @@ impl PlayerInventory {
     }
 }
 
+fn slot_limit(
+    catalog: &ItemCatalog,
+    access: SlotAccess,
+    index: usize,
+    stack: &ItemStack,
+) -> Result<u8, InventoryError> {
+    let maximum = catalog.effective_max_stack(stack)?;
+    if access != SlotAccess::Cooking || index >= 3 {
+        return Ok(maximum);
+    }
+    Ok(match index {
+        0 => maximum.min(64),
+        1 if catalog.is_cooking_fuel(stack.item()) => maximum.min(64),
+        1 if catalog.item(stack.item())?.key == "minecraft:bucket" => 1,
+        _ => 0,
+    })
+}
+
 fn menu_index(slot: i16) -> Result<usize, InventoryError> {
     if !(0..MENU_SLOT_COUNT as i16).contains(&slot) {
         return Err(InventoryError::InvalidSlot(slot));
@@ -1023,8 +1411,11 @@ fn menu_index(slot: i16) -> Result<usize, InventoryError> {
 }
 
 fn interactive_index(slot: i16, access: SlotAccess) -> Result<usize, InventoryError> {
-    let index = menu_index(slot)?;
-    if index < 9 && !(access == SlotAccess::PersonalCrafting && (1..=4).contains(&index)) {
+    if slot < 0 || slot as usize >= access.end() {
+        return Err(InventoryError::InvalidSlot(slot));
+    }
+    let index = slot as usize;
+    if !access.writable(index) {
         return Err(InventoryError::UnsupportedSlot(slot));
     }
     Ok(index)
@@ -1080,9 +1471,7 @@ fn validate_request(request: &ClickRequest, access: SlotAccess) -> Result<(), In
     }
     let outside_allowed = request.mode == ClickMode::Pickup
         || (request.mode == ClickMode::QuickCraft && request.button & 3 != 1);
-    if (request.slot != -999 || !outside_allowed)
-        && !(access == SlotAccess::PersonalCrafting && request.slot == 0)
-    {
+    if (request.slot != -999 || !outside_allowed) && !(access.crafting() && request.slot == 0) {
         interactive_index(request.slot, access)?;
     }
     if request.changed_slots.len() > 128 {
@@ -1090,7 +1479,7 @@ fn validate_request(request: &ClickRequest, access: SlotAccess) -> Result<(), In
     }
     let mut seen = BTreeSet::new();
     for (slot, _) in &request.changed_slots {
-        if menu_index(*slot).is_err() || !seen.insert(*slot) {
+        if *slot < 0 || *slot as usize >= access.end() || !seen.insert(*slot) {
             return Err(InventoryError::InvalidPrediction);
         }
     }
