@@ -756,35 +756,7 @@ async fn play(
     if let Some(mobs) = &state.mobs {
         mobs.synchronize().await?;
     }
-    let mut commands = vec![
-        "help".to_string(),
-        "version".into(),
-        "tps".into(),
-        "tpsbar".into(),
-        "plugins".into(),
-        "list".into(),
-        "setblock".into(),
-        "give".into(),
-        "gamemode".into(),
-        "time".into(),
-        "weather".into(),
-        "speed".into(),
-        "/pos1".into(),
-        "/pos2".into(),
-        "/size".into(),
-        "/set".into(),
-        "/replace".into(),
-        "/desel".into(),
-        "/ignite".into(),
-        "/tntstatus".into(),
-        "/tntcancel".into(),
-        "summon".into(),
-        "spark".into(),
-        "stop".into(),
-    ];
-    if let Ok(registered) = state.commands.lock() {
-        commands.extend(registered.keys().cloned());
-    }
+    let commands = state.command_names(state.player_level(profile.uuid));
     writer
         .send(&packets::command_tree(
             &commands.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1711,7 +1683,7 @@ async fn play(
                                         .await
                                 } else {
                                     let airborne =
-                                        if state.players.query_snapshot(profile.uuid)?.is_some_and(
+                                        if state.players.snapshot_of(profile.uuid)?.is_some_and(
                                             |p| p.id == registration.id() && p.position.on_ground,
                                         ) {
                                             1

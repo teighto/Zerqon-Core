@@ -370,7 +370,6 @@ fn normal_palette(
         if !leaves {
             return Ok(default.id);
         }
-        // Persist native crowns even before random leaf-decay ticks are implemented.
         let matching: Vec<_> = block
             .states
             .iter()

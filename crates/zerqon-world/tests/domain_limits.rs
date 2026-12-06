@@ -127,7 +127,6 @@ fn mixed_512_record_receipt_survives_retry_reopen_and_history_eviction() {
     assert_eq!(indexed, drops);
     drop(store);
 
-    // A revision gap reaches the real history-pruning path without thousands of disk commits.
     let db = Database::open(root.path().join("chunks.redb")).unwrap();
     let transaction = db.begin_write().unwrap();
     {

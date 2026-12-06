@@ -43,6 +43,9 @@ pub struct Settings {
     pub allow_java_clients: bool,
     pub allow_horizon_clients: bool,
     pub java_executable: String,
+    pub java_heap_mib: usize,
+    pub java_request_timeout_ms: u64,
+    pub java_startup_timeout_seconds: u64,
     pub update_check: bool,
     pub update_check_interval_hours: u64,
     pub max_entities: usize,
@@ -76,6 +79,9 @@ impl Default for Settings {
             allow_java_clients: true,
             allow_horizon_clients: true,
             java_executable: "java".into(),
+            java_heap_mib: 512,
+            java_request_timeout_ms: 5000,
+            java_startup_timeout_seconds: 30,
             update_check: true,
             update_check_interval_hours: 6,
             max_entities: 128,
@@ -117,6 +123,7 @@ impl Settings {
             ("chunk_cache_capacity", self.chunk_cache_capacity, 1, 65536),
             ("work_queue_capacity", self.work_queue_capacity, 1, 65536),
             ("plugin_memory_mib", self.plugin_memory_mib, 1, 256),
+            ("java_heap_mib", self.java_heap_mib, 64, 65536),
             ("max_entities", self.max_entities, 1, 10000),
             ("max_item_entities", self.max_item_entities, 1, 20000),
             ("item_memory_mib", self.item_memory_mib, 4, 256),
@@ -136,6 +143,14 @@ impl Settings {
         if self.connection_packet_memory_mib > self.packet_memory_mib {
             return Err(ConfigError::Invalid(
                 "connection_packet_memory_mib must not exceed packet_memory_mib".into(),
+            ));
+        }
+        if !(100..=60_000).contains(&self.java_request_timeout_ms)
+            || !(1..=600).contains(&self.java_startup_timeout_seconds)
+        {
+            return Err(ConfigError::Invalid(
+                "java_request_timeout_ms must be 100..=60000 and java_startup_timeout_seconds 1..=600"
+                    .into(),
             ));
         }
         if !(1..=300).contains(&self.connection_timeout_seconds)

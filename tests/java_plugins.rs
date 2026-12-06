@@ -667,6 +667,7 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
+            heap_mib: 128,
         }
     }
 
@@ -1000,6 +1001,7 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
+            heap_mib: 128,
         }
     }
 
@@ -1130,6 +1132,7 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
+            heap_mib: 128,
         };
         let mut host = JavaPlugins::spawn(settings).await.unwrap();
         assert!(host.take_startup_results()[0].enabled);
@@ -1251,6 +1254,7 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
+            heap_mib: 128,
         };
         let classpath = java_classpath(&settings).unwrap();
         let artifact = PathBuf::from(&classpath.argument);
@@ -1826,6 +1830,7 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
+            heap_mib: 128,
         };
         let mut plugins = JavaPlugins::spawn(settings).await.unwrap();
         let startup = plugins.take_startup_results();
@@ -1877,6 +1882,7 @@ mod tests {
             request_timeout: Duration::from_secs(2),
             startup_timeout: Duration::from_secs(2),
             queue_capacity: 1,
+            heap_mib: 128,
         };
         let paths: Vec<_> = std::env::split_paths(&java_classpath(&settings).unwrap()).collect();
         assert_eq!(
@@ -1923,6 +1929,7 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
+            heap_mib: 128,
         };
         let mut plugins = JavaPlugins::spawn(settings).await.unwrap();
         let startup = plugins.take_startup_results();

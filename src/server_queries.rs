@@ -683,6 +683,7 @@ mod tests {
                     request_timeout: Duration::from_secs(3),
                     startup_timeout: Duration::from_secs(15),
                     queue_capacity: 4,
+                    heap_mib: 128,
                 },
                 Arc::new(Observed {
                     service,

@@ -134,7 +134,6 @@ impl Negotiation {
         Ok(true)
     }
 
-    /// Freeze the profile at the ordered known-packs response; no extra wait is needed.
     pub fn finish(&mut self, now: Instant) -> Result<ClientProfile, PolicyError> {
         if self.phase != Phase::Waiting {
             return Err(PolicyError::Closed);

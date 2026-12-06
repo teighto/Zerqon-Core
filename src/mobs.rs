@@ -510,7 +510,7 @@ impl Mobs {
         }
         let actor = self
             .players
-            .query_snapshot(uuid)?
+            .snapshot_of(uuid)?
             .filter(|p| p.id == player_id)
             .ok_or("Player is no longer connected")?;
         let view = ChunkView::new(self.world.cached_chunks()?, Arc::clone(&self.blocks));

@@ -146,7 +146,7 @@ impl WorldEditPlugin {
             } => Some(
                 state
                     .players
-                    .query_snapshot(uuid)?
+                    .snapshot_of(uuid)?
                     .filter(|player| player.id == session_id)
                     .ok_or("Player is no longer connected")?,
             ),

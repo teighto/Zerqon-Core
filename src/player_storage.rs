@@ -641,8 +641,6 @@ mod tests {
         let player = Uuid::from_u128(10);
         let winner = storage.load(player).unwrap();
         let operation = Uuid::from_u128(100);
-        // This tests adapter error routing, not physical backend fault recovery.
-        // The world crate separately injects errors at its actual commit boundary.
         let result = storage.initialized(
             player,
             PlayerRecord::new(GameMode::Creative),

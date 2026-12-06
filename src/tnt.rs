@@ -71,7 +71,6 @@ struct Live {
     load_cursor: usize,
 }
 
-/// Bounded TNT physics and terrain explosions.
 pub struct TntService {
     world: Arc<World>,
     players: Arc<Players>,

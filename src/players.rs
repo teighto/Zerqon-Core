@@ -688,6 +688,14 @@ impl Players {
             .collect())
     }
 
+    pub fn snapshot_of(&self, uuid: Uuid) -> Result<Option<PlayerSnapshot>, PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner
+            .get(&uuid)
+            .filter(|player| player.active)
+            .map(player_snapshot))
+    }
+
     pub fn query_snapshot(&self, uuid: Uuid) -> Result<Option<PlayerSnapshot>, PlayerError> {
         let inner = self
             .inner

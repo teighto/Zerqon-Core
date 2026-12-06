@@ -46,6 +46,7 @@ pub struct JavaPluginConfig {
     pub request_timeout: Duration,
     pub startup_timeout: Duration,
     pub queue_capacity: usize,
+    pub heap_mib: usize,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -377,9 +378,9 @@ impl JavaPlugins {
                 "-Dsun.stdout.encoding=UTF-8",
                 "-Dsun.stderr.encoding=UTF-8",
                 "-Xms16M",
-                "-Xmx128M",
-                "-cp",
             ])
+            .arg(format!("-Xmx{}M", config.heap_mib))
+            .arg("-cp")
             .arg(&classpath.argument)
             .arg("io.github.teighto.zerqon.host.PluginHost")
             .stdin(Stdio::piped())

@@ -91,7 +91,6 @@ fn v2_fixture() -> V2Fixture {
     )
     .unwrap();
 
-    // Construct the old format directly: no V3 domain tables or receipt fields.
     let db = Database::create(root.path().join("chunks.redb")).unwrap();
     let transaction = db.begin_write().unwrap();
     {
@@ -445,8 +444,6 @@ fn v3_guard_without_database_or_marker_fails_closed_instead_of_importing_preserv
 
 #[test]
 fn v3_guard_is_rejected_by_the_g1_exact_v2_guard_check() {
-    // G1's pre-database check accepted only an exact match with GUARD_V2.
-    // Exercise that historical predicate without running an old server binary.
     let g1_accepts_guard = |bytes: &[u8]| bytes == GUARD_V2;
     assert!(g1_accepts_guard(GUARD_V2));
     assert!(!g1_accepts_guard(&v3_guard()));
@@ -682,7 +679,6 @@ fn missing_live_drop_index_is_rejected_by_snapshot_and_scan_and_blocks_following
     transaction.commit().unwrap();
     drop(db);
 
-    // Reopen separately so each read API discovers the damage independently.
     for scan in [false, true] {
         let store = WorldStore::open(fixture.root.path()).unwrap();
         let healthy_reads = store.snapshot_domain(&[CHUNK_KEY], &[], &[]).unwrap();

@@ -18,7 +18,6 @@ pub struct NormalPalette {
     pub gravel: u32,
     pub water: u32,
     pub lava: u32,
-    /// Full snow block used as the cold-biome surface.
     pub snow: u32,
     pub oak_log: u32,
     pub oak_leaves: u32,
@@ -105,7 +104,6 @@ impl NormalGenerator {
                 origin_z + (index / 16) as i64,
             )
         });
-        // One bounded scratch buffer avoids per-block palette growth/repacking.
         let mut blocks = vec![self.palette.air; WORLD_HEIGHT * 256];
         for (index, column) in columns.iter().copied().enumerate() {
             let x = origin_x + (index % 16) as i64;

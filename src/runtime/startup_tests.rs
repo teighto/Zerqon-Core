@@ -5,7 +5,6 @@ use tokio::{sync::Semaphore, time::Instant};
 
 const OBSERVER: &str = "handoff-observer";
 
-// Enable succeeds; the next callback traps, making an attempted Disable observable.
 const DISABLE_OBSERVER: &[u8] = &[
     0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 3, 3, 2, 0, 0, 5, 3, 1, 0, 1, 6, 6, 1,
     127, 1, 65, 0, 11, 7, 49, 3, 6, 109, 101, 109, 111, 114, 121, 2, 0, 18, 122, 101, 114, 113,
@@ -415,7 +414,7 @@ async fn reconnect_waits_for_closing_session_after_java_quit_before_login_succes
     let slots_after_cleanup = state.slots.available_permits();
     let java_counts = std::fs::read_to_string(java_directory.join("join-counts"));
     lifecycle.stop();
-    let java_shutdown = state.java.as_ref().unwrap().shutdown().await;
+    let java_shutdown = state.java.current().unwrap().shutdown().await;
     let rust_shutdown = state
         .plugins
         .shutdown(Instant::now() + Duration::from_secs(5))
@@ -679,7 +678,7 @@ async fn retained_resources_reconnect(end: RetainedReconnectEnd) {
     let free_slots = state.slots.available_permits();
     let java_counts = std::fs::read_to_string(java_directory.join("join-counts"));
     lifecycle.stop();
-    let java_shutdown = state.java.as_ref().unwrap().shutdown().await;
+    let java_shutdown = state.java.current().unwrap().shutdown().await;
     let rust_shutdown = state
         .plugins
         .shutdown(Instant::now() + Duration::from_secs(5))
@@ -862,6 +861,7 @@ async fn paired_barrier_state_with_timeout(
             request_timeout,
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
+            heap_mib: 128,
         },
         query_runtime,
         lifecycle,
@@ -869,7 +869,8 @@ async fn paired_barrier_state_with_timeout(
     )
     .await
     .unwrap();
-    Arc::get_mut(&mut state).unwrap().java = Some(java);
+    Arc::get_mut(&mut state).unwrap().java =
+        crate::runtime::java_host::JavaHost::new(Some(java), None);
     (directory, state)
 }
 
@@ -919,7 +920,7 @@ async fn global_stop_between_java_and_rust_join_keeps_both_join_quit_pairs() {
     std::fs::write(java_directory.join("join-release"), "release").unwrap();
     let joined = tokio::time::timeout(Duration::from_secs(7), join).await;
     let quit = state.player_event(uuid, session, "Joiner", false).await;
-    let java_shutdown = state.java.as_ref().unwrap().shutdown().await;
+    let java_shutdown = state.java.current().unwrap().shutdown().await;
     let rust_shutdown = state
         .plugins
         .shutdown(Instant::now() + Duration::from_secs(5))
@@ -1018,7 +1019,7 @@ async fn aborting_session_join_waiter_retains_resources_until_paired_quit() {
         tokio::time::timeout(Duration::from_secs(7), state.sessions.drain()).await;
     let released_player = state.players.query_snapshot(uuid);
     let released_slots = slots.available_permits();
-    let java_shutdown = state.java.as_ref().unwrap().shutdown().await;
+    let java_shutdown = state.java.current().unwrap().shutdown().await;
     let rust_shutdown = state
         .plugins
         .shutdown(Instant::now() + Duration::from_secs(5))
@@ -1153,7 +1154,7 @@ async fn simultaneous_session_quits_wait_for_java_queue_capacity() {
     }
     let session_drain = tokio::time::timeout(Duration::from_secs(7), state.sessions.drain()).await;
     let java_counts = std::fs::read_to_string(java_directory.join("join-counts"));
-    let java_shutdown = state.java.as_ref().unwrap().shutdown().await;
+    let java_shutdown = state.java.current().unwrap().shutdown().await;
     let rust_shutdown = state
         .plugins
         .shutdown(Instant::now() + Duration::from_secs(5))
@@ -1253,7 +1254,7 @@ async fn timed_out_java_join_rejects_session_and_cleans_completed_rust_join() {
     drop(session);
     let sessions_drained =
         tokio::time::timeout(Duration::from_secs(5), state.sessions.drain()).await;
-    let java_closed = state.java.as_ref().unwrap().wait_closed().await;
+    let java_closed = state.java.current().unwrap().wait_closed().await;
     let rust_shutdown = state
         .plugins
         .shutdown(Instant::now() + Duration::from_secs(5))

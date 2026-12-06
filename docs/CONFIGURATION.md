@@ -76,6 +76,9 @@ This file uses TOML. Missing keys use defaults; unknown keys are errors.
 | `allow_java_clients` | `true` | Allow clients using the standard Java Edition connection profile |
 | `allow_horizon_clients` | `true` | Allow clients that answer the Horizon compatibility exchange |
 | `java_executable` | `java` | Java 25 executable path |
+| `java_heap_mib` | `512` | Maximum heap of the Java plugin host, 64–65536 MiB |
+| `java_request_timeout_ms` | `5000` | Time limit for one Java plugin host request, 100–60000 ms |
+| `java_startup_timeout_seconds` | `30` | Java plugin host startup limit, 1–600 seconds |
 | `auto_download_runtime` | `true` | Download a private Java 25 runtime when needed; custom paths are never replaced |
 | `max_entities` | `128` | Maximum mobs, from 1 to 10,000 |
 | `spawn_mobs` | `true` | Natural passive mob spawning near players |

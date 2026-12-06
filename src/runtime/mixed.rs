@@ -245,7 +245,7 @@ pub(super) async fn edit_item(
     }
     let position = state
         .players
-        .query_snapshot(uuid)?
+        .snapshot_of(uuid)?
         .filter(|p| p.id == entity_id)
         .ok_or("Player session ended")?
         .position;

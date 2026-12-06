@@ -4,13 +4,13 @@ use crate::{
     players::{Identity, PacketBatch, PlayerHandle},
 };
 use tokio::sync::mpsc;
+use zerqon_plugin_api::SenderKind;
 
 #[tokio::test]
 #[ignore = "requires official game data and a built Java25 plugin host"]
 async fn java_quit_context_failure_still_delivers_the_rust_quit_event() {
     let (_directory, mut state) = state().await;
     let (player, _inventory, _receiver) = actor(&state).await;
-    // The guest counts PlayerQuit and reports 0, 1 or 2+ through a command reply.
     let observer: &[u8] = &[
         0, 97, 115, 109, 1, 0, 0, 0, 1, 11, 2, 96, 0, 1, 127, 96, 2, 127, 127, 1, 127, 2, 54, 3, 6,
         122, 101, 114, 113, 111, 110, 9, 101, 118, 101, 110, 116, 95, 108, 101, 110, 0, 0, 6, 122,
@@ -53,12 +53,14 @@ async fn java_quit_context_failure_still_delivers_the_rust_quit_event() {
             request_timeout: Duration::from_secs(2),
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
+            heap_mib: 128,
         },
         state.queries.clone(),
     )
     .await
     .unwrap();
-    Arc::get_mut(&mut state).unwrap().java = Some(java);
+    Arc::get_mut(&mut state).unwrap().java =
+        crate::runtime::java_host::JavaHost::new(Some(java), None);
     state
         .player_event(Uuid::from_u128(42), player.id(), "Builder", true)
         .await
@@ -108,7 +110,7 @@ async fn java_quit_context_failure_still_delivers_the_rust_quit_event() {
     release.send(()).unwrap();
     holder.join().unwrap();
     let observed = rust_actions(&state, "quit-observer", &count).await;
-    state.java.as_ref().unwrap().shutdown().await.unwrap();
+    state.java.current().unwrap().shutdown().await.unwrap();
     assert!(quit.is_err(), "Java context error must remain observable");
     assert_eq!(
         observed,

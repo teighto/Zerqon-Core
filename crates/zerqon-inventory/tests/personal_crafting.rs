@@ -171,9 +171,6 @@ fn cursor_must_have_room_for_the_entire_result_batch() {
     }
 }
 
-// These additional guards were checked against the pinned original server in
-// .cache/crafting-menu-oracle/probe-td9z8qlq/trace.json. They are separate from
-// the frozen 34-case differential corpus below.
 #[test]
 fn occupied_cursor_blocks_result_clone_and_throw_but_allows_hotbar_swap() {
     let catalog = catalog();
@@ -475,8 +472,6 @@ fn a_late_remainder_failure_rolls_back_all_prior_shift_batches() {
 fn synthetic_self_returning_remainders_cannot_make_repeating_craft_unbounded() {
     let catalog = catalog();
     let recipes = recipes(&catalog);
-    // Deliberately synthetic definitions exercise the public constructor's
-    // bounded menu contract; no vanilla item has this remainder mapping.
     let remainders = CraftingRemainders::from_definitions(
         &catalog,
         BTreeMap::from([(

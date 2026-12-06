@@ -356,8 +356,6 @@ async fn wait_used(state: &State, expected: usize) {
 
 async fn block_movement(client: &mut Client, connection: &mut Connection, state: &State) -> usize {
     let held = client.movement_and_marker().await;
-    // The reader reserves the marker only after enqueueing the complete movement.
-    // Polling the quiescent connection must then reach the held gameplay read lock.
     wait_used(state, held).await;
     poll_connection_once(connection).await;
     assert_eq!(state.packet_budget.snapshot().used_bytes, held);
@@ -1122,7 +1120,6 @@ async fn install_quit_probe(fixture: &Fixture) {
             i32.const 0))"#,
     )
     .unwrap();
-    // An earlier recipient exposes Quit before it could queue behind the blocked command's actor.
     drop(
         fixture
             .state
@@ -1172,6 +1169,7 @@ async fn install_java_join_probe(fixture: &mut Fixture, provider: &Arc<ControlPr
             request_timeout: Duration::from_secs(2),
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
+            heap_mib: 128,
         },
         runtime,
         &fixture.state.lifecycle,
@@ -1179,7 +1177,8 @@ async fn install_java_join_probe(fixture: &mut Fixture, provider: &Arc<ControlPr
     )
     .await
     .unwrap();
-    Arc::get_mut(&mut fixture.state).unwrap().java = Some(java);
+    Arc::get_mut(&mut fixture.state).unwrap().java =
+        crate::runtime::java_host::JavaHost::new(Some(java), None);
     provider.join_worlds.store(true, Ordering::Release);
     provider.armed.store(true, Ordering::Release);
 }

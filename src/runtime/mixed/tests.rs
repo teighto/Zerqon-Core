@@ -80,7 +80,6 @@ fn placement() -> BlockInteraction {
     })
 }
 
-// Own the barrier's release even if an assertion fails while the worker is blocked.
 struct BlockedWorker {
     release: Option<std::sync::mpsc::Sender<()>>,
     ticket: Option<ChunkTicket<()>>,
@@ -558,7 +557,6 @@ async fn connection_session_close_and_quit_wait_for_cancelled_mixed_edit_settlem
         .unwrap();
     let committed = world.store.load(0, 0).unwrap().unwrap().get_block(2, 64, 0);
     let quits_after_settlement = observed_quits(&state).await;
-    // A repeated close must not dispatch Quit again.
     session.close().await.unwrap();
     let quits_after_repeated_close = observed_quits(&state).await;
     drop(resources);

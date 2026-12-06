@@ -71,6 +71,7 @@ fn submit_console_line(
 
 pub struct TickStats {
     samples: VecDeque<(Instant, Duration)>,
+    failures: std::collections::HashMap<String, (Instant, u64)>,
 }
 impl TickStats {
     pub fn bar(&self) -> (String, f32) {
@@ -85,6 +86,18 @@ impl TickStats {
     pub fn new() -> Self {
         Self {
             samples: VecDeque::with_capacity(1200),
+            failures: std::collections::HashMap::new(),
+        }
+    }
+    fn report_failure(&mut self, now: Instant, failure: &str) {
+        let subsystem = failure.split(':').next().unwrap_or(failure).to_owned();
+        let entry = self.failures.entry(subsystem).or_insert((now, 0));
+        if entry.1 == 0 || now.duration_since(entry.0) >= Duration::from_secs(10) {
+            let repeated = entry.1.saturating_sub(1);
+            tracing::error!(repeated, "Tick subsystem failed: {failure}");
+            *entry = (now, 1);
+        } else {
+            entry.1 = entry.1.saturating_add(1);
         }
     }
     pub fn record(&mut self, now: Instant, busy: Duration) {
@@ -399,8 +412,15 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
     }
     if let Ok(mut stats) = state.stats.lock() {
         stats.record(started, started.elapsed());
+        for failure in &failures {
+            stats.report_failure(Instant::now(), failure);
+        }
     }
-    if !failures.is_empty() {
+    let storage_lost = state
+        .world
+        .as_ref()
+        .is_some_and(|world| world.check_available().is_err());
+    if !failures.is_empty() && storage_lost {
         Err(failures.join("; ").into())
     } else if let Some(error) = cancellation {
         Err(error)
@@ -486,7 +506,7 @@ async fn accept_loop(
                 match control {
                     Some(ConsoleControl::Tps)=>{if let Ok(stats)=state.stats.lock(){tracing::info!("{}",stats.report());}},
                     Some(ConsoleControl::Version)=>tracing::info!("Zerqon {} / Minecraft {MINECRAFT_VERSION}",env!("CARGO_PKG_VERSION")),
-                    Some(ConsoleControl::Help)=>tracing::info!("Commands: help, version, tps, plugins, op NAME, deop NAME, setblock X Y Z STATE, stop"),
+                    Some(ConsoleControl::Help)=>tracing::info!("{}",crate::runtime::console_help()),
                     None=>controls_open=false,
                 }
             },

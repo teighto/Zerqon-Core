@@ -700,7 +700,6 @@ fn aggregate_snapshot_limit_counts_player_and_drop_payloads_together() {
     let store = WorldStore::open(root.path()).unwrap();
     let players: Vec<_> = (1..=17).map(player).collect();
     let drops: Vec<_> = (1..=16).map(drop_key).collect();
-    // One byte above 64 MiB; each write batch remains below 16 MiB.
     let payload: Arc<[u8]> = vec![1; 2 * 1024 * 1024].into();
     for index in 0..8 {
         let player_keys = &players[index * 2..index * 2 + 2];
@@ -739,7 +738,6 @@ fn aggregate_snapshot_limit_counts_player_and_drop_payloads_together() {
         .unwrap();
     assert!(store.snapshot_domain(&[], &players[..15], &drops).is_ok());
     assert!(store.snapshot_domain(&[], &players, &drops).is_err());
-    // Rejection is local to this oversized request, not a poison of the store.
     assert_eq!(
         store
             .snapshot_domain(&[], &players[16..], &[])

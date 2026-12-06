@@ -392,6 +392,8 @@ impl EntityWorld {
             }
             let before = mob.clone();
             let random_before = self.random_state;
+            let brain_before = self.brains.get(&mob.id).cloned();
+            let path_budget_before = path_budget;
             let brain = self.brains.entry(mob.id).or_default();
             mob.attack_cooldown = mob.attack_cooldown.saturating_sub(1);
             let target = if mob.kind == MobKind::Zombie {
@@ -597,6 +599,13 @@ impl EntityWorld {
                 Err(reason) => {
                     *mob = before;
                     self.random_state = random_before;
+                    path_budget = path_budget_before;
+                    match brain_before {
+                        Some(previous) => *brain = previous,
+                        None => {
+                            self.brains.remove(&mob.id);
+                        }
+                    }
                     if reason == PhysicsError::Intersecting
                         && let Some(position) = (1..=4).find_map(|step| {
                             let p = [

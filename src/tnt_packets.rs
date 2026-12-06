@@ -17,7 +17,6 @@ pub fn explosion(position: [f64; 3], blocks: usize) -> Vec<u8> {
     packet.extend_from_slice(&4.0f32.to_be_bytes());
     packet.extend_from_slice(&(blocks as i32).to_be_bytes());
     packet.push(0);
-    // Verified against the original 26.3 ClientboundExplodePacket codec.
     put_varint(29, &mut packet);
     put_varint(704, &mut packet);
     packet.extend_from_slice(&[0, 1]);

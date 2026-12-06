@@ -21,6 +21,7 @@ mod java_launch;
 mod java_plugins;
 mod java_runtime;
 mod lifecycle;
+mod log_archive;
 mod managed_tasks;
 mod menus;
 mod mining;
@@ -125,6 +126,9 @@ fn start(args: Arguments) -> Result<()> {
             "Read https://aka.ms/MinecraftEULA and set eula=true in eula.txt before starting"
                 .into(),
         );
+    }
+    if let Err(error) = log_archive::archive_latest(&args.directory.join("logs")) {
+        eprintln!("Zerqon: could not archive the previous log: {error}");
     }
     let log = OpenOptions::new()
         .create(true)

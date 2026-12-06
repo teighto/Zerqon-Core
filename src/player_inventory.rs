@@ -738,7 +738,7 @@ impl InventoryService {
             .cloned()
             .collect();
         for session in sessions {
-            if self.players.query_snapshot(session.uuid)?.is_none() {
+            if self.players.snapshot_of(session.uuid)?.is_none() {
                 continue;
             }
             self.checkpoint_session(session).await?;
@@ -2108,7 +2108,6 @@ mod tests {
     async fn mixed_admission_rejects_stale_session_object_even_when_key_is_reused() {
         let fixture = WorkFixture::new().await;
         let key = mixed_key(&fixture);
-        // Exercise pointer identity independently of the usual close/drain fence.
         fixture.service.sessions.lock().unwrap().remove(&key.uuid);
         let replacement = fixture
             .service
@@ -2536,8 +2535,6 @@ mod tests {
                         Some(ItemStack::new(ItemId(1), 40, ValidatedPatch::default()).unwrap()),
                     )?;
                     store.save(uuid, state.0.revision, &applied).unwrap();
-                    // Model loss of the acknowledgement after an actual domain write.
-                    // Physical redb sync-failure recovery is tested in zerqon-world.
                     storage_result(
                         &store,
                         Err(PlayerStorageError::Commit(
@@ -3017,7 +3014,6 @@ mod tests {
             );
             assert!(current.as_ref().unwrap().slots()[36].is_none());
         }
-        // Even repairing the stale RAM view cannot reopen an already settled close.
         *fixture.handle.session.inventory.lock().unwrap() = Some(SessionInventory(winner.clone()));
         let second = fixture.handle.close_and_drain().await.unwrap_err();
         assert_eq!(first.to_string(), second.to_string());

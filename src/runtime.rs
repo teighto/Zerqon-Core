@@ -24,7 +24,7 @@ use tokio::sync::{RwLock, Semaphore, watch};
 use uuid::Uuid;
 use zerqon_inventory::ItemCatalog;
 use zerqon_plugin_api::native::{NativeCallbackContext, NativeSource};
-use zerqon_plugin_api::{Action, Event, LogLevel, SenderKind};
+use zerqon_plugin_api::{Action, Event, LogLevel};
 use zerqon_plugins::Limits;
 #[cfg(test)]
 use zerqon_plugins::PluginManager;
@@ -33,9 +33,13 @@ use zerqon_world::{
 };
 
 mod bulk;
+mod commands;
 mod cooking;
 pub(crate) mod farming;
+pub mod java_host;
 pub use bulk::{BulkEditConflict, MAX_EDIT_BLOCKS, MAX_EDIT_CHUNKS};
+pub use commands::console_help;
+use commands::is_builtin;
 pub(crate) mod daylight;
 mod mixed;
 #[cfg(test)]
@@ -68,7 +72,7 @@ async fn cleanup_startup_plugins(
         match java.shutdown().await {
             Ok(results) => {
                 for result in results {
-                    if let Some(error) = result.error {
+                    if let Some(error) = &result.error {
                         failures.push(format!("Java plugin {}: {error}", result.name));
                     }
                 }
@@ -155,7 +159,7 @@ pub struct State {
     pub operators: Arc<Mutex<crate::operator_store::OperatorStore>>,
     pub profiler: crate::profiling::ProfilerService,
     pub shutdown: watch::Sender<bool>,
-    pub java: Option<JavaPlugins>,
+    pub java: java_host::JavaHost,
     pub updates: Option<watch::Receiver<Option<crate::updates::UpdateAvailable>>>,
 }
 
@@ -625,9 +629,10 @@ impl State {
                 extra_classpath,
                 directory: directory.join("plugins/java-plugins"),
                 server_version: env!("CARGO_PKG_VERSION").into(),
-                request_timeout: Duration::from_secs(2),
-                startup_timeout: Duration::from_secs(20),
+                request_timeout: Duration::from_millis(settings.java_request_timeout_ms),
+                startup_timeout: Duration::from_secs(settings.java_startup_timeout_seconds),
                 queue_capacity: 32,
+                heap_mib: settings.java_heap_mib,
             })
         } else {
             None
@@ -657,6 +662,9 @@ impl State {
                 )
                 .await?
         };
+        let java_restart = java_config
+            .clone()
+            .map(|config| (config, native_reads.clone()));
         let java_start: Result<Option<JavaPlugins>> = async {
             if let Some(config) = java_config {
                 Ok(Some(
@@ -727,7 +735,7 @@ impl State {
             operators,
             profiler,
             shutdown,
-            java,
+            java: java_host::JavaHost::new(java, java_restart),
             updates,
         });
         if let Some(items) = &state.items {
@@ -752,13 +760,14 @@ impl State {
             }
         }
         for result in java_loaded {
-            if let Some(error) = result.error {
+            if let Some(error) = &result.error {
                 tracing::error!(plugin=result.name,%error,"Java plugin failed to load");
             } else {
-                state.apply_actions(&format!("java:{}", result.name), result.actions);
                 tracing::info!(plugin = result.name, "Loaded Java plugin");
+                state.apply_java(result);
             }
         }
+        java_host::supervise(&state);
         Ok(state)
     }
 
@@ -778,14 +787,6 @@ impl State {
     }
     pub fn is_operator(&self, uuid: Uuid) -> bool {
         self.operators.lock().is_ok_and(|ops| ops.is_operator(uuid))
-    }
-    fn permission_level(&self, source: CommandSource<'_>) -> u8 {
-        match source {
-            CommandSource::Console => 4,
-            CommandSource::Player { uuid, .. } => {
-                self.operators.lock().map_or(0, |ops| ops.level(uuid))
-            }
-        }
     }
     pub fn update_operator(&self, name: &str, add: bool) -> Result<bool> {
         let online = self
@@ -876,7 +877,7 @@ impl State {
         loop {
             let attempt = match session {
                 Some(session) => self.queries.player_context(uuid, session),
-                None => match self.players.query_snapshot(uuid) {
+                None => match self.players.snapshot_of(uuid) {
                     Ok(Some(player)) => self.queries.player_context(uuid, player.id),
                     Ok(None) => Err(crate::plugin_services::NativeQueryError::new(
                         crate::plugin_services::NativeErrorCode::StaleSession,
@@ -919,16 +920,9 @@ impl State {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let admission = self.lifecycle.token();
         admission.check()?;
-        let validation_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-        loop {
-            match self.players.query_snapshot(uuid) {
-                Ok(Some(player)) if player.id == session && player.name == name => break,
-                Ok(_) => return Err("player Join identity is no longer active".into()),
-                Err(_) if tokio::time::Instant::now() < validation_deadline => {
-                    tokio::time::sleep(Duration::from_millis(1)).await
-                }
-                Err(error) => return Err(error.into()),
-            }
+        match self.players.snapshot_of(uuid)? {
+            Some(player) if player.id == session && player.name == name => {}
+            _ => return Err("player Join identity is no longer active".into()),
         }
         admission.check()?;
         let admission = admission.admitted_child();
@@ -956,7 +950,7 @@ impl State {
             },
         };
         let mut failures = Vec::new();
-        if let Some(java) = &self.java {
+        if let Some(java) = self.java.current() {
             let player = self.player_context(uuid, Some(session)).await?;
             match java
                 .dispatch_admitted_join(event.clone(), player, &admission)
@@ -970,10 +964,10 @@ impl State {
                         .ok_or("player Join receipt disappeared")?
                         .java = Some(java.generation());
                     for result in results {
-                        if let Some(error) = result.error {
+                        if let Some(error) = &result.error {
                             tracing::error!(plugin=result.name,%error,"Java Join callback failed");
                         }
-                        self.apply_actions(&format!("java:{}", result.name), result.actions);
+                        self.apply_java(result);
                     }
                 }
                 Err(error) => {
@@ -1069,7 +1063,7 @@ impl State {
         let mut failures = Vec::new();
         if let Some(java) = self
             .java
-            .as_ref()
+            .current()
             .filter(|java| receipt.java == Some(java.generation()))
         {
             match self.player_context(uuid, Some(session)).await {
@@ -1079,10 +1073,10 @@ impl State {
                 {
                     Ok(results) => {
                         for result in results {
-                            if let Some(error) = result.error {
+                            if let Some(error) = &result.error {
                                 tracing::error!(plugin=result.name,%error,"Java Quit callback failed");
                             }
-                            self.apply_actions(&format!("java:{}", result.name), result.actions);
+                            self.apply_java(result);
                         }
                     }
                     Err(error) => {
@@ -1143,7 +1137,7 @@ impl State {
         }
         let disabling = matches!(event, Event::Disable);
         let mut failures = Vec::new();
-        if let Some(java) = &self.java {
+        if let Some(java) = self.java.current() {
             let results = if disabling {
                 java.shutdown().await
             } else if let Some(context) = context {
@@ -1155,13 +1149,13 @@ impl State {
             match results {
                 Ok(results) => {
                     for result in results {
-                        if let Some(error) = result.error {
+                        if let Some(error) = &result.error {
                             tracing::error!(plugin=result.name,%error,"Java plugin callback failed");
                             if disabling {
                                 failures.push(format!("Java plugin {}: {error}", result.name));
                             }
                         }
-                        self.apply_actions(&format!("java:{}", result.name), result.actions);
+                        self.apply_java(result);
                     }
                 }
                 Err(error) => {
@@ -1218,200 +1212,6 @@ impl State {
             Err(failures.join("; ").into())
         }
     }
-
-    pub async fn command(&self, source: CommandSource<'_>, input: &str) -> Result<Vec<String>> {
-        let sender = source.name();
-        let level = self.permission_level(source);
-        let authorized = level > 0;
-        let mut words = input.trim_start_matches('/').split_whitespace();
-        let Some(name) = words.next() else {
-            return Ok(vec![]);
-        };
-        let name = name.to_ascii_lowercase();
-        let args: Vec<String> = words.map(str::to_owned).collect();
-        if name == "time" {
-            return daylight::command(self, &args, level).await;
-        }
-        if name == "weather" {
-            return daylight::weather_command(self, &args, level).await;
-        }
-        if matches!(
-            name.as_str(),
-            "pos1" | "pos2" | "size" | "set" | "replace" | "desel"
-        ) {
-            if level < 2 {
-                return Ok(vec!["Permission denied".into()]);
-            }
-            return self.world_edit.execute(self, source, &name, &args).await;
-        }
-        if matches!(name.as_str(), "ignite" | "tntstatus" | "tntcancel") {
-            if level < 2 {
-                return Ok(vec!["Permission denied".into()]);
-            }
-            if !args.is_empty() {
-                return Ok(vec![format!("Usage: //{name}")]);
-            }
-            let tnt = self.tnt.as_ref().ok_or("TNT simulation unavailable")?;
-            return match name.as_str() {
-                "ignite" => {
-                    let count = tnt
-                        .ignite(self.world_edit.selection_positions(source)?)
-                        .await?;
-                    Ok(vec![format!("Primed {count} TNT")])
-                }
-                "tntcancel" => {
-                    tnt.cancel().await?;
-                    Ok(vec!["Pending TNT cancelled".into()])
-                }
-                _ => Ok(vec![tnt.status()]),
-            };
-        }
-        if name == "gamemode" {
-            if level < 2 {
-                return Ok(vec!["Permission denied".into()]);
-            }
-            if !(1..=2).contains(&args.len()) {
-                return Ok(vec!["Usage: /gamemode creative|survival [player]".into()]);
-            }
-            let mode = match args[0].as_str() {
-                "creative" | "1" => crate::game_mode::GameMode::Creative,
-                "survival" | "0" => crate::game_mode::GameMode::Survival,
-                _ => return Ok(vec!["Use creative or survival".into()]),
-            };
-            let target = args.get(1).map(String::as_str).unwrap_or(sender);
-            let player = self
-                .players
-                .snapshots()?
-                .into_iter()
-                .find(|player| player.name.eq_ignore_ascii_case(target))
-                .ok_or("Player is not connected")?;
-            mixed::edit_item(
-                self,
-                player.uuid,
-                player.id,
-                None,
-                mixed::ItemAction::SetGameMode(mode),
-            )
-            .await?;
-            return Ok(vec![format!(
-                "Set {} to {}",
-                player.name,
-                if mode == crate::game_mode::GameMode::Creative {
-                    "creative"
-                } else {
-                    "survival"
-                }
-            )]);
-        }
-        match name.as_str(){
-            "tps"=>Ok(vec![self.report()]),
-            "spark"=>Ok(self.profiler.execute(&args,level>=4).await?),
-            "list"=>Ok(vec![format!("Players ({}): {}",self.online(),self.players.names().join(", "))]),
-            "version"=>Ok(vec![format!("Zerqon {} | Minecraft 26.3 | teighto",env!("CARGO_PKG_VERSION"))]),
-            "help"=>Ok(vec!["Commands: /help /version /tps /tpsbar /plugins; editor: //pos1 //pos2 //set //replace //ignite //tntstatus; operator: /gamemode creative|survival [player], /give player item [count], /speed 1..10 [player], /summon pig|cow|zombie [x y z], /setblock x y z state, /stop".into()]),
-            "plugins"=>{let rust=self.plugins.list().iter().map(|plugin|format!("{} ({})",plugin.name,if plugin.enabled{"enabled"}else{"disabled"})).collect::<Vec<_>>().join(", ");let java=if let Some(java)=&self.java{java.list().await?.iter().map(|plugin|format!("{} ({})",plugin.name,if plugin.enabled{"enabled"}else{"disabled"})).collect::<Vec<_>>().join(", ")}else{"disabled".into()};let callbacks=self.plugins.stats();let reads=self.native_read_budget.snapshot();let controls=self.player_control_budget.snapshot();Ok(vec![format!("Rust: {rust}; Java: {java} | Built-in Rust: {}, {} | Rust callbacks: {}; event bytes: {}; native read memory: {}/{} bytes; control memory: {}/{} bytes",crate::flight_speed::PLUGIN_NAME,crate::world_edit::PLUGIN_NAME,callbacks.callbacks,callbacks.bytes,reads.reserved_bytes,reads.limit_bytes,controls.reserved_bytes,controls.limit_bytes)])},
-            "stop"=>{if level<4{return Ok(vec!["Permission denied".into()]);}let _=self.shutdown.send(true);Ok(vec!["Stopping Zerqon".into()])},
-            "setblock"=>{
-                if level<2{return Ok(vec!["Permission denied".into()]);}
-                if args.len()!=4{return Ok(vec!["Usage: /setblock x y z state-id".into()]);}
-                let x=args[0].parse::<i32>()?;let y=args[1].parse::<i32>()?;let z=args[2].parse::<i32>()?;let block=args[3].parse::<u32>()?;
-                let world=self.world.as_ref().ok_or("world unavailable")?;
-                world.set_block(x,y,z,block).await?;
-                Ok(vec![format!("Block set at {x} {y} {z}")])
-            },
-            "give"=>{
-                if level<2{return Ok(vec!["Permission denied".into()]);}
-                if !(2..=3).contains(&args.len()){return Ok(vec!["Usage: /give player minecraft:item [count 1..4096]".into()]);}
-                let count=if args.len()==3{args[2].parse::<u32>()?}else{1};
-                let player=self.players.snapshots()?.into_iter().find(|player|player.name.eq_ignore_ascii_case(&args[0])).ok_or("Player is not connected")?;
-                self.inventories.as_ref().ok_or("Inventory service unavailable")?.give(player.uuid,player.id,&args[1],count).await?;
-                Ok(vec![format!("Gave {count} {} to {}",args[1],player.name)])
-            },
-            "speed"=>{
-                if level<2{return Ok(vec!["Permission denied".into()]);}
-                if !(1..=2).contains(&args.len()){return Ok(vec!["Usage: /speed 1..10 [player]".into()]);}
-                let speed=crate::flight_speed::FlightSpeed::parse(&args[0])?;
-                let player=if args.len()==2 {
-                    self.players.snapshots()?.into_iter().find(|player|player.name.eq_ignore_ascii_case(&args[1])).ok_or("Player is not connected")?
-                } else {
-                    match source {
-                        CommandSource::Console=>return Ok(vec!["Usage: /speed 1..10 player".into()]),
-                        CommandSource::Player{uuid,session_id,..}=>self.players.query_snapshot(uuid)?.filter(|player|player.id==session_id).ok_or("Player is not connected")?,
-                    }
-                };
-                self.flight_speed.set(player.uuid,player.id,speed)?;
-                Ok(vec![format!("Flight speed for {}: {}",player.name,speed.level())])
-            },
-            "summon"=>{
-                if level<2{return Ok(vec!["Permission denied".into()]);}
-                if args.len()!=1&&args.len()!=4{return Ok(vec!["Usage: /summon pig|cow|zombie [x y z]".into()]);}
-                let kind=match args[0].strip_prefix("minecraft:").unwrap_or(&args[0]){"pig"=>zerqon_entities::MobKind::Pig,"cow"=>zerqon_entities::MobKind::Cow,"zombie"=>zerqon_entities::MobKind::Zombie,_=>return Ok(vec!["Supported mobs: pig, cow, zombie".into()])};
-                let position=if args.len()==4{[args[1].parse::<f64>()?,args[2].parse::<f64>()?,args[3].parse::<f64>()?]}else{match source {
-                    CommandSource::Player{uuid,..}=>self.players.query_snapshot(uuid)?.ok_or("Player is not connected")?.position.xyz,
-                    CommandSource::Console=>{let spawn=self.world.as_ref().ok_or("World unavailable")?.spawn();[f64::from(spawn.position[0])+0.5,f64::from(spawn.position[1]),f64::from(spawn.position[2])+0.5]},
-                }};
-                let mobs=self.mobs.as_ref().ok_or("mob simulation unavailable")?;
-                let id=mobs.summon(kind,position).await?;
-                Ok(vec![format!("Summoned {} (entity {id})",kind.identifier())])
-            },
-            _=>{
-                let registered=self.commands.lock().map_err(|_|"command lock poisoned")?.get(&name).cloned();
-                let Some((plugin,permission))=registered else{return Ok(vec!["Unknown command; use /help".into()]);};
-                if permission.is_some()&&!authorized&&!plugin.starts_with("java:"){return Ok(vec!["Permission denied".into()]);}
-                let mut event=Event::Command{sender:sender.into(),operator:authorized,sender_kind:if matches!(source,CommandSource::Console){SenderKind::Console}else{SenderKind::Player},command:name,args};
-                if let Some(name)=plugin.strip_prefix("java:"){let java=self.java.as_ref().ok_or("Java plugins unavailable")?;let results=match source {
-                    CommandSource::Player{uuid,session_id,..}=>{
-                        let context=self.player_context(uuid,Some(session_id)).await?;
-                        if let Event::Command {operator,..}=&mut event { *operator=context.player.operator; }
-                        java.dispatch_with_context(event,Some(name.into()),context).await?
-                    },
-                    CommandSource::Console=>java.dispatch(event,Some(name.into())).await?,
-                };let mut replies=Vec::new();for result in results{if let Some(error)=result.error{return Err(error.into());}replies.extend(self.apply_actions(&plugin,result.actions));}return Ok(replies);}
-                let source_context=match source {
-                    CommandSource::Console=>NativeCallbackContext{source:NativeSource::Console},
-                    CommandSource::Player{uuid,session_id,..}=>{
-                        let context=self.player_context(uuid,Some(session_id)).await?;
-                        if let Event::Command{operator,..}=&mut event{*operator=context.player.operator;}
-                        if permission.is_some()&&!context.player.operator{return Ok(vec!["Permission denied".into()]);}
-                        NativeCallbackContext{source:NativeSource::Player{uuid,session_id}}
-                    },
-                };
-                let results=self.plugins.dispatch(&event,&source_context,Some(&plugin),&self.lifecycle.token(),tokio::time::Instant::now()+Duration::from_secs(1)).await;
-                let mut replies=Vec::new();
-                for result in results{let output=match result.result {Err(crate::rust_plugins::RustPluginError::Stopped|crate::rust_plugins::RustPluginError::Cancelled) if self.lifecycle.token().is_stopped()=>return Err(crate::lifecycle::Stopped.into()), result=>result?};replies.extend(self.apply_rust_output(&result.name,&output));}
-                Ok(replies)
-            }
-        }
-    }
-}
-
-fn is_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "help"
-            | "list"
-            | "version"
-            | "tps"
-            | "tpsbar"
-            | "plugins"
-            | "stop"
-            | "setblock"
-            | "spark"
-            | "summon"
-            | "give"
-            | "speed"
-            | "pos1"
-            | "pos2"
-            | "size"
-            | "set"
-            | "replace"
-            | "desel"
-            | "ignite"
-            | "tntstatus"
-            | "tntcancel"
-            | "op"
-            | "deop"
-    )
 }
 
 pub fn block_update(x: i32, y: i32, z: i32, state: u32) -> Vec<u8> {

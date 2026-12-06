@@ -430,8 +430,6 @@ fn loader_rejects_unbounded_counts_depth_and_alternatives() {
 #[test]
 fn tag_depth_limit_is_independent_of_memoization_order() {
     let catalog = catalog();
-    // Leaves sort first, so a recursion-stack-only limit sees depth one at each
-    // root even though the final dependency chain is too deep.
     let mut tags = BTreeMap::from([(
         "minecraft:tag_00".into(),
         json!({"values":["minecraft:coal"]}),
@@ -838,8 +836,6 @@ fn oracle_stack(value: &Value, catalog: &ItemCatalog) -> Slot {
         .unwrap()
         .iter()
         .map(|(key, value)| {
-            // Only this component occurs in the original fixtures. Any new component
-            // must be represented explicitly rather than discarded by the adapter.
             assert_eq!(key, "minecraft:custom_name");
             let name = value.as_str().or_else(|| value["text"].as_str()).unwrap();
             (
@@ -859,7 +855,6 @@ fn oracle_stack(value: &Value, catalog: &ItemCatalog) -> Slot {
     Some(stack)
 }
 
-/// Uses official prepared data, including nested item-tag resource names.
 #[test]
 #[ignore = "requires prepared official Minecraft 26.3 recipes, item tags and item reports"]
 fn original_builtin_corpus_loads_and_reports_all_ambiguous_grid_witnesses() {
