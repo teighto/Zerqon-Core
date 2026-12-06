@@ -125,6 +125,9 @@ fn play_state(epoch: u64) -> PlayState {
         packet_count: 0,
         inventory_count: 0,
         flying: false,
+        chat: crate::chat::SpamGuard::new(std::time::Instant::now()),
+        last_action: tokio::time::Instant::now(),
+        motion: crate::movement::MovementGuard::default(),
     }
 }
 

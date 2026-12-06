@@ -159,59 +159,6 @@ impl TntService {
         )
     }
 
-    pub async fn ignite(&self, positions: Vec<[i32; 3]>) -> Result<usize> {
-        let mut live = self
-            .live
-            .try_lock()
-            .map_err(|_| "TNT service is busy; retry")?;
-        self.world.check_available()?;
-        if positions.len() > 65_536 {
-            return Err("TNT selection exceeds 65536 blocks".into());
-        }
-        let positions: Vec<_> = positions
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let states = self.world.read_blocks(positions.clone()).await?;
-        let selected: Vec<_> = positions
-            .into_iter()
-            .zip(states)
-            .filter_map(|(position, state)| (state == self.tnt).then_some(position))
-            .collect();
-        if selected.len() > MAX_ACTIVE.saturating_sub(live.active.len()) {
-            return Err(format!(
-                "TNT active limit is {MAX_ACTIVE}; selected {}, already active {}",
-                selected.len(),
-                live.active.len()
-            )
-            .into());
-        }
-        let prepared: Vec<_> = selected
-            .iter()
-            .copied()
-            .map(|block| self.primed(block, FUSE))
-            .collect::<Result<_>>()?;
-        if prepared.is_empty() {
-            return Ok(0);
-        }
-        self.world
-            .edit_blocks_if(
-                selected
-                    .into_iter()
-                    .map(|position| (position, self.tnt, self.data.flat.air))
-                    .collect(),
-            )
-            .await?;
-        let count = prepared.len();
-        for entity in prepared {
-            live.active.insert(entity.id, entity);
-        }
-        self.counters(&live);
-        self.synchronize(&mut live, false)?;
-        Ok(count)
-    }
-
     pub(crate) async fn reserve_ignition(self: &Arc<Self>) -> Result<IgnitionReservation> {
         self.world.check_available()?;
         Ok(IgnitionReservation {
@@ -219,16 +166,6 @@ impl TntService {
             live: Arc::clone(&self.live).lock_owned().await,
             prepared: None,
         })
-    }
-
-    pub async fn cancel(&self) -> Result<usize> {
-        let mut live = self.live.lock().await;
-        let count = live.active.len();
-        live.active.clear();
-        self.paused.store(0, Ordering::Relaxed);
-        self.counters(&live);
-        self.synchronize(&mut live, false)?;
-        Ok(count)
     }
 
     pub async fn tick(&self, tick: u64) -> Result<()> {

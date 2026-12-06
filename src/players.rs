@@ -21,8 +21,19 @@ pub struct InventoryRevision {
 pub struct PacketBatch {
     packets: Vec<Bytes>,
     inventory_revision: Option<InventoryRevision>,
+    close: bool,
 }
 impl PacketBatch {
+    pub fn closing(packet: Bytes) -> Self {
+        Self {
+            packets: vec![packet],
+            inventory_revision: None,
+            close: true,
+        }
+    }
+    pub fn closes(&self) -> bool {
+        self.close
+    }
     pub fn inventory_revision(&self) -> Option<InventoryRevision> {
         self.inventory_revision
     }
@@ -36,6 +47,7 @@ impl From<Vec<Bytes>> for PacketBatch {
         Self {
             packets,
             inventory_revision: None,
+            close: false,
         }
     }
 }
@@ -443,6 +455,79 @@ impl Players {
         }
         Ok(())
     }
+    pub fn teleport(&self, uuid: Uuid, position: Position) -> Result<bool, PlayerError> {
+        if !position.xyz.iter().all(|value| value.is_finite()) {
+            return Err(PlayerError::Invalid);
+        }
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let Some(player) = inner
+            .get_mut(&uuid)
+            .filter(|player| player.active && player.health > 0.0)
+        else {
+            return Ok(false);
+        };
+        player.position = position;
+        player.wake.send_replace(Some(position));
+        self.tracking_dirty.store(true, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    pub fn damage(
+        &self,
+        uuid: Uuid,
+        amount: f32,
+        death_message: &str,
+        force: bool,
+    ) -> Result<bool, PlayerError> {
+        if !amount.is_finite() || amount <= 0.0 {
+            return Err(PlayerError::Invalid);
+        }
+        let now = std::time::Instant::now();
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let Some(player) = inner.get_mut(&uuid).filter(|player| {
+            player.active
+                && player.health > 0.0
+                && (force
+                    || player.game_mode == GameMode::Survival && now >= player.invulnerable_until)
+        }) else {
+            return Ok(false);
+        };
+        player.health = (player.health - amount).max(0.0);
+        if !force {
+            player.invulnerable_until = now + std::time::Duration::from_millis(500);
+            player.hunger.exhaust(0.1);
+        }
+        let id = player.id;
+        let dead = player.health == 0.0;
+        let mut packets: Vec<Bytes> = vec![
+            player.health_packet(),
+            entity_packets::hurt_animation(id, 0.0)
+                .map_err(|_| PlayerError::Invalid)?
+                .into(),
+        ];
+        if dead {
+            packets.push(crate::blast_packets::combat_kill(id, death_message).into());
+        }
+        enqueue(player, packets);
+        let (position, health) = (player.position, player.health);
+        for observer in inner
+            .values()
+            .filter(|p| p.active && p.id != id && self.visible(p.position, position))
+        {
+            enqueue(
+                observer,
+                vec![
+                    Bytes::from(entity_packets::mob_health(id, health)),
+                    entity_packets::hurt_animation(id, 0.0)
+                        .map_err(|_| PlayerError::Invalid)?
+                        .into(),
+                ],
+            );
+        }
+        self.tracking_dirty.store(true, Ordering::Relaxed);
+        Ok(dead)
+    }
+
     pub(crate) fn is_alive(&self, uuid: Uuid, id: i32) -> Result<bool, PlayerError> {
         Ok(self
             .inner
@@ -840,6 +925,29 @@ impl Players {
                     .collect()
             },
         )
+    }
+    pub fn send_to(&self, uuid: Uuid, packet: Bytes) -> Result<bool, PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let Some(player) = inner.get(&uuid).filter(|player| player.active) else {
+            return Ok(false);
+        };
+        enqueue(player, vec![packet]);
+        Ok(true)
+    }
+    pub fn kick(&self, uuid: Uuid, reason: &str) -> Result<bool, PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let Some(player) = inner.get(&uuid) else {
+            return Ok(false);
+        };
+        let packet = crate::packets::play_disconnect(reason).into();
+        if player
+            .outbound
+            .try_send(PacketBatch::closing(packet))
+            .is_err()
+        {
+            player.disconnect.send_replace(true);
+        }
+        Ok(true)
     }
     pub fn broadcast(&self, packet: Bytes) -> Result<(), PlayerError> {
         let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;

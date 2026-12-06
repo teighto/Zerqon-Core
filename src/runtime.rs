@@ -32,12 +32,13 @@ use zerqon_world::{
     Chunk, ChunkCache, ChunkWorkers, GenerationPolicy, NormalGenerator, SpawnPoint, WorldStore,
 };
 
+mod admin;
 mod bulk;
 mod commands;
 mod cooking;
 pub(crate) mod farming;
 pub mod java_host;
-pub use bulk::{BulkEditConflict, MAX_EDIT_BLOCKS, MAX_EDIT_CHUNKS};
+pub use bulk::BulkEditConflict;
 pub use commands::console_help;
 use commands::is_builtin;
 pub(crate) mod daylight;
@@ -145,8 +146,6 @@ pub struct State {
     pub queries: Arc<crate::server_queries::ServerQueries>,
     pub native_read_budget: crate::native_query_runtime::NativeReadBudget,
     pub player_control_budget: crate::player_control::ControlBudget,
-    pub flight_speed: Arc<crate::flight_speed::FlightSpeedPlugin>,
-    pub world_edit: crate::world_edit::WorldEditPlugin,
     pub tnt: Option<Arc<crate::tnt::TntService>>,
     pub drops: Option<Arc<crate::item_drops::ItemDrops>>,
     pub lifecycle: crate::lifecycle::Lifecycle,
@@ -157,6 +156,9 @@ pub struct State {
     pub plugins: RustPlugins,
     pub commands: Mutex<HashMap<String, (String, Option<String>)>>,
     pub operators: Arc<Mutex<crate::operator_store::OperatorStore>>,
+    pub access: Mutex<crate::access::AccessLists>,
+    pub throttle: Mutex<crate::access::ConnectionThrottle>,
+    pub addresses: Mutex<HashMap<Uuid, std::net::IpAddr>>,
     pub profiler: crate::profiling::ProfilerService,
     pub shutdown: watch::Sender<bool>,
     pub java: java_host::JavaHost,
@@ -426,6 +428,16 @@ impl State {
             "Loaded UUID operator records"
         );
         let operators = Arc::new(Mutex::new(operators));
+        let access_directory = directory.to_owned();
+        let whitelist = properties.white_list;
+        let access = startup_work(lifecycle, stop, "load access lists", move || {
+            Ok(crate::access::AccessLists::load(
+                &access_directory,
+                whitelist,
+            )?)
+        })
+        .await?;
+        let throttle_window = Duration::from_millis(settings.connection_throttle_ms);
         let entity_ids = Arc::new(EntityIds::default());
         let players = Players::new(
             properties.max_players,
@@ -704,10 +716,6 @@ impl State {
             .unwrap_or_default();
         let state = Arc::new(Self {
             slots: Arc::new(Semaphore::new(properties.max_players)),
-            flight_speed: Arc::new(crate::flight_speed::FlightSpeedPlugin::new(
-                properties.max_players,
-            )),
-            world_edit: crate::world_edit::WorldEditPlugin::new(properties.max_players),
             tnt,
             drops,
             packet_budget,
@@ -733,6 +741,9 @@ impl State {
             plugins,
             commands: Mutex::new(HashMap::new()),
             operators,
+            access: Mutex::new(access),
+            throttle: Mutex::new(crate::access::ConnectionThrottle::new(throttle_window)),
+            addresses: Mutex::new(HashMap::new()),
             profiler,
             shutdown,
             java: java_host::JavaHost::new(java, java_restart),
@@ -780,14 +791,20 @@ impl State {
             |_| "Tick metrics unavailable".into(),
             |stats| stats.report(),
         );
+        let tnt = self
+            .tnt
+            .as_ref()
+            .map(|tnt| format!(" | {}", tnt.status()))
+            .unwrap_or_default();
         format!(
-            "{report} | items {}",
+            "{report} | items {}{tnt}",
             self.drops.as_ref().map_or(0, |drops| drops.count())
         )
     }
     pub fn is_operator(&self, uuid: Uuid) -> bool {
         self.operators.lock().is_ok_and(|ops| ops.is_operator(uuid))
     }
+    #[cfg(test)]
     pub fn update_operator(&self, name: &str, add: bool) -> Result<bool> {
         let online = self
             .players
@@ -1036,7 +1053,6 @@ impl State {
     }
 
     async fn player_quit(&self, uuid: Uuid, session: i32, name: &str) -> Result<()> {
-        self.world_edit.unregister(uuid, session);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let deadline = self
             .lifecycle

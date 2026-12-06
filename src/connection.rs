@@ -97,6 +97,7 @@ impl<T> Drop for AbortTask<T> {
 
 pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
     socket.set_nodelay(true)?;
+    let peer = socket.peer_addr().ok().map(|address| address.ip());
     let (read, write) = socket.into_split();
     let deadline = Duration::from_secs(state.settings.connection_timeout_seconds);
     let mut reader = Reader {
@@ -134,6 +135,19 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
     }
     if intent != 2 && intent != 3 {
         return Err("unsupported handshake intent".into());
+    }
+    if let Some(ip) = peer
+        && !state
+            .throttle
+            .lock()
+            .map_err(|_| "connection throttle poisoned")?
+            .admit(ip, std::time::Instant::now())
+    {
+        return login_disconnect(
+            &mut writer,
+            "Connection throttled! Please wait before reconnecting.",
+        )
+        .await;
     }
     if protocol != PROTOCOL_VERSION {
         return login_disconnect(&mut writer, "This server requires Minecraft 26.3").await;
@@ -205,6 +219,26 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
             properties: Vec::new(),
         }
     };
+    let denial = state
+        .access
+        .lock()
+        .map_err(|_| "access lists poisoned")?
+        .check(profile.uuid, peer, state.is_operator(profile.uuid));
+    if let Err(denial) = denial {
+        tracing::info!(player = %profile.name, ip = ?peer, reason = denial.message(), "Login denied");
+        return login_disconnect(&mut writer, &denial.message()).await;
+    }
+    {
+        let state = Arc::clone(&state);
+        let (uuid, name) = (profile.uuid, profile.name.clone());
+        tokio::task::spawn_blocking(move || {
+            if let Ok(mut access) = state.access.lock()
+                && let Err(error) = access.remember(uuid, &name)
+            {
+                tracing::warn!(%error, "Could not update usercache.json");
+            }
+        });
+    }
     let stop = state.lifecycle.token();
     let admission_deadline = Instant::now() + deadline;
     let admission = tokio::select! {
@@ -411,6 +445,11 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
         return Err("configuration did not finish".into());
     }
     configuration_deadline(&client_profile)?;
+    if let Some(ip) = peer
+        && let Ok(mut addresses) = state.addresses.lock()
+    {
+        addresses.insert(profile.uuid, ip);
+    }
     let session = crate::player_session::ConnectionSession::new(
         Arc::clone(&state),
         profile.uuid,
@@ -431,7 +470,14 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
     )
     .await;
     drop(resources);
+    let result = match result {
+        Err(error) if error.is::<Kicked>() => Ok(()),
+        other => other,
+    };
     let cleanup = session.close().await;
+    if let Ok(mut addresses) = state.addresses.lock() {
+        addresses.remove(&profile.uuid);
+    }
     match (result, cleanup) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -511,7 +557,7 @@ fn byte_array<'a>(view: &mut &'a [u8], max: usize) -> Result<&'a [u8]> {
     }
     Ok(take(view, length as usize)?)
 }
-fn offline_uuid(name: &str) -> Uuid {
+pub(crate) fn offline_uuid(name: &str) -> Uuid {
     let mut bytes: [u8; 16] = Md5::digest(format!("OfflinePlayer:{name}").as_bytes()).into();
     bytes[6] = (bytes[6] & 0x0f) | 0x30;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -543,6 +589,9 @@ struct PlayState {
     packet_count: u32,
     inventory_count: u32,
     flying: bool,
+    chat: crate::chat::SpamGuard,
+    last_action: Instant,
+    motion: crate::movement::MovementGuard,
 }
 
 struct MiningAttempt {
@@ -614,6 +663,12 @@ async fn send_outbound_batch(
     inventory: &InventoryHandle,
     batch: PacketBatch,
 ) -> Result<()> {
+    if batch.closes() {
+        for packet in batch {
+            writer.send(&packet).await?;
+        }
+        return Err(Kicked.into());
+    }
     if inventory.allow_outbound(&batch) {
         for packet in batch {
             writer.send(&packet).await?;
@@ -621,6 +676,17 @@ async fn send_outbound_batch(
     }
     Ok(())
 }
+
+#[derive(Debug)]
+pub struct Kicked;
+
+impl std::fmt::Display for Kicked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("player was kicked")
+    }
+}
+
+impl std::error::Error for Kicked {}
 
 async fn hold_or_send_outbound(
     writer: &mut Writer,
@@ -729,9 +795,6 @@ async fn play(
             state.properties.online_mode,
         ))
         .await?;
-    let mut flight_speed = state
-        .flight_speed
-        .register(profile.uuid, registration.id())?;
     writer.send(&packets::abilities(game_mode, false)).await?;
     writer
         .send(&crate::entity_packets::health(
@@ -856,6 +919,9 @@ async fn play(
         packet_count,
         inventory_count,
         flying: false,
+        chat: crate::chat::SpamGuard::new(std::time::Instant::now()),
+        last_action: Instant::now(),
+        motion: crate::movement::MovementGuard::default(),
     };
     let control_key = crate::player_control::SessionKey {
         uuid: profile.uuid,
@@ -888,6 +954,7 @@ async fn play(
                     play.teleport_confirmed=false;
                     play.position=(position.xyz[0],position.xyz[1],position.xyz[2]);
                     play.rotation=(position.yaw,position.pitch);
+                    play.motion.reset();
                     writer.send(&packets::position_rotated(play.teleport_id,position.xyz,[position.yaw,position.pitch])).await?;
                 }
                 continue;
@@ -907,12 +974,6 @@ async fn play(
             },
             _=shutdown.changed()=>{writer.send(&disconnect(32,"Server stopping")).await?;return Ok(());},
             _=disconnected.changed()=>return Err("outbound queue exceeded".into()),
-            speed=flight_speed.changed()=>{
-                let speed = speed?;
-                let (mode, _) = inventory.modes()?;
-                writer.send(&packets::abilities_with_flight_speed(mode, play.flying, speed)).await?;
-                continue;
-            },
             outcome=async { pending_notice.as_mut().expect("notice branch is enabled").completion.as_mut().await }, if notice_pending => {
                 let notice = pending_notice.take().expect("notice branch is enabled");
                 match outcome {
@@ -931,6 +992,7 @@ async fn play(
                 result?;
                 join = None;
                 tracing::info!(player=%profile.name,"Player joined");
+                state.players.broadcast(packets::system_chat(&crate::chat::joined(&profile.name)).into())?;
                 play.stream_epoch = play.stream_epoch.checked_add(1).ok_or("chunk stream epoch exhausted")?;
                 play.stream = Some(stream_chunks(chunk_sender.clone(), play.stream_epoch, play.center, &play.desired, &play.loaded));
                 play.streaming = true;
@@ -981,6 +1043,11 @@ async fn play(
                     }
                 }
                 if play.outstanding.is_some_and(|(_,sent)|sent.elapsed()>Duration::from_secs(30)){return Err("keepalive timeout".into());}
+                let idle = state.properties.player_idle_timeout_minutes;
+                if idle > 0 && play.last_action.elapsed() >= Duration::from_secs(u64::from(idle) * 60) && !state.is_operator(profile.uuid) {
+                    writer.send(&packets::play_disconnect("You have been idle for too long!")).await?;
+                    return Ok(());
+                }
                 if play.outstanding.is_none()&&play.last_keepalive.elapsed()>=Duration::from_secs(10){play.nonce=play.nonce.wrapping_add(1);let mut packet=vec![45];packet.extend_from_slice(&play.nonce.to_be_bytes());writer.send(&packet).await?;play.outstanding=Some((play.nonce,Instant::now()));play.last_keepalive=Instant::now();}
                 if play.show_bar{let (title,progress)=tpsbar_metrics(&state);for packet in packets::bossbar_update(play.bar,&title,progress){writer.send(&packet).await?;}}
                 if play.stream.as_ref().is_some_and(|task|task.0.is_finished())&&let Some(mut task)=play.stream.take(){(&mut task.0).await??;}
@@ -1053,6 +1120,9 @@ async fn play(
                 counted: true,
             });
             continue;
+        }
+        if !matches!(id, 0 | 28 | 33 | 11 | 13 | 44 | 6) {
+            play.last_action = Instant::now();
         }
         let can_interact = play.teleport_confirmed
             && sequence > play.last_ack_sequence
@@ -1159,13 +1229,7 @@ async fn play(
                 writer
                     .send(&crate::entity_packets::health(20.0, 20, 5.0))
                     .await?;
-                writer
-                    .send(&packets::abilities_with_flight_speed(
-                        mode,
-                        false,
-                        flight_speed.current(),
-                    ))
-                    .await?;
+                writer.send(&packets::abilities(mode, false)).await?;
                 for packet in inventory.full_sync().await? {
                     writer.send(&packet).await?;
                 }
@@ -1183,6 +1247,7 @@ async fn play(
                 play.chunk_count = 0;
                 play.streaming = true;
                 play.flying = false;
+                play.motion.reset();
                 play.mining = None;
                 play.boundary_notice = false;
                 play.teleport_id = play
@@ -1220,13 +1285,7 @@ async fn play(
                 if can_interact {
                     play.flying = requested && mode == crate::game_mode::GameMode::Creative;
                 }
-                writer
-                    .send(&packets::abilities_with_flight_speed(
-                        mode,
-                        play.flying,
-                        flight_speed.current(),
-                    ))
-                    .await?;
+                writer.send(&packets::abilities(mode, play.flying)).await?;
             }
             18 | 19 | 54 | 57 => {
                 play.inventory_count += 1;
@@ -1430,7 +1489,35 @@ async fn play(
                 }
                 play.outstanding = None;
             }
+            9 => {
+                let message = zerqon_protocol::decode_chat(view)?;
+                let message = match crate::chat::validate(message) {
+                    Ok(message) => message,
+                    Err("Empty chat message") => continue,
+                    Err(reason) => {
+                        writer.send(&packets::play_disconnect(reason)).await?;
+                        return Ok(());
+                    }
+                };
+                if play.chat.record(std::time::Instant::now()) && !state.is_operator(profile.uuid) {
+                    writer
+                        .send(&packets::play_disconnect("Kicked for spamming"))
+                        .await?;
+                    return Ok(());
+                }
+                let line = crate::chat::player_line(&profile.name, message);
+                tracing::info!("[Chat] {line}");
+                state
+                    .players
+                    .broadcast(packets::system_chat(&line).into())?;
+            }
             7 | 8 => {
+                if play.chat.record(std::time::Instant::now()) && !state.is_operator(profile.uuid) {
+                    writer
+                        .send(&packets::play_disconnect("Kicked for spamming"))
+                        .await?;
+                    return Ok(());
+                }
                 let input = zerqon_protocol::decode_command(view, id == 8)?;
                 if input.trim() == "tpsbar" {
                     play.show_bar = !play.show_bar;
@@ -1469,14 +1556,11 @@ async fn play(
                     return Err("invalid movement packet".into());
                 }
                 if can_interact {
-                    if world.existing_only()
-                        && !world_view::can_move(
-                            [play.position.0, play.position.1, play.position.2],
-                            next.xyz,
-                            &play.loaded,
-                            &play.desired,
-                        )
-                    {
+                    let current = [play.position.0, play.position.1, play.position.2];
+                    let outside = world.existing_only()
+                        && !world_view::can_move(current, next.xyz, &play.loaded, &play.desired);
+                    if outside || crate::movement::too_fast(current, next.xyz) {
+                        play.motion.reset();
                         play.teleport_id = play
                             .teleport_id
                             .checked_add(1)
@@ -1489,7 +1573,7 @@ async fn play(
                                 [play.rotation.0, play.rotation.1],
                             ))
                             .await?;
-                        if !play.boundary_notice {
+                        if outside && !play.boundary_notice {
                             writer
                                 .send(&packets::system_chat(
                                     "This area is outside the available imported terrain.",
@@ -1498,6 +1582,18 @@ async fn play(
                             play.boundary_notice = true;
                         }
                     } else {
+                        if verify_motion(
+                            &state, world, &mut play, profile, inventory, current, next,
+                        )
+                        .await?
+                        {
+                            writer
+                                .send(&packets::play_disconnect(
+                                    "Flying is not enabled on this server",
+                                ))
+                                .await?;
+                            return Ok(());
+                        }
                         let _gameplay = state.gameplay.read().await;
                         registration.move_to(next)?;
                         play.position = (x, y, z);
@@ -1525,6 +1621,16 @@ async fn play(
                     return Err("invalid movement packet".into());
                 }
                 if can_interact {
+                    if verify_motion(&state, world, &mut play, profile, inventory, next.xyz, next)
+                        .await?
+                    {
+                        writer
+                            .send(&packets::play_disconnect(
+                                "Flying is not enabled on this server",
+                            ))
+                            .await?;
+                        return Ok(());
+                    }
                     let _gameplay = state.gameplay.read().await;
                     registration.move_to(next)?;
                     play.rotation = next_rotation;
@@ -1755,6 +1861,52 @@ async fn play(
             }
             _ => {}
         }
+    }
+}
+
+async fn verify_motion(
+    state: &State,
+    world: &World,
+    play: &mut PlayState,
+    profile: &VerifiedProfile,
+    inventory: &InventoryHandle,
+    current: [f64; 3],
+    next: Position,
+) -> Result<bool> {
+    use crate::movement::{Outcome, support};
+    let survival = inventory.modes()?.0 == crate::game_mode::GameMode::Survival;
+    let outcome = play.motion.observe(
+        current,
+        next.xyz,
+        next.on_ground,
+        survival,
+        state.properties.allow_flight,
+    );
+    let Some(blocks) = &state.blocks else {
+        return Ok(false);
+    };
+    match outcome {
+        Outcome::NeedsSupport => {
+            let ground = support(world, blocks, next.xyz, 0.5).await;
+            if let Outcome::Landed { damage } = play.motion.settle(ground) {
+                let message = format!("{} fell from a high place", profile.name);
+                if state
+                    .players
+                    .damage(profile.uuid, damage, &message, false)?
+                {
+                    tracing::info!("[Chat] {message}");
+                    state
+                        .players
+                        .broadcast(packets::system_chat(&message).into())?;
+                }
+            }
+            Ok(false)
+        }
+        Outcome::Flying => {
+            let around = support(world, blocks, next.xyz, 2.0).await;
+            Ok(!around.ground && !around.fluid)
+        }
+        Outcome::Moved | Outcome::Landed { .. } => Ok(false),
     }
 }
 

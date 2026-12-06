@@ -10,25 +10,10 @@ pub struct Builtin {
     pub name: &'static str,
     pub level: u8,
     pub usage: &'static str,
-    pub editor: bool,
 }
 
 const fn builtin(name: &'static str, level: u8, usage: &'static str) -> Builtin {
-    Builtin {
-        name,
-        level,
-        usage,
-        editor: false,
-    }
-}
-
-const fn editor(name: &'static str, usage: &'static str) -> Builtin {
-    Builtin {
-        name,
-        level: 2,
-        usage,
-        editor: true,
-    }
+    Builtin { name, level, usage }
 }
 
 pub const BUILTINS: &[Builtin] = &[
@@ -43,25 +28,36 @@ pub const BUILTINS: &[Builtin] = &[
     builtin("weather", 2, "/weather clear|rain|thunder [duration]"),
     builtin("gamemode", 2, "/gamemode creative|survival [player]"),
     builtin("give", 2, "/give <player> <item> [count 1..4096]"),
-    builtin("speed", 2, "/speed 1..10 [player]"),
     builtin("summon", 2, "/summon pig|cow|zombie [x y z]"),
     builtin("setblock", 2, "/setblock <x> <y> <z> <state-id>"),
+    builtin("msg", 0, "/msg <player> <message>"),
+    builtin("tell", 0, "/tell <player> <message>"),
+    builtin("w", 0, "/w <player> <message>"),
+    builtin("me", 0, "/me <action>"),
+    builtin("say", 2, "/say <message>"),
+    builtin("tp", 2, "/tp <x> <y> <z> | <target> | <player> <target>"),
+    builtin(
+        "teleport",
+        2,
+        "/teleport <x> <y> <z> | <target> | <player> <target>",
+    ),
+    builtin("kill", 2, "/kill [player]"),
+    builtin("seed", 2, "/seed"),
+    builtin("kick", 3, "/kick <player> [reason]"),
+    builtin("ban", 3, "/ban <player> [reason]"),
+    builtin("ban-ip", 3, "/ban-ip <address|player> [reason]"),
+    builtin("pardon", 3, "/pardon <player>"),
+    builtin("pardon-ip", 3, "/pardon-ip <address>"),
+    builtin("banlist", 3, "/banlist [players|ips]"),
+    builtin("whitelist", 3, "/whitelist on|off|list|reload|add|remove"),
+    builtin("op", 3, "/op <player>"),
+    builtin("deop", 3, "/deop <player>"),
+    builtin("save-all", 4, "/save-all"),
     builtin("stop", 4, "/stop"),
-    editor("pos1", "//pos1"),
-    editor("pos2", "//pos2"),
-    editor("size", "//size"),
-    editor("set", "//set <state-id>"),
-    editor("replace", "//replace <from> <to>"),
-    editor("desel", "//desel"),
-    editor("ignite", "//ignite"),
-    editor("tntstatus", "//tntstatus"),
-    editor("tntcancel", "//tntcancel"),
 ];
 
-const RESERVED: &[&str] = &["op", "deop"];
-
 pub fn is_builtin(name: &str) -> bool {
-    RESERVED.contains(&name) || BUILTINS.iter().any(|command| command.name == name)
+    BUILTINS.iter().any(|command| command.name == name)
 }
 
 fn find(name: &str) -> Option<&'static Builtin> {
@@ -72,13 +68,7 @@ pub fn client_names(level: u8) -> impl Iterator<Item = String> {
     BUILTINS
         .iter()
         .filter(move |command| command.level <= level)
-        .map(|command| {
-            if command.editor {
-                format!("/{}", command.name)
-            } else {
-                command.name.to_owned()
-            }
-        })
+        .map(|command| command.name.to_owned())
 }
 
 fn help(level: u8) -> String {
@@ -91,7 +81,7 @@ fn help(level: u8) -> String {
 }
 
 pub fn console_help() -> String {
-    format!("{}, op <name>, deop <name>", help(4))
+    help(4)
 }
 
 fn denied() -> Result<Vec<String>> {
@@ -176,9 +166,6 @@ impl State {
         if level < command.level {
             return denied();
         }
-        if command.editor {
-            return self.editor_command(source, command, &args).await;
-        }
         match command.name {
             "help" => Ok(vec![help(level)]),
             "version" => Ok(vec![format!(
@@ -197,9 +184,24 @@ impl State {
             "spark" => Ok(self.profiler.execute(&args, level >= 4).await?),
             "gamemode" => self.gamemode_command(source, command, &args).await,
             "give" => self.give_command(command, &args).await,
-            "speed" => self.speed_command(source, command, &args),
             "summon" => self.summon_command(source, command, &args).await,
             "setblock" => self.setblock_command(command, &args).await,
+            "msg" | "tell" | "w" => self.message_command(source, &args),
+            "me" => self.say_command(source, &args, true),
+            "say" => self.say_command(source, &args, false),
+            "tp" | "teleport" => self.teleport_command(source, &args),
+            "kill" => self.kill_command(source, &args),
+            "seed" => Ok(vec![format!("Seed: [{}]", self.properties.level_seed)]),
+            "kick" => self.kick_command(&args),
+            "ban" => self.ban_command(source, &args).await,
+            "ban-ip" => self.ban_ip_command(source, &args),
+            "pardon" => self.pardon_command(&args, false),
+            "pardon-ip" => self.pardon_command(&args, true),
+            "banlist" => self.banlist_command(&args),
+            "whitelist" => self.whitelist_command(&args).await,
+            "op" => self.operator_command(&args, true).await,
+            "deop" => self.operator_command(&args, false).await,
+            "save-all" => self.save_command().await,
             "stop" => {
                 let _ = self.shutdown.send(true);
                 Ok(vec!["Stopping Zerqon".into()])
@@ -208,7 +210,7 @@ impl State {
         }
     }
 
-    fn online_player(&self, name: &str) -> Result<crate::players::PlayerSnapshot> {
+    pub(super) fn online_player(&self, name: &str) -> Result<crate::players::PlayerSnapshot> {
         Ok(self
             .players
             .snapshots()?
@@ -217,7 +219,10 @@ impl State {
             .ok_or("Player is not connected")?)
     }
 
-    fn source_player(&self, source: CommandSource<'_>) -> Result<crate::players::PlayerSnapshot> {
+    pub(super) fn source_player(
+        &self,
+        source: CommandSource<'_>,
+    ) -> Result<crate::players::PlayerSnapshot> {
         match source {
             CommandSource::Console => Err("This command requires a player".into()),
             CommandSource::Player {
@@ -252,9 +257,7 @@ impl State {
         let reads = self.native_read_budget.snapshot();
         let controls = self.player_control_budget.snapshot();
         Ok(vec![format!(
-            "Rust: {rust}; Java: {java} | Built-in Rust: {}, {} | Rust callbacks: {}; event bytes: {}; native read memory: {}/{} bytes; control memory: {}/{} bytes",
-            crate::flight_speed::PLUGIN_NAME,
-            crate::world_edit::PLUGIN_NAME,
+            "Rust: {rust}; Java: {java} | Rust callbacks: {}; event bytes: {}; native read memory: {}/{} bytes; control memory: {}/{} bytes",
             callbacks.callbacks,
             callbacks.bytes,
             reads.reserved_bytes,
@@ -262,37 +265,6 @@ impl State {
             controls.reserved_bytes,
             controls.limit_bytes
         )])
-    }
-
-    async fn editor_command(
-        &self,
-        source: CommandSource<'_>,
-        command: &Builtin,
-        args: &[String],
-    ) -> Result<Vec<String>> {
-        if !matches!(command.name, "ignite" | "tntstatus" | "tntcancel") {
-            return self
-                .world_edit
-                .execute(self, source, command.name, args)
-                .await;
-        }
-        if !args.is_empty() {
-            return usage(command);
-        }
-        let tnt = self.tnt.as_ref().ok_or("TNT simulation unavailable")?;
-        match command.name {
-            "ignite" => {
-                let count = tnt
-                    .ignite(self.world_edit.selection_positions(source)?)
-                    .await?;
-                Ok(vec![format!("Primed {count} TNT")])
-            }
-            "tntcancel" => {
-                tnt.cancel().await?;
-                Ok(vec!["Pending TNT cancelled".into()])
-            }
-            _ => Ok(vec![tnt.status()]),
-        }
     }
 
     async fn gamemode_command(
@@ -334,29 +306,6 @@ impl State {
             .give(player.uuid, player.id, &args[1], count)
             .await?;
         Ok(vec![format!("Gave {count} {} to {}", args[1], player.name)])
-    }
-
-    fn speed_command(
-        &self,
-        source: CommandSource<'_>,
-        command: &Builtin,
-        args: &[String],
-    ) -> Result<Vec<String>> {
-        if !(1..=2).contains(&args.len()) {
-            return usage(command);
-        }
-        let speed = crate::flight_speed::FlightSpeed::parse(&args[0])?;
-        let player = match args.get(1) {
-            Some(name) => self.online_player(name)?,
-            None if matches!(source, CommandSource::Console) => return usage(command),
-            None => self.source_player(source)?,
-        };
-        self.flight_speed.set(player.uuid, player.id, speed)?;
-        Ok(vec![format!(
-            "Flight speed for {}: {}",
-            player.name,
-            speed.level()
-        )])
     }
 
     async fn summon_command(

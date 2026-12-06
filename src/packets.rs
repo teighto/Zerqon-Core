@@ -69,25 +69,13 @@ pub fn position_rotated(teleport: i32, xyz: [f64; 3], rotation: [f32; 2]) -> Vec
 }
 
 pub fn abilities(game_mode: GameMode, flying: bool) -> Vec<u8> {
-    abilities_with_flight_speed(
-        game_mode,
-        flying,
-        crate::flight_speed::FlightSpeed::default(),
-    )
-}
-
-pub fn abilities_with_flight_speed(
-    game_mode: GameMode,
-    flying: bool,
-    speed: crate::flight_speed::FlightSpeed,
-) -> Vec<u8> {
     let flags = if game_mode == GameMode::Creative {
         0x0d | (u8::from(flying) << 1)
     } else {
         0
     };
     let mut out = vec![65, flags];
-    out.extend_from_slice(&speed.wire().to_be_bytes());
+    out.extend_from_slice(&0.05_f32.to_be_bytes());
     out.extend_from_slice(&0.1_f32.to_be_bytes());
     out
 }
@@ -121,6 +109,12 @@ pub(crate) fn text_component(text: &str, out: &mut Vec<u8>) {
     out.push(8);
     out.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
     out.extend_from_slice(&encoded);
+}
+
+pub fn play_disconnect(text: &str) -> Vec<u8> {
+    let mut out = vec![32];
+    text_component(text, &mut out);
+    out
 }
 
 pub fn system_chat(text: &str) -> Vec<u8> {

@@ -35,6 +35,33 @@ pub fn decode_command(mut body: &[u8], signed: bool) -> Result<&str, ProtocolErr
     Ok(command)
 }
 
+pub fn decode_chat(mut body: &[u8]) -> Result<&str, ProtocolError> {
+    if body.len() > 2048 {
+        return Err(ProtocolError::Invalid("chat packet exceeds its limit"));
+    }
+    let message = get_string(&mut body, 256)?;
+    take(&mut body, 16)?;
+    match take(&mut body, 1)?[0] {
+        0 => {}
+        1 => {
+            take(&mut body, 256)?;
+        }
+        _ => return Err(ProtocolError::Invalid("invalid chat signature flag")),
+    }
+    if get_varint(&mut body)? < 0 {
+        return Err(ProtocolError::Invalid("negative last-seen offset"));
+    }
+    let acknowledged = take(&mut body, 3)?;
+    if acknowledged[2] & 0xf0 != 0 {
+        return Err(ProtocolError::Invalid("last-seen bitset exceeds 20 bits"));
+    }
+    take(&mut body, 1)?;
+    if !body.is_empty() {
+        return Err(ProtocolError::Invalid("trailing chat bytes"));
+    }
+    Ok(message)
+}
+
 pub fn decode_keepalive(body: &[u8]) -> Result<i64, ProtocolError> {
     Ok(i64::from_be_bytes(body.try_into().map_err(|_| {
         ProtocolError::Invalid("keepalive must contain exactly 8 bytes")
@@ -64,6 +91,32 @@ mod tests {
         assert!(decode_command(&command, true).is_err());
         command.push(0);
         assert!(decode_command(&command, false).is_err());
+    }
+
+    #[test]
+    fn chat_accepts_signed_and_unsigned_envelopes() {
+        let mut chat = Vec::new();
+        put_string("hello", &mut chat);
+        chat.extend_from_slice(&[0; 16]);
+        let mut unsigned = chat.clone();
+        unsigned.push(0);
+        put_varint(0, &mut unsigned);
+        unsigned.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(decode_chat(&unsigned).unwrap(), "hello");
+        let mut signed = chat.clone();
+        signed.push(1);
+        signed.extend_from_slice(&[7; 256]);
+        put_varint(3, &mut signed);
+        signed.extend_from_slice(&[1, 0, 0, 9]);
+        assert_eq!(decode_chat(&signed).unwrap(), "hello");
+        let mut trailing = unsigned.clone();
+        trailing.push(0);
+        assert!(decode_chat(&trailing).is_err());
+        let mut wide = chat;
+        wide.push(0);
+        put_varint(0, &mut wide);
+        wide.extend_from_slice(&[0, 0, 0x10, 0]);
+        assert!(decode_chat(&wide).is_err());
     }
 
     #[test]

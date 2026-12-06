@@ -648,6 +648,10 @@ impl SessionInner {
             }
             if joined {
                 tracing::info!(player=%inner.name,"Player left");
+                let _ = inner
+                    .state
+                    .players
+                    .broadcast(crate::packets::system_chat(&crate::chat::left(&inner.name)).into());
             }
             *inner
                 .outcome

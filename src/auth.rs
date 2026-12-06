@@ -125,7 +125,34 @@ impl Authenticator {
     ) -> Result<VerifiedProfile, AuthError> {
         request_profile(&self.client, SESSION_ENDPOINT, name, hash, ip).await
     }
+    pub async fn lookup(&self, name: &str) -> Result<Option<(Uuid, String)>, AuthError> {
+        if !valid_username(name) {
+            return Err(AuthError::InvalidUsername);
+        }
+        let response = self
+            .client
+            .get(format!("{LOOKUP_ENDPOINT}{name}"))
+            .send()
+            .await
+            .map_err(|_| AuthError::Unavailable)?;
+        match response.status() {
+            reqwest::StatusCode::OK => {}
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NO_CONTENT => return Ok(None),
+            _ => return Err(AuthError::Unavailable),
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_PROFILE_BYTES as u64)
+        {
+            return Err(AuthError::InvalidProfile);
+        }
+        let bytes = response.bytes().await.map_err(|_| AuthError::Unavailable)?;
+        let profile = parse_profile(&bytes, name)?;
+        Ok(Some((profile.uuid, profile.name)))
+    }
 }
+
+const LOOKUP_ENDPOINT: &str = "https://api.minecraftservices.com/minecraft/profile/lookup/name/";
 
 pub fn fresh_verify_token() -> Result<[u8; 4], AuthError> {
     let mut token = [0; 4];

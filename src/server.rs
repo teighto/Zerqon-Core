@@ -245,6 +245,18 @@ pub async fn run(
         tracing::warn!("Offline mode: player identities are not authenticated");
     }
     tracing::info!("Listening on {local_address}");
+    if local_address.ip().is_loopback() {
+        tracing::warn!(
+            "Only this computer can join; set server-ip= (empty) in server.properties to accept other players"
+        );
+    }
+    if !state.properties.unknown_keys.is_empty() {
+        tracing::warn!(
+            keys = state.properties.unknown_keys.join(", "),
+            "Ignoring server.properties keys that Zerqon does not use yet"
+        );
+    }
+
     let mut failures = match ready_jobs(lifecycle) {
         Ok(Some(jobs)) => {
             accept_loop(
@@ -430,33 +442,16 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
 }
 
 async fn run_console(state: Arc<State>, line: String) -> Result<()> {
-    let line = line.trim();
-    if let Some((name, add)) = line
-        .strip_prefix("op ")
-        .map(|name| (name, true))
-        .or_else(|| line.strip_prefix("deop ").map(|name| (name, false)))
+    match state
+        .command(crate::runtime::CommandSource::Console, line.trim())
+        .await
     {
-        let state = Arc::clone(&state);
-        let name = name.trim().to_owned();
-        tokio::task::spawn_blocking(move || match state.update_operator(&name, add) {
-            Ok(changed) => {
-                tracing::info!(operator=%name,granted=add,changed,"Operator list updated")
+        Ok(replies) => {
+            for reply in replies {
+                tracing::info!("{reply}");
             }
-            Err(error) => tracing::warn!(%error,"Operator update failed"),
-        })
-        .await?;
-    } else {
-        match state
-            .command(crate::runtime::CommandSource::Console, line)
-            .await
-        {
-            Ok(replies) => {
-                for reply in replies {
-                    tracing::info!("{reply}");
-                }
-            }
-            Err(error) => tracing::warn!(%error,"Command failed"),
         }
+        Err(error) => tracing::warn!(%error, "Command failed"),
     }
     Ok(())
 }

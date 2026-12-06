@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-pub const DEFAULT_PROPERTIES: &str = "server-ip=127.0.0.1\nserver-port=25565\nmotd=Zerqon 26.3\nmax-players=20\nonline-mode=true\ngamemode=creative\nview-distance=4\nnetwork-compression-threshold=256\nlevel-name=world\nlevel-type=normal\nlevel-seed=0\n";
+pub const DEFAULT_PROPERTIES: &str = "server-ip=127.0.0.1\nserver-port=25565\nmotd=Zerqon 26.3\nmax-players=20\nonline-mode=true\ngamemode=creative\nview-distance=4\nnetwork-compression-threshold=256\nlevel-name=world\nlevel-type=normal\nlevel-seed=0\nwhite-list=false\nenforce-whitelist=false\nop-permission-level=4\nallow-flight=false\nplayer-idle-timeout=0\n";
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const PROPERTY_KEYS: &[&str] = &[
     "server-ip",
@@ -21,6 +21,11 @@ const PROPERTY_KEYS: &[&str] = &[
     "level-name",
     "level-type",
     "level-seed",
+    "white-list",
+    "enforce-whitelist",
+    "op-permission-level",
+    "allow-flight",
+    "player-idle-timeout",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +51,7 @@ pub struct Settings {
     pub java_heap_mib: usize,
     pub java_request_timeout_ms: u64,
     pub java_startup_timeout_seconds: u64,
+    pub connection_throttle_ms: u64,
     pub update_check: bool,
     pub update_check_interval_hours: u64,
     pub max_entities: usize,
@@ -82,6 +88,7 @@ impl Default for Settings {
             java_heap_mib: 512,
             java_request_timeout_ms: 5000,
             java_startup_timeout_seconds: 30,
+            connection_throttle_ms: 4000,
             update_check: true,
             update_check_interval_hours: 6,
             max_entities: 128,
@@ -147,9 +154,10 @@ impl Settings {
         }
         if !(100..=60_000).contains(&self.java_request_timeout_ms)
             || !(1..=600).contains(&self.java_startup_timeout_seconds)
+            || self.connection_throttle_ms > 600_000
         {
             return Err(ConfigError::Invalid(
-                "java_request_timeout_ms must be 100..=60000 and java_startup_timeout_seconds 1..=600"
+                "java_request_timeout_ms must be 100..=60000, java_startup_timeout_seconds 1..=600 and connection_throttle_ms at most 600000"
                     .into(),
             ));
         }
@@ -216,6 +224,12 @@ pub struct Properties {
     pub level_name: String,
     pub level_type: LevelType,
     pub level_seed: u64,
+    pub white_list: bool,
+    pub enforce_whitelist: bool,
+    pub op_permission_level: u8,
+    pub allow_flight: bool,
+    pub player_idle_timeout_minutes: u32,
+    pub unknown_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,8 +253,15 @@ impl Properties {
     }
 
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let values = parse_properties(text, "server.properties", PROPERTY_KEYS)?;
+        let (values, unknown_keys) = parse_properties_lenient(text, "server.properties")?;
         let get = |key, default| *values.get(key).unwrap_or(&default);
+        let flag = |key: &'static str, default: &'static str| -> Result<bool, ConfigError> {
+            match get(key, default) {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                _ => Err(ConfigError::Invalid(format!("{key} must be true or false"))),
+            }
+        };
         let number = |key, default, min, max| -> Result<usize, ConfigError> {
             let value = get(key, default)
                 .parse::<usize>()
@@ -318,6 +339,12 @@ impl Properties {
             level_name,
             level_type,
             level_seed,
+            white_list: flag("white-list", "false")?,
+            enforce_whitelist: flag("enforce-whitelist", "false")?,
+            op_permission_level: number("op-permission-level", "4", 1, 4)? as u8,
+            allow_flight: flag("allow-flight", "false")?,
+            player_idle_timeout_minutes: number("player-idle-timeout", "0", 0, 1_000_000)? as u32,
+            unknown_keys,
         })
     }
 }
@@ -362,6 +389,44 @@ fn read_config(path: &Path) -> Result<String, ConfigError> {
     }
     String::from_utf8(bytes)
         .map_err(|_| ConfigError::Invalid(format!("{} must be UTF-8", path.display())))
+}
+
+fn parse_properties_lenient<'a>(
+    text: &'a str,
+    source: &str,
+) -> Result<(HashMap<&'a str, &'a str>, Vec<String>), ConfigError> {
+    if text.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError::Invalid(format!(
+            "{source} exceeds the 1 MiB configuration limit"
+        )));
+    }
+    let mut values = HashMap::new();
+    let mut unknown = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        let (key, value) = line.split_once('=').ok_or_else(|| {
+            ConfigError::Invalid(format!("{source} line {} needs key=value", index + 1))
+        })?;
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "{source} line {} has an empty key",
+                index + 1
+            )));
+        }
+        if values.insert(key, value.trim()).is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "duplicate property in {source}: {key}"
+            )));
+        }
+        if !PROPERTY_KEYS.contains(&key) {
+            unknown.push(key.to_owned());
+        }
+    }
+    Ok((values, unknown))
 }
 
 fn parse_properties<'a>(
@@ -455,6 +520,38 @@ pub fn initialize(directory: &Path) -> Result<(), ConfigError> {
         &toml::to_string_pretty(&Settings::default())
             .map_err(|e| ConfigError::Invalid(e.to_string()))?,
     )?;
+    Ok(())
+}
+
+pub fn set_property(path: &Path, key: &str, value: &str) -> Result<(), ConfigError> {
+    let text = read_config(path)?;
+    let mut found = false;
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let matches = line
+                .split_once('=')
+                .is_some_and(|(name, _)| name.trim() == key && !line.trim_start().starts_with('#'));
+            if matches {
+                found = true;
+                format!("{key}={value}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(format!("{key}={value}"));
+    }
+    let mut content = lines.join("\n");
+    content.push('\n');
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(content.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
+        .map_err(|error| ConfigError::Io(error.error))?;
     Ok(())
 }
 
@@ -720,14 +817,29 @@ mod tests {
 
     #[test]
     fn unsupported_and_duplicate_properties_are_not_silently_ignored() {
-        for text in [
-            "online_mode=false",
-            "server-port=1\nserver-port=2",
-            "=value",
-            "online-mode=true\nunknown=value",
-        ] {
+        for text in ["server-port=1\nserver-port=2", "=value", "white-list=maybe"] {
             assert!(Properties::parse(text).is_err(), "{text}");
         }
+        let parsed =
+            Properties::parse("online-mode=true\nunknown=value\ndifficulty=hard\n").unwrap();
+        assert_eq!(parsed.unknown_keys, ["unknown", "difficulty"]);
+        assert!(Properties::parse("").unwrap().unknown_keys.is_empty());
+    }
+
+    #[test]
+    fn vanilla_access_keys_have_vanilla_defaults() {
+        let parsed = Properties::parse("").unwrap();
+        assert!(!parsed.white_list && !parsed.enforce_whitelist && !parsed.allow_flight);
+        assert_eq!(parsed.op_permission_level, 4);
+        assert_eq!(parsed.player_idle_timeout_minutes, 0);
+        let parsed = Properties::parse(
+            "white-list=true\nenforce-whitelist=true\nop-permission-level=2\nallow-flight=true\nplayer-idle-timeout=15\n",
+        )
+        .unwrap();
+        assert!(parsed.white_list && parsed.enforce_whitelist && parsed.allow_flight);
+        assert_eq!(parsed.op_permission_level, 2);
+        assert_eq!(parsed.player_idle_timeout_minutes, 15);
+        assert!(Properties::parse("op-permission-level=5").is_err());
     }
 
     #[test]

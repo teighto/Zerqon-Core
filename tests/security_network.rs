@@ -215,7 +215,7 @@ async fn operator_persistence_failure_does_not_stop_the_server() {
             loop {
                 let log = std::fs::read_to_string(server._directory.path().join("logs/latest.log"))
                     .unwrap();
-                if log.contains("Operator update failed") {
+                if log.contains("Command failed") {
                     break;
                 }
                 assert!(

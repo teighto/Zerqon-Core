@@ -2,8 +2,6 @@
 
 #[path = "../src/entity_packets.rs"]
 mod entity_packets;
-#[path = "../src/flight_speed.rs"]
-mod flight_speed;
 #[path = "../src/game_data.rs"]
 mod game_data;
 #[path = "../src/game_mode.rs"]
