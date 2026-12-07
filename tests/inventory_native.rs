@@ -566,6 +566,33 @@ impl Client {
                 assert!(view.is_empty());
                 self.block_updates.insert(position, state);
             }
+            86 => {
+                let section = i64::from_be_bytes(take(&mut view, 8).unwrap().try_into().unwrap());
+                let (sx, sy, sz) = (
+                    (section >> 42) as i32,
+                    (section << 44 >> 44) as i32,
+                    (section << 22 >> 42) as i32,
+                );
+                let count = get_varint(&mut view).unwrap();
+                for _ in 0..count {
+                    let mut entry = 0_i64;
+                    for shift in (0..64).step_by(7) {
+                        let b = take(&mut view, 1).unwrap()[0];
+                        entry |= i64::from(b & 127) << shift;
+                        if b < 128 {
+                            break;
+                        }
+                    }
+                    let local = entry & 0xfff;
+                    let position = [
+                        sx * 16 + ((local >> 8) & 15) as i32,
+                        sy * 16 + (local & 15) as i32,
+                        sz * 16 + ((local >> 4) & 15) as i32,
+                    ];
+                    self.block_updates.insert(position, (entry >> 12) as i32);
+                }
+                assert!(view.is_empty());
+            }
             73 => {
                 let teleport = get_varint(&mut view).unwrap();
                 self.position = std::array::from_fn(|axis| {
