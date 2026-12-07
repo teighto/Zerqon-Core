@@ -22,6 +22,7 @@ mod java_launch;
 mod java_plugins;
 mod java_runtime;
 mod lifecycle;
+mod lighting;
 mod log_archive;
 mod managed_tasks;
 mod menus;

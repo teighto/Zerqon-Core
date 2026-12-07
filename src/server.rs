@@ -782,7 +782,7 @@ mod tests {
             .unwrap();
         mobs.tick(1).await.unwrap();
         std::fs::write(
-            directory.path().join("world/entities.zqe"),
+            directory.path().join("worlds/world/entities.zqe"),
             b"corrupt shutdown snapshot",
         )
         .unwrap();
@@ -891,7 +891,7 @@ mod tests {
         let data_path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3");
         let data = GameData::load(&data_path).unwrap();
-        let store = zerqon_world::WorldStore::open(directory.path().join("world")).unwrap();
+        let store = zerqon_world::WorldStore::open(directory.path().join("worlds/world")).unwrap();
         let mut chunk = zerqon_world::Chunk::flat(0, 0, data.flat);
         chunk.set_block(2, 63, 0, u32::MAX).unwrap();
         store.save(&chunk).unwrap();

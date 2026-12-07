@@ -225,6 +225,9 @@ impl Client {
                 46 => chunks += 1,
                 124 if probe.is_some() => {
                     let text = probe_chat_text(body).expect("invalid Join probe chat");
+                    if text.ends_with(" joined the game") {
+                        continue;
+                    }
                     assert_eq!(text, CONTROL_PROBE_MESSAGE);
                     assert!(!client.join_probe_seen, "Join probe was sent twice");
                     client.join_probe_seen = true;
@@ -268,6 +271,9 @@ impl Client {
                     let len = u16::from_be_bytes(take(&mut body, 2).unwrap().try_into().unwrap());
                     let text =
                         std::str::from_utf8(take(&mut body, usize::from(len)).unwrap()).unwrap();
+                    if text.ends_with(" joined the game") || text.ends_with(" left the game") {
+                        continue;
+                    }
                     assert!(text.contains("Zerqon") && text.contains("26.3"), "{text}");
                     assert_eq!(take(&mut body, 1).unwrap(), &[0]);
                     assert!(body.is_empty());

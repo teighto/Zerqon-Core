@@ -255,8 +255,14 @@ fn water_and_waterlogged_blocks_both_contribute_to_section_fluid_counts() {
     let mut chunk = zerqon_world::Chunk::flat(0, 0, data.flat);
     chunk.set_block(0, -64, 0, 263).unwrap();
     chunk.set_block(1, -64, 0, 264).unwrap();
-    let encoded =
-        packets::chunk_in(&chunk, &data, zerqon_world::Dimension::Overworld, None).unwrap();
+    let encoded = packets::chunk_in(
+        &chunk,
+        &data,
+        zerqon_world::Dimension::Overworld,
+        None,
+        None,
+    )
+    .unwrap();
     let mut body = encoded.as_slice();
     assert_eq!(get_varint(&mut body).unwrap(), 46);
     take(&mut body, 8).unwrap();
@@ -284,9 +290,27 @@ fn unknown_saved_block_states_are_rejected_before_transmission() {
     let data = GameData::load(dir.path()).unwrap();
     let mut chunk = zerqon_world::Chunk::flat(0, 0, data.flat);
     chunk.set_block(0, 64, 0, 262).unwrap();
-    assert!(packets::chunk_in(&chunk, &data, zerqon_world::Dimension::Overworld, None).is_err());
+    assert!(
+        packets::chunk_in(
+            &chunk,
+            &data,
+            zerqon_world::Dimension::Overworld,
+            None,
+            None
+        )
+        .is_err()
+    );
     chunk.set_block(0, 64, 0, 100).unwrap();
-    assert!(packets::chunk_in(&chunk, &data, zerqon_world::Dimension::Overworld, None).is_err());
+    assert!(
+        packets::chunk_in(
+            &chunk,
+            &data,
+            zerqon_world::Dimension::Overworld,
+            None,
+            None
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -314,8 +338,14 @@ fn flat_chunk_has_24_sections_and_correct_packed_blocks() {
     fixture(dir.path());
     let data = GameData::load(dir.path()).unwrap();
     let chunk = zerqon_world::Chunk::flat(-3, 5, data.flat);
-    let encoded =
-        packets::chunk_in(&chunk, &data, zerqon_world::Dimension::Overworld, None).unwrap();
+    let encoded = packets::chunk_in(
+        &chunk,
+        &data,
+        zerqon_world::Dimension::Overworld,
+        None,
+        None,
+    )
+    .unwrap();
     let mut body = encoded.as_slice();
     assert_eq!(get_varint(&mut body).unwrap(), 46);
     assert_eq!(
@@ -579,7 +609,14 @@ fn export_vanilla_decoder_fixtures() {
         ("boss_remove".into(), packets::bossbar_remove(id)),
         (
             "chunk".into(),
-            packets::chunk_in(&chunk, &data, zerqon_world::Dimension::Overworld, None).unwrap(),
+            packets::chunk_in(
+                &chunk,
+                &data,
+                zerqon_world::Dimension::Overworld,
+                None,
+                None,
+            )
+            .unwrap(),
         ),
         ("center".into(), packets::chunk_center(-3, 5)),
         ("batch_start".into(), packets::chunk_batch_start()),

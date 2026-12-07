@@ -495,6 +495,11 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
     )
     .await;
     drop(resources);
+    if let Err(error) = &result
+        && !error.is::<Kicked>()
+    {
+        tracing::debug!(player = %profile.name, %error, "Play session ended with an error");
+    }
     let result = match result {
         Err(error) if error.is::<Kicked>() => Ok(()),
         other => other,
@@ -1817,23 +1822,30 @@ async fn play(
                     } else if action == PlayerAction::StartDestroyBlock {
                         play.mining = None;
                         let position = request.block;
-                        let chunk = world
-                            .chunk(position.x.div_euclid(16), position.z.div_euclid(16))
-                            .await?;
-                        let expected = chunk
-                            .get_block(
-                                position.x.rem_euclid(16) as u8,
-                                position.y,
-                                position.z.rem_euclid(16) as u8,
-                            )
-                            .ok_or("Invalid mining coordinates")?;
-                        let held = inventory.held_stack(zerqon_inventory::Hand::Main)?;
-                        let rules = state.blocks.as_ref().ok_or("Block catalog unavailable")?;
-                        match inventory.mining_profile(
-                            rules.state(zerqon_blocks::StateId(expected))?.key(),
-                            &held,
-                        ) {
-                            Ok(mining) => {
+                        let start = async {
+                            let chunk = world
+                                .chunk(position.x.div_euclid(16), position.z.div_euclid(16))
+                                .await?;
+                            let expected = chunk
+                                .get_block(
+                                    position.x.rem_euclid(16) as u8,
+                                    position.y,
+                                    position.z.rem_euclid(16) as u8,
+                                )
+                                .ok_or("Invalid mining coordinates")?;
+                            let held = inventory.held_stack(zerqon_inventory::Hand::Main)?;
+                            let rules = state.blocks.as_ref().ok_or("Block catalog unavailable")?;
+                            let mining = inventory.mining_profile(
+                                rules.state(zerqon_blocks::StateId(expected))?.key(),
+                                &held,
+                            )?;
+                            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                                expected, held, mining,
+                            ))
+                        }
+                        .await;
+                        match start {
+                            Ok((expected, held, mining)) => {
                                 if mining.ticks == 0 {
                                     state
                                         .edit_block(
@@ -1900,21 +1912,22 @@ async fn play(
                         }
                         Ok(())
                     };
-                    if result.is_err() && world.check_available().is_ok() {
-                        let chunk = world
+                    if result.is_err()
+                        && world.check_available().is_ok()
+                        && let Ok(chunk) = world
                             .chunk(target.x.div_euclid(16), target.z.div_euclid(16))
-                            .await?;
-                        if let Some(block) = chunk.get_block(
+                            .await
+                        && let Some(block) = chunk.get_block(
                             target.x.rem_euclid(16) as u8,
                             target.y,
                             target.z.rem_euclid(16) as u8,
-                        ) {
-                            writer
-                                .send(&crate::runtime::block_update(
-                                    target.x, target.y, target.z, block,
-                                ))
-                                .await?;
-                        }
+                        )
+                    {
+                        writer
+                            .send(&crate::runtime::block_update(
+                                target.x, target.y, target.z, block,
+                            ))
+                            .await?;
                     }
                     block_response(&state, profile.uuid, registration.id(), sequence, result)?;
                 }
@@ -1948,7 +1961,8 @@ async fn portal_check(
             let blocks = state.blocks.as_ref().ok_or("block catalog unavailable")?;
             world
                 .read_blocks(vec![feet, [feet[0], feet[1] + 1, feet[2]]])
-                .await?
+                .await
+                .unwrap_or_default()
                 .into_iter()
                 .find_map(|id| {
                     blocks

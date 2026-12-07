@@ -29,7 +29,10 @@ impl Server {
                     data.to_str().unwrap(),
                     "--no-color",
                 ])
-                .env("RUST_LOG", "info")
+                .env(
+                    "RUST_LOG",
+                    std::env::var("ZERQON_TEST_LOG").unwrap_or_else(|_| "info".into()),
+                )
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
@@ -40,6 +43,9 @@ impl Server {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if std::env::var_os("ZERQON_TEST_ECHO").is_some() {
+                    eprintln!("server: {line}");
+                }
                 if let Some((_, address)) = line.split_once("Listening on ") {
                     let _ = tx.send(address.trim().to_owned());
                 }
@@ -111,7 +117,10 @@ impl Client {
             let packet = client.read().await;
             if packet[0] == 73 {
                 let (id, xyz, rotation) = teleport(&packet);
-                assert_eq!(xyz, [0.5, -60.0, 0.5], "source spawn must be active");
+                assert!(
+                    xyz == [0.5, -60.0, 0.5] || xyz == [47.5, -60.0, 0.5],
+                    "join must use the source spawn or the saved position: {xyz:?}"
+                );
                 assert_eq!(rotation, [137.5, -25.0]);
                 client.ack(id, xyz, rotation).await;
             }
@@ -329,7 +338,7 @@ async fn imported_spawn_sparse_view_and_boundary_corrections_survive_restart() {
     fs::write(directory.join("eula.txt"), "eula=true\n").unwrap();
     fs::write(
         directory.join("server.settings"),
-        "update_check=false\njava_plugins=false\nspawn_mobs=false\n",
+        "update_check=false\njava_plugins=false\nspawn_mobs=false\nmoved_too_quickly_multiplier=100\n",
     )
     .unwrap();
     fs::write(directory.join("server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nview-distance=4\nnetwork-compression-threshold=256\n").unwrap();

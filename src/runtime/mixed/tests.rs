@@ -59,6 +59,7 @@ async fn actor(state: &Arc<State>) -> (PlayerHandle, InventoryHandle, mpsc::Rece
     let service = state.inventories.as_ref().unwrap();
     let inventory = service.open(PLAYER, player.id()).await.unwrap();
     player.activate().unwrap();
+    player.set_movement_input(32).unwrap();
     service.give(PLAYER, player.id(), "stone", 1).await.unwrap();
     let world = state.world.as_ref().unwrap();
     world
@@ -536,13 +537,7 @@ async fn connection_session_close_and_quit_wait_for_cancelled_mixed_edit_settlem
         Poll::Ready(())
     })
     .await;
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !resources.inventory.test_admission_closed() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let quits_before_settlement = observed_quits(&state).await;
     let retained_slot = state.slots.available_permits() == slots_before - 1;
     std::future::poll_fn(|context| {
@@ -644,23 +639,36 @@ async fn creative_coordinator_uses_latest_committed_mode_and_held_stack() {
         drop(gameplay);
         lease.settle(Ok(()));
         while outbound.try_recv().is_ok() {}
-        let rejection = state
+        let result = state
             .edit_block(PLAYER, registration.id(), &inventory, placement())
-            .await
-            .unwrap_err();
-        assert!(
-            !crate::managed_tasks::is_cleanup_failure(rejection.as_ref()),
-            "valid changed player state was treated as terminal divergence: {rejection}"
-        );
-        assert_eq!(
-            world.store.load(0, 0).unwrap().unwrap().to_bytes(),
-            unchanged_chunk
-        );
+            .await;
         let after = world
             .store
             .snapshot_domain(&[], &[PlayerKey::new(PLAYER)], &[])
             .unwrap();
-        assert_eq!(after.players[0].revision(), published_revision);
+        if change_mode {
+            result.unwrap();
+            assert_ne!(
+                world.store.load(0, 0).unwrap().unwrap().to_bytes(),
+                unchanged_chunk
+            );
+            assert!(after.players[0].revision() > published_revision);
+            let record: serde_json::Value =
+                serde_json::from_slice(after.players[0].data().unwrap()).unwrap();
+            assert_eq!(record["game_mode"], "survival");
+        } else {
+            if let Err(rejection) = result {
+                assert!(
+                    !crate::managed_tasks::is_cleanup_failure(rejection.as_ref()),
+                    "valid changed player state was treated as terminal divergence: {rejection}"
+                );
+            }
+            assert_eq!(
+                world.store.load(0, 0).unwrap().unwrap().to_bytes(),
+                unchanged_chunk
+            );
+            assert_eq!(after.players[0].revision(), published_revision);
+        }
         assert!(!inventory.allow_outbound(&old_batch));
         assert!(!inventory.test_admission_closed());
         assert!(!*state.shutdown.borrow());

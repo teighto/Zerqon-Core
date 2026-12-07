@@ -66,6 +66,9 @@ pub fn import_world_blocks_cancellable(
     let parent = destination
         .parent()
         .ok_or_else(|| invalid("destination needs a parent directory"))?;
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
     let parent = crate::metadata::source_root(if parent.as_os_str().is_empty() {
         Path::new(".")
     } else {

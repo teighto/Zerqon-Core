@@ -167,11 +167,17 @@ pub fn bossbar_remove(id: Uuid) -> Vec<u8> {
     boss_packet(id, 1)
 }
 
+pub struct LightLayers<'a> {
+    pub sky: Option<&'a [[u8; 2048]]>,
+    pub block: &'a [[u8; 2048]],
+}
+
 pub fn chunk_in(
     chunk: &Chunk,
     data: &GameData,
     dimension: Dimension,
     biomes: Option<&dyn Fn(i64, i64) -> i32>,
+    light: Option<LightLayers<'_>>,
 ) -> Result<Vec<u8>, PacketError> {
     let mut biome_data = Vec::new();
     if let Some(biome_at) = biomes {
@@ -272,12 +278,49 @@ pub fn chunk_in(
         put_varint(kind, &mut out);
         out.extend_from_slice(&[10, 0]);
     }
-    if dimension.has_skylight() {
-        encode_skylight(&heights, count, &mut out);
-    } else {
-        encode_unlit(count, &mut out);
+    match light {
+        Some(light) => encode_light(&light, count, &mut out),
+        None if dimension.has_skylight() => encode_skylight(&heights, count, &mut out),
+        None => encode_unlit(count, &mut out),
     }
     Ok(out)
+}
+
+fn split_light(
+    layers: Option<&[[u8; 2048]]>,
+    sections: usize,
+    all: u64,
+) -> (u64, u64, Vec<&[u8; 2048]>) {
+    let mut mask = 0_u64;
+    let mut empty = 0_u64;
+    let mut arrays = Vec::new();
+    for section in 0..sections + 2 {
+        match layers.and_then(|layers| layers.get(section)) {
+            Some(layer) if layer.iter().any(|byte| *byte != 0) => {
+                mask |= 1 << section;
+                arrays.push(layer);
+            }
+            _ => empty |= 1 << section,
+        }
+    }
+    (mask, empty & all, arrays)
+}
+
+pub fn encode_light(light: &LightLayers<'_>, sections: usize, out: &mut Vec<u8>) {
+    let all = (1_u64 << (sections + 2)) - 1;
+    let (sky_mask, sky_empty, sky) = split_light(light.sky, sections, all);
+    let (block_mask, block_empty, block) = split_light(Some(light.block), sections, all);
+    bitset(sky_mask, out);
+    bitset(block_mask, out);
+    bitset(sky_empty, out);
+    bitset(block_empty, out);
+    for arrays in [sky, block] {
+        put_varint(arrays.len() as i32, out);
+        for layer in arrays {
+            put_varint(layer.len() as i32, out);
+            out.extend_from_slice(layer);
+        }
+    }
 }
 
 fn encode_unlit(sections: usize, out: &mut Vec<u8>) {

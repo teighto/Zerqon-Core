@@ -984,7 +984,7 @@ mod tests {
         let resolver = BlockResolver::load(&data).unwrap();
         zerqon_world::anvil::import_world_blocks(
             &source,
-            &directory.path().join("world"),
+            &directory.path().join("worlds/world"),
             &|name, properties| resolver.resolve(name, properties),
         )
         .unwrap();
@@ -1036,7 +1036,7 @@ mod tests {
         let resolver = BlockResolver::load(&data).unwrap();
         zerqon_world::anvil::import_world_blocks(
             &source,
-            &directory.path().join("world"),
+            &directory.path().join("worlds/world"),
             &|name, properties| resolver.resolve(name, properties),
         )
         .unwrap();

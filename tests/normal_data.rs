@@ -41,6 +41,7 @@ fn normal_palette_and_chunk_biomes_use_prepared_registry_ids() {
         &data,
         zerqon_world::Dimension::Overworld,
         Some(&|x, z| generator.biome_at(x, z)),
+        None,
     )
     .unwrap();
     let mut body = encoded.as_slice();

@@ -369,32 +369,34 @@ impl State {
                 && let (Some(world), Some(rules)) = (self.world_in(dimension), &self.blocks)
             {
                 let position = [request.block.x, request.block.y, request.block.z];
-                let values = world.read_blocks(vec![position]).await?;
-                let block = rules.state(zerqon_blocks::StateId(values[0]))?;
-                if block.key().ends_with("_bed") && dimension != Dimension::Overworld {
-                    return self.explode_bed(world, dimension, position, block).await;
-                }
-                if block.key().ends_with("_bed") {
-                    return mixed::edit_item(
-                        self,
-                        uuid,
-                        entity_id,
-                        Some(inventory),
-                        mixed::ItemAction::Bed { position },
-                    )
-                    .await;
-                }
-                if block.key() == "minecraft:crafting_table"
-                    || crate::menus::container_block(block.key())
+                if let Ok(values) = world.read_blocks(vec![position]).await
+                    && let Ok(block) = rules.state(zerqon_blocks::StateId(values[0]))
                 {
-                    return mixed::edit_item(
-                        self,
-                        uuid,
-                        entity_id,
-                        Some(inventory),
-                        mixed::ItemAction::OpenMenu { position },
-                    )
-                    .await;
+                    if block.key().ends_with("_bed") && dimension != Dimension::Overworld {
+                        return self.explode_bed(world, dimension, position, block).await;
+                    }
+                    if block.key().ends_with("_bed") {
+                        return mixed::edit_item(
+                            self,
+                            uuid,
+                            entity_id,
+                            Some(inventory),
+                            mixed::ItemAction::Bed { position },
+                        )
+                        .await;
+                    }
+                    if block.key() == "minecraft:crafting_table"
+                        || crate::menus::container_block(block.key())
+                    {
+                        return mixed::edit_item(
+                            self,
+                            uuid,
+                            entity_id,
+                            Some(inventory),
+                            mixed::ItemAction::OpenMenu { position },
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -1797,7 +1799,17 @@ impl World {
                                 .insert(Arc::clone(&chunk));
                             chunk
                         };
-                        let packet = generator.encode(&chunk, &data, dimension);
+                        let neighbors = std::array::from_fn(|row| {
+                            std::array::from_fn(|column| {
+                                let (dx, dz) = (column as i32 - 1, row as i32 - 1);
+                                if dx == 0 && dz == 0 {
+                                    return Some(Arc::clone(&chunk));
+                                }
+                                light_neighbor(&store, &cache, x + dx, z + dz, &data, generator)
+                            })
+                        });
+                        let light = crate::lighting::compute(&neighbors, dimension);
+                        let packet = generator.encode(&chunk, &data, dimension, Some(&light));
                         packet.map_err(|_| zerqon_world::WorldError::Corrupt("unknown block state"))
                     })?;
                     let result = ticket.wait();
@@ -1972,26 +1984,36 @@ impl Generator {
         chunk: &Chunk,
         data: &GameData,
         dimension: Dimension,
+        light: Option<&crate::lighting::ChunkLight>,
     ) -> std::result::Result<Vec<u8>, crate::packets::PacketError> {
+        let layers = || {
+            light.map(|light| crate::packets::LightLayers {
+                sky: light.sky.as_deref(),
+                block: &light.block,
+            })
+        };
         match self {
-            Self::Flat => crate::packets::chunk_in(chunk, data, dimension, None),
+            Self::Flat => crate::packets::chunk_in(chunk, data, dimension, None, layers()),
             Self::Normal(generator) => crate::packets::chunk_in(
                 chunk,
                 data,
                 dimension,
                 Some(&|x, z| generator.biome_at(x, z)),
+                layers(),
             ),
             Self::Nether(generator) => crate::packets::chunk_in(
                 chunk,
                 data,
                 dimension,
                 Some(&|x, z| generator.biome_at(x, z)),
+                layers(),
             ),
             Self::End(generator) => crate::packets::chunk_in(
                 chunk,
                 data,
                 dimension,
                 Some(&|x, z| generator.biome_at(x, z)),
+                layers(),
             ),
         }
     }
@@ -2007,6 +2029,24 @@ impl Generator {
 
 fn generate_chunk(x: i32, z: i32, data: &GameData, generator: Generator) -> Chunk {
     generator.generate(x, z, data)
+}
+
+fn light_neighbor(
+    store: &WorldStore,
+    cache: &Mutex<zerqon_world::ChunkCache>,
+    x: i32,
+    z: i32,
+    data: &GameData,
+    generator: Generator,
+) -> Option<Arc<Chunk>> {
+    if let Some(chunk) = cache.lock().ok()?.get(x, z) {
+        return Some(chunk);
+    }
+    if let Ok(Some(chunk)) = store.load(x, z) {
+        return Some(Arc::new(chunk));
+    }
+    (store.generation_policy() != GenerationPolicy::ExistingOnly)
+        .then(|| Arc::new(generate_chunk(x, z, data, generator)))
 }
 
 fn load_or_generate(

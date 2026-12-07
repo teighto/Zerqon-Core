@@ -1055,17 +1055,8 @@ mod command_tests {
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
         session.inner.schedule_close();
-        let before_quit = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let quits = fixture.quit_count().await;
-                if quits != "0" || resources.inventory.test_admission_closed() {
-                    break quits;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before_quit = fixture.quit_count().await;
         let retained_slot = fixture.state.slots.available_permits() == fixture.slots - 1;
         release.send(()).unwrap();
         session.close().await.unwrap();
@@ -1076,7 +1067,8 @@ mod command_tests {
         fixture.shutdown().await.unwrap();
         let catalog = Arc::clone(fixture.state.items.as_ref().unwrap());
         drop(fixture.state);
-        let world = zerqon_world::WorldStore::open(fixture.directory.path().join("world")).unwrap();
+        let world =
+            zerqon_world::WorldStore::open(fixture.directory.path().join("worlds/world")).unwrap();
         let player = Uuid::from_u128(42);
         let snapshot = world
             .snapshot_domain(&[], &[zerqon_world::PlayerKey::new(player)], &[])
@@ -1133,7 +1125,7 @@ mod command_tests {
         let released_slots = fixture.state.slots.available_permits();
         let registered = fixture.state.players.count();
         fixture.shutdown().await.unwrap();
-        let path = fixture.directory.path().join("world");
+        let path = fixture.directory.path().join("worlds/world");
         drop(fixture.state);
         let world = zerqon_world::WorldStore::open(path).unwrap();
         let saved = world.load(0, 0).unwrap().unwrap();

@@ -501,7 +501,7 @@ async fn abandoned_missing_imported_chunk_is_not_a_cleanup_failure() {
     .unwrap();
     zerqon_world::anvil::import_world_blocks(
         &source,
-        &directory.path().join("world"),
+        &directory.path().join("worlds/world"),
         &|name, properties| resolver.resolve(name, properties),
     )
     .unwrap();
@@ -561,6 +561,7 @@ async fn actor(state: &Arc<State>) -> (PlayerHandle, InventoryHandle, mpsc::Rece
         .await
         .unwrap();
     player.activate().unwrap();
+    player.set_movement_input(32).unwrap();
     (player, inventory, receiver)
 }
 
