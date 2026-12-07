@@ -2,7 +2,7 @@ use crate::{
     Result, entity_packets,
     game_data::GameData,
     mob_store,
-    players::{EntityIds, PacketBatch, PlayerSnapshot, Players},
+    players::{EntityIds, PacketBatch, PlayerSnapshot, WorldPlayers},
     runtime::World,
 };
 use bytes::Bytes;
@@ -28,7 +28,7 @@ pub struct Mobs {
     config: MobConfig,
     gameplay: Arc<tokio::sync::RwLock<()>>,
     world: Arc<World>,
-    players: Arc<Players>,
+    players: WorldPlayers,
     data: Arc<GameData>,
     blocks: Arc<zerqon_blocks::Catalog>,
     ids: Arc<EntityIds>,
@@ -201,7 +201,7 @@ impl Mobs {
     pub async fn open(
         config: MobConfig,
         world: Arc<World>,
-        players: Arc<Players>,
+        players: WorldPlayers,
         data: Arc<GameData>,
         blocks: Arc<zerqon_blocks::Catalog>,
         ids: Arc<EntityIds>,
@@ -279,7 +279,7 @@ impl Mobs {
         let path = self.config.path.clone();
         let capacity = self.config.capacity;
         let targets = self.players.combat_targets()?;
-        let players = Arc::clone(&self.players);
+        let players = self.players.clone();
         let (batches, save_error, explosions) = self
             .world
             .execute(move || {
@@ -513,7 +513,7 @@ impl Mobs {
             .ok_or("attacker is no longer connected")?
             .position
             .xyz;
-        let players = Arc::clone(&self.players);
+        let players = self.players.clone();
         let live = Arc::clone(&self.live);
         let data = Arc::clone(&self.data);
         let blocks = Arc::clone(&self.blocks);

@@ -32,6 +32,35 @@ const PLAYERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("players");
 const PLAYER_CREATED: TableDefinition<&[u8], u8> = TableDefinition::new("player_created");
 const DROPS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("drops");
 const DROP_CHUNKS: TableDefinition<&[u8], u8> = TableDefinition::new("drop_chunks");
+
+#[derive(Clone, Copy)]
+struct Tables {
+    chunks: TableDefinition<'static, u64, &'static [u8]>,
+    drops: TableDefinition<'static, &'static [u8], &'static [u8]>,
+    drop_chunks: TableDefinition<'static, &'static [u8], u8>,
+}
+
+impl Tables {
+    fn of(dimension: crate::Dimension) -> Self {
+        match dimension {
+            crate::Dimension::Overworld => Self {
+                chunks: CHUNKS,
+                drops: DROPS,
+                drop_chunks: DROP_CHUNKS,
+            },
+            crate::Dimension::Nether => Self {
+                chunks: TableDefinition::new("nether/chunks"),
+                drops: TableDefinition::new("nether/drops"),
+                drop_chunks: TableDefinition::new("nether/drop_chunks"),
+            },
+            crate::Dimension::End => Self {
+                chunks: TableDefinition::new("end/chunks"),
+                drops: TableDefinition::new("end/drops"),
+                drop_chunks: TableDefinition::new("end/drop_chunks"),
+            },
+        }
+    }
+}
 const MAX_CHUNK: usize = 1024 * 1024;
 const MAX_CHUNK_READS: usize = 64;
 const MAX_CHUNK_WRITES: usize = 16;
@@ -272,13 +301,14 @@ struct SavedReceipt {
 }
 
 pub(crate) struct Transactions {
-    db: Database,
+    db: Arc<Database>,
     world_uuid: Uuid,
     token_owner: Uuid,
     policy: GenerationPolicy,
-    failed: AtomicBool,
-    deferred: AtomicBool,
-    dirty: AtomicBool,
+    failed: Arc<AtomicBool>,
+    deferred: Arc<AtomicBool>,
+    dirty: Arc<AtomicBool>,
+    tables: Tables,
 }
 
 impl Drop for Transactions {
@@ -409,14 +439,49 @@ impl Transactions {
             replace_marker(root, MARKER, &serde_json::to_vec(&identity).map_err(error)?)?;
         }
         Ok(Self {
-            db,
+            db: Arc::new(db),
             world_uuid: identity.world,
             token_owner: Uuid::new_v4(),
             policy,
-            failed: AtomicBool::new(false),
-            deferred: AtomicBool::new(false),
-            dirty: AtomicBool::new(false),
+            failed: Arc::new(AtomicBool::new(false)),
+            deferred: Arc::new(AtomicBool::new(false)),
+            dirty: Arc::new(AtomicBool::new(false)),
+            tables: Tables::of(crate::Dimension::Overworld),
         })
+    }
+
+    /// Another dimension stored in the same database, so domain commits stay atomic
+    /// with the shared player records.
+    pub(crate) fn view(&self, dimension: crate::Dimension) -> Result<Self, WorldError> {
+        self.healthy()?;
+        let tables = Tables::of(dimension);
+        let mut transaction = self.db.begin_write().map_err(error)?;
+        transaction.set_two_phase_commit(true);
+        {
+            transaction.open_table(tables.chunks).map_err(error)?;
+            transaction.open_table(tables.drops).map_err(error)?;
+            transaction.open_table(tables.drop_chunks).map_err(error)?;
+        }
+        transaction.commit().map_err(error)?;
+        let world_uuid = if dimension == crate::Dimension::Overworld {
+            self.world_uuid
+        } else {
+            Uuid::new_v3(&self.world_uuid, dimension.key().as_bytes())
+        };
+        Ok(Self {
+            db: Arc::clone(&self.db),
+            world_uuid,
+            token_owner: Uuid::new_v4(),
+            policy: GenerationPolicy::NativeFlat,
+            failed: Arc::clone(&self.failed),
+            deferred: Arc::clone(&self.deferred),
+            dirty: Arc::clone(&self.dirty),
+            tables,
+        })
+    }
+
+    pub(crate) fn same_database(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.db, &other.db)
     }
 
     pub(crate) fn uuid(&self) -> Uuid {
@@ -566,7 +631,7 @@ impl Transactions {
 
     fn read_snapshot(&self, keys: &[ChunkKey]) -> Result<Vec<ChunkSnapshot>, WorldError> {
         let read = self.db.begin_read().map_err(error)?;
-        let table = read.open_table(CHUNKS).map_err(error)?;
+        let table = read.open_table(self.tables.chunks).map_err(error)?;
         let mut snapshots = Vec::with_capacity(keys.len());
         for key in keys {
             let value = table.get(key.encoded()).map_err(error)?;
@@ -628,11 +693,11 @@ impl Transactions {
         drops: &[DropKey],
     ) -> Result<DomainSnapshot, WorldError> {
         let read = self.db.begin_read().map_err(error)?;
-        let chunk_table = read.open_table(CHUNKS).map_err(error)?;
+        let chunk_table = read.open_table(self.tables.chunks).map_err(error)?;
         let player_table = read.open_table(PLAYERS).map_err(error)?;
         let created = read.open_table(PLAYER_CREATED).map_err(error)?;
-        let drop_table = read.open_table(DROPS).map_err(error)?;
-        let index = read.open_table(DROP_CHUNKS).map_err(error)?;
+        let drop_table = read.open_table(self.tables.drops).map_err(error)?;
+        let index = read.open_table(self.tables.drop_chunks).map_err(error)?;
         let mut total = 0;
         let mut snapshots = DomainSnapshot {
             chunks: Vec::with_capacity(chunks.len()),
@@ -723,8 +788,8 @@ impl Transactions {
     ) -> Result<Vec<DropSnapshot>, WorldError> {
         use std::ops::Bound;
         let read = self.db.begin_read().map_err(error)?;
-        let table = read.open_table(DROPS).map_err(error)?;
-        let index = read.open_table(DROP_CHUNKS).map_err(error)?;
+        let table = read.open_table(self.tables.drops).map_err(error)?;
+        let index = read.open_table(self.tables.drop_chunks).map_err(error)?;
         let mut result = Vec::with_capacity(limit);
         let mut total = 0;
         if let Some(chunk) = chunk {
@@ -1032,7 +1097,7 @@ impl Transactions {
                 .map_err(|cause| self.backend_error(cause))?;
         }
         let mut chunks = transaction
-            .open_table(CHUNKS)
+            .open_table(self.tables.chunks)
             .map_err(|cause| self.backend_error(cause))?;
         let mut players = transaction
             .open_table(PLAYERS)
@@ -1041,10 +1106,10 @@ impl Transactions {
             .open_table(PLAYER_CREATED)
             .map_err(|cause| self.backend_error(cause))?;
         let mut drops = transaction
-            .open_table(DROPS)
+            .open_table(self.tables.drops)
             .map_err(|cause| self.backend_error(cause))?;
         let mut drop_chunks = transaction
-            .open_table(DROP_CHUNKS)
+            .open_table(self.tables.drop_chunks)
             .map_err(|cause| self.backend_error(cause))?;
         let mut receipts = transaction
             .open_table(RECEIPTS)

@@ -32,6 +32,11 @@ pub struct SavedLocation {
     pub health: f32,
     #[serde(default)]
     pub hunger: crate::hunger::Hunger,
+    #[serde(default, skip_serializing_if = "overworld")]
+    pub dimension: zerqon_world::Dimension,
+}
+fn overworld(dimension: &zerqon_world::Dimension) -> bool {
+    *dimension == zerqon_world::Dimension::Overworld
 }
 impl SavedLocation {
     pub fn position(self) -> crate::players::Position {

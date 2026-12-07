@@ -158,7 +158,7 @@ pub async fn tick(state: &State, tick: u64) -> Result<()> {
     let rules = Arc::clone(rules);
     let epoch = world.cooking_epoch;
     let raining = world.raining()?;
-    let biome = world.generator.zip(world.data.normal);
+    let biome = world.generator.normal().zip(world.data.normal);
     let plans = world
         .execute(move || {
             let mut plans = Vec::new();

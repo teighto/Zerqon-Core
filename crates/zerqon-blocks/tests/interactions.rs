@@ -122,3 +122,66 @@ fn normal_building_neighbors_doors_torches_and_waterlogged_shapes() {
     apply(&mut world, plan);
     assert_eq!(world[&at], state("minecraft:water"));
 }
+
+#[test]
+fn flint_and_steel_lights_an_obsidian_frame_and_breaking_it_collapses_the_portal() {
+    let data = Catalog::embedded().unwrap();
+    let air = data.air();
+    let obsidian = data
+        .resolve("minecraft:obsidian", &BTreeMap::new())
+        .unwrap();
+    let mut world = BTreeMap::new();
+    for x in 0..4 {
+        world.insert(Position::new(x, 63, 0), obsidian);
+        world.insert(Position::new(x, 67, 0), obsidian);
+    }
+    for y in 64..67 {
+        world.insert(Position::new(0, y, 0), obsidian);
+        world.insert(Position::new(3, y, 0), obsidian);
+    }
+    let context = Interaction {
+        eye: [1.5, 64.62, 2.5],
+        block_range: 5.0,
+        creative: true,
+        bounds: Bounds::default(),
+        blockers: &[],
+    };
+    let plan = data
+        .plan_ignite(
+            &|p| Some(*world.get(&p).unwrap_or(&air)),
+            &context,
+            Position::new(1, 63, 0),
+            Direction::Up,
+        )
+        .unwrap();
+    assert_eq!(plan.changes().len(), 6);
+    for change in plan.changes() {
+        let state = data.state(change.replacement).unwrap();
+        assert_eq!(state.key(), "minecraft:nether_portal");
+        assert_eq!(state.property("axis"), Some("x"));
+        world.insert(change.position, change.replacement);
+    }
+    let open = data
+        .plan_ignite(
+            &|p| Some(*world.get(&p).unwrap_or(&air)),
+            &context,
+            Position::new(5, 63, 5),
+            Direction::Up,
+        )
+        .unwrap();
+    assert!(open.changes().is_empty());
+    let plan = data
+        .plan_break(
+            &|p| Some(*world.get(&p).unwrap_or(&air)),
+            &context,
+            Position::new(0, 65, 0),
+            None,
+        )
+        .unwrap();
+    let cleared = plan
+        .changes()
+        .iter()
+        .filter(|change| change.replacement == air)
+        .count();
+    assert_eq!(cleared, 7);
+}

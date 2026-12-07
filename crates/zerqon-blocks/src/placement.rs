@@ -342,6 +342,62 @@ impl Catalog {
         Ok(reads.finish())
     }
 
+    /// Flint and steel on a block face: lights an obsidian portal frame, or sets
+    /// eternal fire on nether blocks. Anything else is left unchanged.
+    pub fn plan_ignite(
+        &self,
+        view: &impl BlockView,
+        interaction: &Interaction<'_>,
+        clicked: Position,
+        face: Direction,
+    ) -> Result<EditPlan, BuildError> {
+        interaction.validate_target(clicked)?;
+        let target = clicked.relative(face).ok_or(BuildError::OutOfBounds)?;
+        let mut reads = Reads::new(self, view, interaction.bounds);
+        if !reads.get(target)?.is_air() {
+            return Ok(EditPlan::unchanged());
+        }
+        for axis in ["x", "z"] {
+            if let Some(interior) = portal_frame(&mut reads, target, axis)? {
+                let portal = self
+                    .resolve(
+                        "minecraft:nether_portal",
+                        &BTreeMap::from([("axis".to_owned(), axis.to_owned())]),
+                    )
+                    .map_err(|_| BuildError::Invalid)?;
+                for position in interior {
+                    reads.set(position, portal)?;
+                }
+                return Ok(reads.finish());
+            }
+        }
+        let below = reads.get(
+            target
+                .relative(Direction::Down)
+                .ok_or(BuildError::OutOfBounds)?,
+        )?;
+        if face == Direction::Up
+            && matches!(
+                below.key(),
+                "minecraft:netherrack"
+                    | "minecraft:magma_block"
+                    | "minecraft:soul_sand"
+                    | "minecraft:soul_soil"
+            )
+        {
+            let fire = if below.key().starts_with("minecraft:soul") {
+                "minecraft:soul_fire"
+            } else {
+                "minecraft:fire"
+            };
+            if let Ok(fire) = self.resolve(fire, &BTreeMap::new()) {
+                reads.set(target, fire)?;
+                return Ok(reads.finish());
+            }
+        }
+        Ok(EditPlan::unchanged())
+    }
+
     /// Compute creative edits from server-owned inventory and interaction state.
     /// The caller must validate authorization, actor and inventory changes again before commit.
     pub fn plan_placement(
@@ -918,7 +974,7 @@ impl<'a, V: BlockView> Reads<'a, V> {
         {
             *state
         } else {
-            if self.original.len() >= 64 {
+            if self.original.len() >= 512 {
                 return Err(BuildError::Invalid);
             }
             let value = self
@@ -1077,6 +1133,136 @@ fn can_replace(
     Ok(state.replaceable() && state.item() != request.item)
 }
 
+const PORTAL_MAX: i32 = 21;
+
+/// Interior of a complete obsidian frame around `start`, or `None`.
+fn portal_frame<V: BlockView>(
+    reads: &mut Reads<'_, V>,
+    start: Position,
+    axis: &str,
+) -> Result<Option<Vec<Position>>, BuildError> {
+    let (back, forward) = if axis == "x" {
+        (Direction::West, Direction::East)
+    } else {
+        (Direction::North, Direction::South)
+    };
+    let obsidian = |state: State<'_>| state.key() == "minecraft:obsidian";
+    let open = |state: State<'_>| {
+        state.is_air() || matches!(state.key(), "minecraft:fire" | "minecraft:soul_fire")
+    };
+    let mut bottom = start;
+    for _ in 0..PORTAL_MAX {
+        let below = bottom
+            .relative(Direction::Down)
+            .ok_or(BuildError::OutOfBounds)?;
+        let state = reads.get(below)?;
+        if obsidian(state) {
+            break;
+        }
+        if !open(state) {
+            return Ok(None);
+        }
+        bottom = below;
+    }
+    if !obsidian(
+        reads.get(
+            bottom
+                .relative(Direction::Down)
+                .ok_or(BuildError::OutOfBounds)?,
+        )?,
+    ) {
+        return Ok(None);
+    }
+    let mut left = bottom;
+    for _ in 0..PORTAL_MAX {
+        let next = left.relative(back).ok_or(BuildError::OutOfBounds)?;
+        let state = reads.get(next)?;
+        if obsidian(state) {
+            break;
+        }
+        if !open(state) {
+            return Ok(None);
+        }
+        left = next;
+    }
+    if !obsidian(reads.get(left.relative(back).ok_or(BuildError::OutOfBounds)?)?) {
+        return Ok(None);
+    }
+    let mut width = 0;
+    let mut cursor = left;
+    loop {
+        let state = reads.get(cursor)?;
+        if obsidian(state) {
+            break;
+        }
+        if !open(state) || width >= PORTAL_MAX {
+            return Ok(None);
+        }
+        if !obsidian(
+            reads.get(
+                cursor
+                    .relative(Direction::Down)
+                    .ok_or(BuildError::OutOfBounds)?,
+            )?,
+        ) {
+            return Ok(None);
+        }
+        width += 1;
+        cursor = cursor.relative(forward).ok_or(BuildError::OutOfBounds)?;
+    }
+    if width < 2 {
+        return Ok(None);
+    }
+    let mut height = 0;
+    let mut row = left;
+    loop {
+        let left_side = reads.get(row.relative(back).ok_or(BuildError::OutOfBounds)?)?;
+        let first = reads.get(row)?;
+        if obsidian(first) {
+            break;
+        }
+        if !obsidian(left_side) || height >= PORTAL_MAX {
+            return Ok(None);
+        }
+        let mut column = row;
+        for _ in 0..width {
+            if !open(reads.get(column)?) {
+                return Ok(None);
+            }
+            column = column.relative(forward).ok_or(BuildError::OutOfBounds)?;
+        }
+        if !obsidian(reads.get(column)?) {
+            return Ok(None);
+        }
+        height += 1;
+        row = row.relative(Direction::Up).ok_or(BuildError::OutOfBounds)?;
+    }
+    if height < 3 {
+        return Ok(None);
+    }
+    let mut column = row;
+    for _ in 0..width {
+        if !obsidian(reads.get(column)?) {
+            return Ok(None);
+        }
+        column = column.relative(forward).ok_or(BuildError::OutOfBounds)?;
+    }
+    let mut interior = Vec::with_capacity((width * height) as usize);
+    let mut row = left;
+    for _ in 0..height {
+        let mut column = row;
+        for _ in 0..width {
+            interior.push(column);
+            column = column.relative(forward).ok_or(BuildError::OutOfBounds)?;
+        }
+        row = row.relative(Direction::Up).ok_or(BuildError::OutOfBounds)?;
+    }
+    if !interior.contains(&start) {
+        return Ok(None);
+    }
+    Ok(Some(interior))
+}
+
 fn update_neighbors_inner<V: BlockView>(
     reads: &mut Reads<'_, V>,
     position: Position,
@@ -1093,6 +1279,22 @@ fn update_neighbors_inner<V: BlockView>(
                 .relative(direction)
                 .ok_or(BuildError::OutOfBounds)?;
             let state = reads.get(neighbor)?;
+            if state.key() == "minecraft:nether_portal" {
+                let changed = reads.get(position)?;
+                let along = match state.property("axis") {
+                    Some("x") => matches!(direction, Direction::East | Direction::West),
+                    _ => matches!(direction, Direction::North | Direction::South),
+                };
+                if (along || !direction.horizontal())
+                    && !matches!(
+                        changed.key(),
+                        "minecraft:nether_portal" | "minecraft:obsidian"
+                    )
+                {
+                    reads.set(neighbor, reads.catalog.air())?;
+                    pending.push_back(neighbor);
+                }
+            }
             if direction.horizontal() && state.key().ends_with("_fence") {
                 let updated = fence_state(reads, neighbor, state.id())?;
                 if updated != state.id() {

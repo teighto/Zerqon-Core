@@ -206,12 +206,15 @@ pub(super) async fn edit_item(
     inventory: Option<&InventoryHandle>,
     action: ItemAction,
 ) -> Result<()> {
-    let world = Arc::clone(state.world.as_ref().ok_or("World unavailable")?);
+    let dimension = state.dimension_of(uuid);
+    let world = Arc::clone(state.world_in(dimension).ok_or("World unavailable")?);
     let finishing = matches!(
         &action,
         ItemAction::Packet { id: 19, .. } | ItemAction::CloseCurrent
     );
-    let service = state.drops.as_ref().ok_or("Item entities unavailable")?;
+    let service = state
+        .drops_in(dimension)
+        .ok_or("Item entities unavailable")?;
     let drops = if finishing {
         service.reserve_cleanup().await?
     } else {
@@ -224,6 +227,7 @@ pub(super) async fn edit_item(
     }
     let gameplay = Arc::clone(&state.gameplay).write_owned().await;
     let bed_danger = if let ItemAction::Bed { position } = &action
+        && dimension == zerqon_world::Dimension::Overworld
         && let Some(mobs) = &state.mobs
     {
         mobs.unsafe_bed(*position)?
@@ -342,7 +346,8 @@ async fn prepare(
     inventory: &InventoryHandle,
     action: BlockInteraction,
 ) -> Result<OwnedMixedJob> {
-    let world = Arc::clone(state.world.as_ref().ok_or("world unavailable")?);
+    let dimension = state.dimension_of(uuid);
+    let world = Arc::clone(state.world_in(dimension).ok_or("world unavailable")?);
     world.check_available()?;
     let rules = Arc::clone(state.blocks.as_ref().ok_or("block rules unavailable")?);
     let drops = if matches!(
@@ -353,8 +358,7 @@ async fn prepare(
     ) {
         Some(
             state
-                .drops
-                .as_ref()
+                .drops_in(dimension)
                 .ok_or("Item entities unavailable")?
                 .reserve()
                 .await?,
@@ -363,7 +367,7 @@ async fn prepare(
         None
     };
     let ignition = if matches!(&action, BlockInteraction::Place(_)) {
-        match &state.tnt {
+        match state.tnt_in(dimension) {
             Some(tnt) => Some(tnt.reserve_ignition().await?),
             None => None,
         }
@@ -377,7 +381,7 @@ async fn prepare(
     if !state.players.is_alive(uuid, entity_id)? {
         return Err("Player is dead or no longer connected".into());
     }
-    let observers = state.players.snapshots()?;
+    let observers = state.players.snapshots_in(dimension)?;
     let actor_position = observers
         .iter()
         .find(|player| player.uuid == uuid && player.id == entity_id)
@@ -409,7 +413,9 @@ async fn prepare(
                 .then_some(bounds)
         })
         .collect();
-    if let Some(mobs) = &state.mobs {
+    if dimension == zerqon_world::Dimension::Overworld
+        && let Some(mobs) = &state.mobs
+    {
         blockers.extend(mobs.blockers_near(near)?);
     }
     if blockers.len() > 1024 {
@@ -544,7 +550,18 @@ impl BlockEdit {
             ],
             block_range: 5.0,
             creative: record.game_mode == crate::game_mode::GameMode::Creative,
-            bounds: Bounds::default(),
+            bounds: Bounds {
+                min: zerqon_blocks::Position::new(
+                    -30_000_000,
+                    world.dimension.min_y(),
+                    -30_000_000,
+                ),
+                max: zerqon_blocks::Position::new(
+                    30_000_000,
+                    world.dimension.min_y() + world.dimension.height() as i32 - 1,
+                    30_000_000,
+                ),
+            },
             blockers: &self.blockers,
         };
         let correction_face = match &self.action {
@@ -554,6 +571,7 @@ impl BlockEdit {
             | BlockInteraction::Bucket { .. } => None,
         };
         let mut ignite_tnt = false;
+        let mut lit = false;
         let mut bucket_result = None;
         let mut used_block = false;
         let mut used_hoe = false;
@@ -637,6 +655,11 @@ impl BlockEdit {
                         }
                         let plan = self.rules.plan_ignite_tnt(&view, &interaction, target)?;
                         ignite_tnt = true;
+                        return Ok(plan);
+                    }
+                    if crate::ignition_item::is_igniter(inventory.catalog(), held) {
+                        let plan = self.rules.plan_ignite(&view, &interaction, target, face)?;
+                        lit = !plan.changes().is_empty();
                         return Ok(plan);
                     }
                     let properties = held
@@ -766,11 +789,13 @@ impl BlockEdit {
                 }
             }
             Some(next)
-        } else if ignite_tnt {
-            ignition
-                .as_mut()
-                .ok_or("TNT simulation unavailable")?
-                .stage([target.x, target.y, target.z])?;
+        } else if ignite_tnt || lit {
+            if ignite_tnt {
+                ignition
+                    .as_mut()
+                    .ok_or("TNT simulation unavailable")?
+                    .stage([target.x, target.y, target.z])?;
+            }
             let old = held.as_ref().ok_or("ignition item disappeared")?;
             let replacement = crate::ignition_item::after_ignition(
                 inventory.catalog(),

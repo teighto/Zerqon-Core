@@ -62,7 +62,7 @@ impl PlayerStorage {
     }
 
     pub(crate) fn same_world(&self, world: &Arc<WorldStore>) -> bool {
-        Arc::ptr_eq(&self.world, world)
+        self.world.same_database(world)
     }
 
     /// Decode an already-read participant without importing or creating a row.

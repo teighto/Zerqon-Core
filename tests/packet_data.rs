@@ -45,7 +45,16 @@ fn fixture(path: &Path) {
 #[test]
 fn login_reports_authentication_separately_from_secure_chat_enforcement() {
     for online in [false, true] {
-        let packet = packets::login(7, 20, 4, 1, GameMode::Creative, None, online);
+        let packet = packets::login(
+            7,
+            20,
+            4,
+            1,
+            "minecraft:overworld",
+            GameMode::Creative,
+            None,
+            online,
+        );
         assert_eq!(&packet[packet.len() - 2..], &[u8::from(online), 0]);
     }
 }
@@ -54,12 +63,18 @@ fn login_reports_authentication_separately_from_secure_chat_enforcement() {
 fn login_preserves_current_and_optional_previous_game_modes() {
     for mode in [GameMode::Creative, GameMode::Survival] {
         for previous in [None, Some(GameMode::Creative), Some(GameMode::Survival)] {
-            let packet = packets::login(7, 20, 4, 1, mode, previous, false);
+            let packet = packets::login(7, 20, 4, 1, "minecraft:overworld", mode, previous, false);
             let mut body = packet.as_slice();
             assert_eq!(get_varint(&mut body).unwrap(), 50);
             assert_eq!(take(&mut body, 4).unwrap(), 7_i32.to_be_bytes());
-            assert_eq!(take(&mut body, 2).unwrap(), &[0, 1]);
-            assert_eq!(get_string(&mut body, 64).unwrap(), "minecraft:overworld");
+            assert_eq!(take(&mut body, 2).unwrap(), &[0, 3]);
+            for name in [
+                "minecraft:overworld",
+                "minecraft:the_nether",
+                "minecraft:the_end",
+            ] {
+                assert_eq!(get_string(&mut body, 64).unwrap(), name);
+            }
             for expected in [20, 4, 4] {
                 assert_eq!(get_varint(&mut body).unwrap(), expected);
             }
@@ -111,7 +126,7 @@ fn loads_registry_ids_and_defaults_from_prepared_data() {
     let data = GameData::load(dir.path()).unwrap();
     assert_eq!(data.flat.stone, 257);
     assert_eq!(data.flat.grass, 259);
-    assert_eq!(data.overworld_dimension, 1);
+    assert_eq!(data.dimension_types[0], 1);
     assert_eq!(data.plains_biome, 0);
     assert_eq!(data.block_bits, 9);
     assert_eq!(data.entity_type("minecraft:player"), Some(159));
@@ -240,7 +255,8 @@ fn water_and_waterlogged_blocks_both_contribute_to_section_fluid_counts() {
     let mut chunk = zerqon_world::Chunk::flat(0, 0, data.flat);
     chunk.set_block(0, -64, 0, 263).unwrap();
     chunk.set_block(1, -64, 0, 264).unwrap();
-    let encoded = packets::chunk(&chunk, &data).unwrap();
+    let encoded =
+        packets::chunk_in(&chunk, &data, zerqon_world::Dimension::Overworld, None).unwrap();
     let mut body = encoded.as_slice();
     assert_eq!(get_varint(&mut body).unwrap(), 46);
     take(&mut body, 8).unwrap();
@@ -268,9 +284,9 @@ fn unknown_saved_block_states_are_rejected_before_transmission() {
     let data = GameData::load(dir.path()).unwrap();
     let mut chunk = zerqon_world::Chunk::flat(0, 0, data.flat);
     chunk.set_block(0, 64, 0, 262).unwrap();
-    assert!(packets::chunk(&chunk, &data).is_err());
+    assert!(packets::chunk_in(&chunk, &data, zerqon_world::Dimension::Overworld, None).is_err());
     chunk.set_block(0, 64, 0, 100).unwrap();
-    assert!(packets::chunk(&chunk, &data).is_err());
+    assert!(packets::chunk_in(&chunk, &data, zerqon_world::Dimension::Overworld, None).is_err());
 }
 
 #[test]
@@ -298,7 +314,8 @@ fn flat_chunk_has_24_sections_and_correct_packed_blocks() {
     fixture(dir.path());
     let data = GameData::load(dir.path()).unwrap();
     let chunk = zerqon_world::Chunk::flat(-3, 5, data.flat);
-    let encoded = packets::chunk(&chunk, &data).unwrap();
+    let encoded =
+        packets::chunk_in(&chunk, &data, zerqon_world::Dimension::Overworld, None).unwrap();
     let mut body = encoded.as_slice();
     assert_eq!(get_varint(&mut body).unwrap(), 46);
     assert_eq!(
@@ -481,7 +498,8 @@ fn export_vanilla_decoder_fixtures() {
                 7,
                 20,
                 4,
-                data.overworld_dimension,
+                data.dimension_types[0],
+                "minecraft:overworld",
                 GameMode::Creative,
                 None,
                 false,
@@ -493,7 +511,8 @@ fn export_vanilla_decoder_fixtures() {
                 7,
                 20,
                 4,
-                data.overworld_dimension,
+                data.dimension_types[0],
+                "minecraft:overworld",
                 GameMode::Creative,
                 None,
                 true,
@@ -505,7 +524,8 @@ fn export_vanilla_decoder_fixtures() {
                 7,
                 20,
                 4,
-                data.overworld_dimension,
+                data.dimension_types[0],
+                "minecraft:overworld",
                 GameMode::Survival,
                 None,
                 false,
@@ -517,7 +537,8 @@ fn export_vanilla_decoder_fixtures() {
                 7,
                 20,
                 4,
-                data.overworld_dimension,
+                data.dimension_types[0],
+                "minecraft:overworld",
                 GameMode::Survival,
                 Some(GameMode::Creative),
                 false,
@@ -529,7 +550,8 @@ fn export_vanilla_decoder_fixtures() {
                 7,
                 20,
                 4,
-                data.overworld_dimension,
+                data.dimension_types[0],
+                "minecraft:overworld",
                 GameMode::Creative,
                 Some(GameMode::Survival),
                 false,
@@ -555,7 +577,10 @@ fn export_vanilla_decoder_fixtures() {
         ("chat".into(), packets::system_chat("Zerqon Привет 😀")),
         ("boss_add".into(), packets::bossbar_add(id, "TPS 20", 1.0)),
         ("boss_remove".into(), packets::bossbar_remove(id)),
-        ("chunk".into(), packets::chunk(&chunk, &data).unwrap()),
+        (
+            "chunk".into(),
+            packets::chunk_in(&chunk, &data, zerqon_world::Dimension::Overworld, None).unwrap(),
+        ),
         ("center".into(), packets::chunk_center(-3, 5)),
         ("batch_start".into(), packets::chunk_batch_start()),
         ("batch_finish".into(), packets::chunk_batch_finished(1)),

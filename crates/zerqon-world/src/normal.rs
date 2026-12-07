@@ -370,46 +370,45 @@ impl NormalGenerator {
     }
 
     fn noise3(&self, x: f64, y: f64, z: f64, salt: u64) -> f64 {
-        let ix = x.floor() as i64;
-        let iy = y.floor() as i64;
-        let iz = z.floor() as i64;
-        let tx = smooth(x - ix as f64);
-        let ty = smooth(y - iy as f64);
-        let tz = smooth(z - iz as f64);
-        let value = |dx, dy, dz| {
-            let bits = hash(
-                self.seed
-                    .wrapping_add(salt.wrapping_mul(0x9e3779b97f4a7c15)),
-                ix + dx,
-                iy + dy,
-                iz + dz,
-            );
-            (bits >> 11) as f64 * (2.0 / ((1_u64 << 53) as f64)) - 1.0
-        };
-        let low = lerp(
-            lerp(value(0, 0, 0), value(1, 0, 0), tx),
-            lerp(value(0, 0, 1), value(1, 0, 1), tx),
-            tz,
-        );
-        if ty == 0.0 {
-            return low;
-        }
-        let high = lerp(
-            lerp(value(0, 1, 0), value(1, 1, 0), tx),
-            lerp(value(0, 1, 1), value(1, 1, 1), tx),
-            tz,
-        );
-        lerp(low, high, ty)
+        value_noise(self.seed, salt, x, y, z)
     }
 }
 
-fn smooth(value: f64) -> f64 {
+pub(crate) fn value_noise(seed: u64, salt: u64, x: f64, y: f64, z: f64) -> f64 {
+    let ix = x.floor() as i64;
+    let iy = y.floor() as i64;
+    let iz = z.floor() as i64;
+    let tx = smooth(x - ix as f64);
+    let ty = smooth(y - iy as f64);
+    let tz = smooth(z - iz as f64);
+    let salted = seed.wrapping_add(salt.wrapping_mul(0x9e3779b97f4a7c15));
+    let value = |dx, dy, dz| {
+        let bits = hash(salted, ix + dx, iy + dy, iz + dz);
+        (bits >> 11) as f64 * (2.0 / ((1_u64 << 53) as f64)) - 1.0
+    };
+    let low = lerp(
+        lerp(value(0, 0, 0), value(1, 0, 0), tx),
+        lerp(value(0, 0, 1), value(1, 0, 1), tx),
+        tz,
+    );
+    if ty == 0.0 {
+        return low;
+    }
+    let high = lerp(
+        lerp(value(0, 1, 0), value(1, 1, 0), tx),
+        lerp(value(0, 1, 1), value(1, 1, 1), tx),
+        tz,
+    );
+    lerp(low, high, ty)
+}
+
+pub(crate) fn smooth(value: f64) -> f64 {
     value * value * (3.0 - 2.0 * value)
 }
-fn lerp(a: f64, b: f64, value: f64) -> f64 {
+pub(crate) fn lerp(a: f64, b: f64, value: f64) -> f64 {
     a + (b - a) * value
 }
-fn hash(seed: u64, x: i64, y: i64, z: i64) -> u64 {
+pub(crate) fn hash(seed: u64, x: i64, y: i64, z: i64) -> u64 {
     let mut value = seed
         ^ (x as u64).wrapping_mul(0x9e3779b97f4a7c15)
         ^ (y as u64).wrapping_mul(0xbf58476d1ce4e5b9)

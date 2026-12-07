@@ -88,7 +88,7 @@ impl World {
         let data = Arc::clone(&self.data);
         let generator = self.generator;
         let stripes = Arc::clone(&self.stripes);
-        let players = Arc::clone(&self.players);
+        let players = self.players.clone();
         let failed = Arc::clone(&self.failed);
         let shutdown = self.shutdown.clone();
         let ticket = self.workers.try_submit(move || {
@@ -332,14 +332,18 @@ mod tests {
         let world_path = temporary.path().join("world");
         let world = World::new(
             0,
-            &world_path,
+            zerqon_world::Dimension::Overworld,
+            WorldStore::open(&world_path).unwrap(),
             &settings,
             data,
             Arc::new(RwLock::new(())),
-            Players::new(1, 64.0, 0, Arc::new(EntityIds::default())),
+            crate::players::WorldPlayers::new(
+                Players::new(1, 64.0, 0, Arc::new(EntityIds::default())),
+                zerqon_world::Dimension::Overworld,
+            ),
             shutdown,
             Lifecycle::new(),
-            None,
+            crate::runtime::Generator::Flat,
         )
         .unwrap();
         let first = [-1, 64, -1];

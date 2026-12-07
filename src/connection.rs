@@ -5,6 +5,7 @@ use crate::{
     player_inventory::InventoryHandle,
     player_session::LoginAdmission,
     players::{Identity, PacketBatch, PlayerError, PlayerHandle, Position},
+    portals::PortalKind,
     runtime::{BlockInteraction, State, World},
     world_view,
 };
@@ -29,6 +30,7 @@ use zerqon_protocol::{
     codec::{get_string, get_varint, put_string, put_varint, take, write_frame},
     inbound::{ConnectionBudget, InboundPacket, read_frame_budgeted},
 };
+use zerqon_world::Dimension;
 
 #[cfg(test)]
 mod budget_wire_tests;
@@ -615,6 +617,25 @@ struct PlayState {
     chat: crate::chat::SpamGuard,
     last_action: Instant,
     motion: crate::movement::MovementGuard,
+    portal: PortalTimer,
+}
+
+struct PortalTimer {
+    block: Option<[i32; 3]>,
+    here: Option<PortalKind>,
+    since: u64,
+    blocked: bool,
+}
+
+impl Default for PortalTimer {
+    fn default() -> Self {
+        Self {
+            block: None,
+            here: None,
+            since: 0,
+            blocked: true,
+        }
+    }
 }
 
 struct MiningAttempt {
@@ -788,10 +809,13 @@ async fn play(
         }
     }));
     let data = state.data.as_ref().ok_or("game data unavailable")?;
-    let world = state.world.as_ref().ok_or("world unavailable")?;
-    let spawn = world.spawn();
+    let overworld = state.world.as_ref().ok_or("world unavailable")?;
+    let spawn = overworld.spawn();
     let saved = inventory.saved_location()?;
-    let initial = saved
+    let restored = saved.filter(|location| state.world_in(location.dimension).is_some());
+    let mut dimension = restored.map_or(Dimension::Overworld, |location| location.dimension);
+    let mut world = state.world_in(dimension).unwrap_or(overworld);
+    let initial = restored
         .map(|location| location.position())
         .unwrap_or(Position {
             xyz: [
@@ -813,7 +837,8 @@ async fn play(
             registration.id(),
             state.properties.max_players as i32,
             state.properties.view_distance as i32,
-            data.overworld_dimension,
+            data.dimension_types[dimension.index()],
+            dimension.key(),
             game_mode,
             previous_game_mode,
             state.properties.online_mode,
@@ -833,6 +858,7 @@ async fn play(
     {
         let _gameplay = state.gameplay.read().await;
         registration.move_to(initial)?;
+        registration.set_dimension(dimension)?;
         registration.activate()?;
     }
     if inventory.has_pending_table()? {
@@ -849,11 +875,13 @@ async fn play(
             &commands.iter().map(String::as_str).collect::<Vec<_>>(),
         ))
         .await?;
-    writer.send(&world.time_packet()?).await?;
-    for packet in world.weather_packets()? {
-        writer.send(&packet).await?;
+    writer.send(&overworld.time_packet()?).await?;
+    if dimension == Dimension::Overworld {
+        for packet in overworld.weather_packets()? {
+            writer.send(&packet).await?;
+        }
     }
-    if world.existing_only() {
+    if overworld.existing_only() {
         writer
             .send(&packets::world_spawn(
                 &spawn.dimension,
@@ -946,6 +974,7 @@ async fn play(
         chat: crate::chat::SpamGuard::new(std::time::Instant::now()),
         last_action: Instant::now(),
         motion: crate::movement::MovementGuard::default(),
+        portal: PortalTimer::default(),
     };
     let control_key = crate::player_control::SessionKey {
         uuid: profile.uuid,
@@ -973,6 +1002,20 @@ async fn play(
             wake=wake_events.changed()=>{
                 wake?;
                 let position=*wake_events.borrow_and_update();
+                if let Some(position)=position && registration.health()?>0.0 && let Some(target)=registration.take_travel()? && let Some(next)=state.world_in(target){
+                    leave_dimension(&state,profile.uuid,registration.id(),inventory).await;
+                    {
+                        let _gameplay=state.gameplay.write().await;
+                        state.players.change_dimension(profile.uuid,registration.id(),target,position)?;
+                    }
+                    let location=state.players.saved_location(profile.uuid,registration.id())?;
+                    dimension=target;
+                    world=next;
+                    pending_chunk.take();
+                    arrive(&state,&mut writer,inventory,&mut play,&chunk_sender,dimension,position,(location.health,i32::from(location.hunger.level),location.hunger.saturation)).await?;
+                    play.portal=PortalTimer::default();
+                    continue;
+                }
                 if let Some(position)=position && registration.health()?>0.0{
                     play.teleport_id=play.teleport_id.checked_add(1).ok_or("teleport identifier exhausted")?;
                     play.teleport_confirmed=false;
@@ -1216,92 +1259,37 @@ async fn play(
                 while let Ok(batch) = outbound.try_recv() {
                     send_outbound_batch(&mut writer, inventory, batch).await?;
                 }
-                let spawn = world.spawn();
-                let fallback = Position {
-                    xyz: [
-                        f64::from(spawn.position[0]) + 0.5,
-                        f64::from(spawn.position[1]),
-                        f64::from(spawn.position[2]) + 0.5,
-                    ],
-                    yaw: spawn.yaw,
-                    pitch: spawn.pitch,
-                    on_ground: true,
-                };
                 let position = {
                     let _gameplay = state.gameplay.write().await;
-                    let position = if let (Some(head), Some(rules)) =
-                        (inventory.respawn_bed()?, &state.blocks)
-                    {
-                        world.bed_exit(head, rules).await?.unwrap_or(fallback)
-                    } else {
-                        fallback
-                    };
+                    let position = respawn_point(&state, inventory).await?;
+                    if dimension != Dimension::Overworld {
+                        state.players.change_dimension(
+                            profile.uuid,
+                            registration.id(),
+                            Dimension::Overworld,
+                            position,
+                        )?;
+                    }
                     if !registration.respawn(position)? {
                         continue;
                     }
                     position
                 };
-                let (mode, previous) = inventory.modes()?;
-                writer
-                    .send(&crate::blast_packets::respawn(
-                        data.overworld_dimension,
-                        mode,
-                        previous,
-                        state.properties.level_type == crate::config::LevelType::Flat,
-                    ))
-                    .await?;
-                writer
-                    .send(&crate::entity_packets::health(20.0, 20, 5.0))
-                    .await?;
-                writer.send(&packets::abilities(mode, false)).await?;
-                for packet in inventory.full_sync().await? {
-                    writer.send(&packet).await?;
-                }
-                play.stream.take();
+                dimension = Dimension::Overworld;
+                world = overworld;
                 pending_chunk.take();
-                play.loaded.clear();
-                play.position = (position.xyz[0], position.xyz[1], position.xyz[2]);
-                play.rotation = (position.yaw, position.pitch);
-                play.center = world_view::center(position.xyz[0], position.xyz[2]);
-                play.desired = world_view::desired(play.center, play.radius);
-                play.stream_epoch = play
-                    .stream_epoch
-                    .checked_add(1)
-                    .ok_or("chunk stream epoch exhausted")?;
-                play.chunk_count = 0;
-                play.streaming = true;
-                play.flying = false;
-                play.motion.reset();
-                play.mining = None;
-                play.boundary_notice = false;
-                play.teleport_id = play
-                    .teleport_id
-                    .checked_add(1)
-                    .ok_or("teleport identifier exhausted")?;
-                play.teleport_confirmed = false;
+                arrive(
+                    &state,
+                    &mut writer,
+                    inventory,
+                    &mut play,
+                    &chunk_sender,
+                    dimension,
+                    position,
+                    (20.0, 20, 5.0),
+                )
+                .await?;
                 play.last_ack_sequence = sequence;
-                writer
-                    .send(&packets::world_spawn(
-                        &spawn.dimension,
-                        spawn.position,
-                        [spawn.yaw, spawn.pitch],
-                    ))
-                    .await?;
-                writer
-                    .send(&packets::position_rotated(
-                        play.teleport_id,
-                        position.xyz,
-                        [position.yaw, position.pitch],
-                    ))
-                    .await?;
-                writer.send(&packets::game_event(13, 0.0)).await?;
-                play.stream = Some(stream_chunks(
-                    chunk_sender.clone(),
-                    play.stream_epoch,
-                    play.center,
-                    &play.desired,
-                    &play.loaded,
-                ));
             }
             40 => {
                 let requested = zerqon_protocol::decode_player_abilities(view)?;
@@ -1624,10 +1612,51 @@ async fn play(
                             .await?;
                             return Ok(());
                         }
-                        let _gameplay = state.gameplay.read().await;
-                        registration.move_to(next)?;
+                        {
+                            let _gameplay = state.gameplay.read().await;
+                            registration.move_to(next)?;
+                        }
                         play.position = (x, y, z);
                         play.rotation = next_rotation;
+                        if let Some((to, arrival)) =
+                            portal_check(&state, world, dimension, &mut play, inventory).await?
+                            && let Some(target) = state.world_in(to)
+                        {
+                            leave_dimension(&state, profile.uuid, registration.id(), inventory)
+                                .await;
+                            let location = state
+                                .players
+                                .saved_location(profile.uuid, registration.id())?;
+                            {
+                                let _gameplay = state.gameplay.write().await;
+                                state.players.change_dimension(
+                                    profile.uuid,
+                                    registration.id(),
+                                    to,
+                                    arrival,
+                                )?;
+                            }
+                            tracing::info!(player = %profile.name, from = dimension.key(), to = to.key(), "Player changed dimension");
+                            dimension = to;
+                            world = target;
+                            pending_chunk.take();
+                            arrive(
+                                &state,
+                                &mut writer,
+                                inventory,
+                                &mut play,
+                                &chunk_sender,
+                                dimension,
+                                arrival,
+                                (
+                                    location.health,
+                                    i32::from(location.hunger.level),
+                                    location.hunger.saturation,
+                                ),
+                            )
+                            .await?;
+                            play.portal = PortalTimer::default();
+                        }
                     }
                 }
             }
@@ -1893,6 +1922,184 @@ async fn play(
             _ => {}
         }
     }
+}
+
+async fn leave_dimension(state: &State, uuid: Uuid, id: i32, inventory: &InventoryHandle) {
+    if let Err(error) = state.close_inventory(uuid, id, inventory).await {
+        tracing::debug!(%uuid, "Closing menu before dimension change failed: {error}");
+    }
+}
+
+async fn portal_check(
+    state: &State,
+    world: &World,
+    dimension: Dimension,
+    play: &mut PlayState,
+    inventory: &InventoryHandle,
+) -> Result<Option<(Dimension, Position)>> {
+    let feet = [
+        play.position.0.floor() as i32,
+        play.position.1.floor() as i32,
+        play.position.2.floor() as i32,
+    ];
+    if play.portal.block != Some(feet) {
+        play.portal.block = Some(feet);
+        let here = if (-64..319).contains(&feet[1]) {
+            let blocks = state.blocks.as_ref().ok_or("block catalog unavailable")?;
+            world
+                .read_blocks(vec![feet, [feet[0], feet[1] + 1, feet[2]]])
+                .await?
+                .into_iter()
+                .find_map(|id| {
+                    blocks
+                        .state(zerqon_blocks::StateId(id))
+                        .ok()
+                        .and_then(|block| PortalKind::of_block(block.key()))
+                })
+        } else {
+            None
+        };
+        if here != play.portal.here {
+            if here.is_some() && play.portal.here.is_some() {
+                play.portal.blocked = false;
+            }
+            play.portal.here = here;
+            play.portal.since = state.tick.load(std::sync::atomic::Ordering::Acquire);
+        }
+    }
+    let Some(kind) = play.portal.here else {
+        play.portal.blocked = false;
+        return Ok(None);
+    };
+    if play.portal.blocked {
+        return Ok(None);
+    }
+    let (mode, _) = inventory.modes()?;
+    let wait = if kind == PortalKind::Nether && mode != crate::game_mode::GameMode::Creative {
+        80
+    } else {
+        0
+    };
+    let tick = state.tick.load(std::sync::atomic::Ordering::Acquire);
+    if tick.saturating_sub(play.portal.since) < wait {
+        return Ok(None);
+    }
+    play.portal.blocked = true;
+    let current = Position {
+        xyz: [play.position.0, play.position.1, play.position.2],
+        yaw: play.rotation.0,
+        pitch: play.rotation.1,
+        on_ground: true,
+    };
+    let respawn = respawn_point(state, inventory).await?;
+    crate::portals::destination(state, dimension, kind, current, respawn).await
+}
+
+async fn respawn_point(state: &State, inventory: &InventoryHandle) -> Result<Position> {
+    let overworld = state.world.as_ref().ok_or("world unavailable")?;
+    let spawn = overworld.spawn();
+    let fallback = Position {
+        xyz: [
+            f64::from(spawn.position[0]) + 0.5,
+            f64::from(spawn.position[1]),
+            f64::from(spawn.position[2]) + 0.5,
+        ],
+        yaw: spawn.yaw,
+        pitch: spawn.pitch,
+        on_ground: true,
+    };
+    Ok(
+        if let (Some(head), Some(rules)) = (inventory.respawn_bed()?, &state.blocks) {
+            overworld.bed_exit(head, rules).await?.unwrap_or(fallback)
+        } else {
+            fallback
+        },
+    )
+}
+
+/// Puts the client into `dimension` at `position` after a death or a portal trip.
+#[allow(clippy::too_many_arguments)]
+async fn arrive(
+    state: &State,
+    writer: &mut Writer,
+    inventory: &InventoryHandle,
+    play: &mut PlayState,
+    chunk_sender: &mpsc::Sender<StreamEvent>,
+    dimension: Dimension,
+    position: Position,
+    (health, food, saturation): (f32, i32, f32),
+) -> Result<()> {
+    let data = state.data.as_ref().ok_or("game data unavailable")?;
+    let overworld = state.world.as_ref().ok_or("world unavailable")?;
+    let (mode, previous) = inventory.modes()?;
+    writer
+        .send(&crate::blast_packets::respawn(
+            data.dimension_types[dimension.index()],
+            dimension.key(),
+            mode,
+            previous,
+            dimension == Dimension::Overworld
+                && state.properties.level_type == crate::config::LevelType::Flat,
+        ))
+        .await?;
+    writer
+        .send(&crate::entity_packets::health(health, food, saturation))
+        .await?;
+    writer.send(&packets::abilities(mode, false)).await?;
+    for packet in inventory.full_sync().await? {
+        writer.send(&packet).await?;
+    }
+    play.stream.take();
+    play.loaded.clear();
+    play.position = (position.xyz[0], position.xyz[1], position.xyz[2]);
+    play.rotation = (position.yaw, position.pitch);
+    play.center = world_view::center(position.xyz[0], position.xyz[2]);
+    play.desired = world_view::desired(play.center, play.radius);
+    play.stream_epoch = play
+        .stream_epoch
+        .checked_add(1)
+        .ok_or("chunk stream epoch exhausted")?;
+    play.chunk_count = 0;
+    play.streaming = true;
+    play.flying = false;
+    play.motion.reset();
+    play.mining = None;
+    play.boundary_notice = false;
+    play.teleport_id = play
+        .teleport_id
+        .checked_add(1)
+        .ok_or("teleport identifier exhausted")?;
+    play.teleport_confirmed = false;
+    let spawn = overworld.spawn();
+    writer
+        .send(&packets::world_spawn(
+            &spawn.dimension,
+            spawn.position,
+            [spawn.yaw, spawn.pitch],
+        ))
+        .await?;
+    writer
+        .send(&packets::position_rotated(
+            play.teleport_id,
+            position.xyz,
+            [position.yaw, position.pitch],
+        ))
+        .await?;
+    writer.send(&packets::game_event(13, 0.0)).await?;
+    if dimension == Dimension::Overworld {
+        writer.send(&overworld.time_packet()?).await?;
+        for packet in overworld.weather_packets()? {
+            writer.send(&packet).await?;
+        }
+    }
+    play.stream = Some(stream_chunks(
+        chunk_sender.clone(),
+        play.stream_epoch,
+        play.center,
+        &play.desired,
+        &play.loaded,
+    ));
+    Ok(())
 }
 
 async fn verify_motion(

@@ -201,6 +201,7 @@ struct Client {
     block_updates: BTreeMap<[i32; 3], i32>,
     health: Option<f32>,
     food: Option<(i32, f32)>,
+    dimension: String,
 }
 
 fn read_bool(body: &mut &[u8]) -> bool {
@@ -343,6 +344,7 @@ impl Client {
             block_updates: BTreeMap::new(),
             health: None,
             food: None,
+            dimension: String::new(),
         };
         loop {
             let (id, body) = client.read().await;
@@ -465,8 +467,14 @@ impl Client {
                 self.entity = i32::from_be_bytes(take(&mut view, 4).unwrap().try_into().unwrap());
                 assert!(!read_bool(&mut view));
                 let dimensions = get_varint(&mut view).unwrap();
-                assert_eq!(dimensions, 1);
-                assert_eq!(get_string(&mut view, 32767).unwrap(), "minecraft:overworld");
+                assert_eq!(dimensions, 3);
+                for name in [
+                    "minecraft:overworld",
+                    "minecraft:the_nether",
+                    "minecraft:the_end",
+                ] {
+                    assert_eq!(get_string(&mut view, 32767).unwrap(), name);
+                }
                 for expected in [4, 1, 1] {
                     assert_eq!(get_varint(&mut view).unwrap(), expected);
                 }
@@ -474,7 +482,7 @@ impl Client {
                 assert!(read_bool(&mut view));
                 assert!(!read_bool(&mut view));
                 assert!(get_varint(&mut view).unwrap() >= 0);
-                assert_eq!(get_string(&mut view, 32767).unwrap(), "minecraft:overworld");
+                self.dimension = get_string(&mut view, 32767).unwrap().to_owned();
                 take(&mut view, 8).unwrap();
                 let current = get_varint(&mut view).unwrap();
                 assert!(matches!(current, 0 | 1));
@@ -592,6 +600,10 @@ impl Client {
                     self.block_updates.insert(position, (entry >> 12) as i32);
                 }
                 assert!(view.is_empty());
+            }
+            84 => {
+                assert!(get_varint(&mut view).unwrap() >= 0);
+                self.dimension = get_string(&mut view, 32767).unwrap().to_owned();
             }
             73 => {
                 let teleport = get_varint(&mut view).unwrap();
@@ -3176,4 +3188,207 @@ async fn world_clock_beds_weather_and_respawn() {
     })
     .await
     .expect("daylight scenario timed out");
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn nether_portal_lights_links_both_ways_and_restores_dimension_after_restart() {
+    async fn until(client: &mut Client, label: &str, ready: impl Fn(&Client) -> bool) {
+        timeout(Duration::from_secs(20), async {
+            while !ready(client) {
+                let (id, body) = client.read().await;
+                client.inspect(id, &body).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+    }
+    async fn step(client: &mut Client, position: [f64; 3]) {
+        let mut body = Vec::new();
+        for coordinate in position {
+            body.extend_from_slice(&coordinate.to_be_bytes());
+        }
+        body.push(1);
+        client.send(30, &body).await;
+        client.command("tps").await;
+        client.chat_containing("TPS").await;
+    }
+    timeout(Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3");
+        let items = zerqon_inventory::ItemCatalog::load(&data_path).unwrap();
+        let blocks = zerqon_blocks::Catalog::embedded().unwrap();
+        let mut server = Server::start_in_mode(directory.path(), "creative");
+        let mut client = Client::join(&server.address, "Traveler").await;
+        assert_eq!(client.dimension, "minecraft:overworld");
+        let [x, y, z] = client.position.map(|value| value.floor() as i32);
+        let frame = [x + 2, y, z + 3];
+        let obsidian = blocks
+            .resolve("minecraft:obsidian", &BTreeMap::new())
+            .unwrap()
+            .0;
+        server.command(&format!(
+            "fill {} {} {} {} {} {} {obsidian}",
+            frame[0],
+            frame[1] - 1,
+            frame[2],
+            frame[0] + 3,
+            frame[1] + 3,
+            frame[2]
+        ));
+        server.command(&format!(
+            "fill {} {} {} {} {} {} air",
+            frame[0] + 1,
+            frame[1],
+            frame[2],
+            frame[0] + 2,
+            frame[1] + 2,
+            frame[2]
+        ));
+        let inside = [frame[0] + 1, frame[1], frame[2]];
+        until(&mut client, "frame", |c| {
+            c.block_updates.get(&inside) == Some(&0)
+                && c.block_updates.get(&[frame[0], frame[1] + 3, frame[2]])
+                    == Some(&(obsidian as i32))
+        })
+        .await;
+        let flint = items.item_id("minecraft:flint_and_steel").unwrap().0 as i32;
+        client.creative_stack(36, item_stack(flint, 1)).await;
+        client
+            .send(66, &place_body([inside[0], inside[1] - 1, inside[2]], 701))
+            .await;
+        until(&mut client, "portal blocks", |c| {
+            c.block_updates.get(&inside).is_some_and(|state| {
+                blocks
+                    .state(zerqon_blocks::StateId(*state as u32))
+                    .is_ok_and(|block| block.key() == "minecraft:nether_portal")
+            })
+        })
+        .await;
+        let here = client.position;
+        step(&mut client, here).await;
+        step(
+            &mut client,
+            [
+                f64::from(inside[0]) + 0.5,
+                f64::from(inside[1]),
+                f64::from(inside[2]) + 0.5,
+            ],
+        )
+        .await;
+        until(&mut client, "nether arrival", |c| {
+            c.dimension == "minecraft:the_nether"
+        })
+        .await;
+        until(&mut client, "nether position", |c| c.position[1] > 30.0).await;
+        let arrival = client.position;
+        let nether_block = arrival.map(|value| value.floor() as i32);
+        until(&mut client, "nether portal visible", |c| {
+            c.block_updates
+                .iter()
+                .any(|(position, _)| (position[1] - nether_block[1]).abs() <= 4)
+                || c.position == arrival
+        })
+        .await;
+        step(&mut client, [arrival[0], arrival[1], arrival[2] + 2.0]).await;
+        step(&mut client, arrival).await;
+        until(&mut client, "overworld return", |c| {
+            c.dimension == "minecraft:overworld"
+        })
+        .await;
+        let back = client.position;
+        assert!(
+            (back[0] - f64::from(inside[0])).abs() <= 3.0
+                && (back[2] - f64::from(inside[2])).abs() <= 3.0,
+            "return trip did not link to the original portal: {back:?}"
+        );
+        step(&mut client, [back[0], back[1], back[2] + 2.0]).await;
+        step(&mut client, back).await;
+        until(&mut client, "second nether trip", |c| {
+            c.dimension == "minecraft:the_nether"
+        })
+        .await;
+        let second = client.position;
+        assert!(
+            (second[0] - arrival[0]).abs() <= 2.0 && (second[2] - arrival[2]).abs() <= 2.0,
+            "second trip built a new portal: {arrival:?} vs {second:?}"
+        );
+        drop(client);
+        server.player_left("Traveler").await;
+        server.stop().await;
+        drop(server);
+        assert!(
+            directory
+                .path()
+                .join("worlds/world_nether/portals.json")
+                .is_file()
+        );
+        assert!(directory.path().join("worlds/world/portals.json").is_file());
+        let mut server = Server::start_in_mode(directory.path(), "creative");
+        server.command("op Traveler");
+        let mut client = Client::join(&server.address, "Traveler").await;
+        assert_eq!(client.dimension, "minecraft:the_nether");
+        let end_portal = blocks
+            .resolve("minecraft:end_portal", &BTreeMap::new())
+            .unwrap()
+            .0 as i32;
+        let here = client.position;
+        let gate = [
+            here[0].floor() as i32 + 2,
+            here[1].floor() as i32,
+            here[2].floor() as i32,
+        ];
+        client
+            .command(&format!(
+                "setblock {} {} {} {end_portal}",
+                gate[0], gate[1], gate[2]
+            ))
+            .await;
+        client.chat_containing("Block set").await;
+        until(&mut client, "end portal in nether", |c| {
+            c.block_updates.get(&gate) == Some(&end_portal)
+        })
+        .await;
+        step(&mut client, here).await;
+        step(
+            &mut client,
+            [
+                f64::from(gate[0]) + 0.5,
+                f64::from(gate[1]),
+                f64::from(gate[2]) + 0.5,
+            ],
+        )
+        .await;
+        until(&mut client, "end arrival", |c| {
+            c.dimension == "minecraft:the_end"
+        })
+        .await;
+        until(&mut client, "end platform", |c| {
+            (c.position[0] - 100.5).abs() < 0.01
+        })
+        .await;
+        assert_eq!(client.position[1], 49.0);
+        let exit = [101, 49, 0];
+        client
+            .command(&format!(
+                "setblock {} {} {} {end_portal}",
+                exit[0], exit[1], exit[2]
+            ))
+            .await;
+        until(&mut client, "exit portal", |c| {
+            c.block_updates.get(&exit) == Some(&end_portal)
+        })
+        .await;
+        let landing = client.position;
+        step(&mut client, landing).await;
+        step(&mut client, [101.5, 49.0, 0.5]).await;
+        until(&mut client, "overworld from end", |c| {
+            c.dimension == "minecraft:overworld"
+        })
+        .await;
+        drop(client);
+        server.stop().await;
+    })
+    .await
+    .expect("nether portal scenario timed out");
 }

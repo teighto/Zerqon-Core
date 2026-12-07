@@ -393,6 +393,30 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             failures.push(format!("item tick: {error}"));
         }
     }
+    for realm in &state.realms {
+        if *state.shutdown.borrow() {
+            break;
+        }
+        if let Some(tnt) = &realm.tnt
+            && let Err(error) = tnt.tick(tick).await
+        {
+            failures.push(format!("{} TNT tick: {error}", realm.world.dimension.key()));
+        }
+        if let Some(drops) = &realm.drops
+            && let Err(error) = async {
+                for (uuid, id, key) in drops.tick(tick).await? {
+                    state.pickup_item(uuid, id, key).await?;
+                }
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            }
+            .await
+        {
+            failures.push(format!(
+                "{} item tick: {error}",
+                realm.world.dimension.key()
+            ));
+        }
+    }
     if !*state.shutdown.borrow()
         && tick.is_multiple_of(5)
         && let Err(error) = state.tick_furnaces(tick).await
@@ -622,6 +646,19 @@ async fn shutdown_components(state: &State) -> Result<()> {
         && let Err(error) = drops.flush().await
     {
         failures.push(format!("item snapshot: {error}"));
+    }
+    for realm in &state.realms {
+        if let Err(error) = realm.world.check_health() {
+            failures.push(format!("{}: {error}", realm.world.dimension.key()));
+        }
+        if let Some(drops) = &realm.drops
+            && let Err(error) = drops.flush().await
+        {
+            failures.push(format!(
+                "{} item snapshot: {error}",
+                realm.world.dimension.key()
+            ));
+        }
     }
     match state.profiler.shutdown().await {
         Ok(messages) => {

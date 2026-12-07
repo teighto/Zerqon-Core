@@ -1,10 +1,11 @@
-use super::{CommandSource, State, daylight, mixed};
+use super::{CommandSource, State, World, daylight, mixed};
 use crate::{
     Result, game_mode::GameMode, java_plugins::JavaPluginResult, rust_plugins::RustPluginError,
 };
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use zerqon_plugin_api::native::{NativeCallbackContext, NativeSource};
 use zerqon_plugin_api::{Event, SenderKind};
+use zerqon_world::Dimension;
 
 pub struct Builtin {
     pub name: &'static str,
@@ -190,8 +191,8 @@ impl State {
             "gamemode" => self.gamemode_command(source, command, &args).await,
             "give" => self.give_command(command, &args).await,
             "summon" => self.summon_command(source, command, &args).await,
-            "setblock" => self.setblock_command(command, &args).await,
-            "fill" => self.fill_command(command, &args).await,
+            "setblock" => self.setblock_command(source, command, &args).await,
+            "fill" => self.fill_command(source, command, &args).await,
             "msg" | "tell" | "w" => self.message_command(source, &args),
             "me" => self.say_command(source, &args, true),
             "say" => self.say_command(source, &args, false),
@@ -350,10 +351,18 @@ impl State {
             self.source_player(source)?.position.xyz
         };
         let Some(kind) = kind else {
-            let tnt = self.tnt.as_ref().ok_or("TNT simulation unavailable")?;
+            let dimension = match source {
+                CommandSource::Console => Dimension::Overworld,
+                CommandSource::Player { uuid, .. } => self.dimension_of(uuid),
+            };
+            let tnt = self.tnt_in(dimension).ok_or("TNT simulation unavailable")?;
             let id = tnt.summon(position, 80).await?;
             return Ok(vec![format!("Summoned minecraft:tnt (entity {id})")]);
         };
+        if matches!(source, CommandSource::Player { uuid, .. } if self.dimension_of(uuid) != Dimension::Overworld)
+        {
+            return Ok(vec!["Mobs can only be summoned in the overworld".into()]);
+        }
         let mobs = self.mobs.as_ref().ok_or("mob simulation unavailable")?;
         let id = mobs.summon(kind, position).await?;
         Ok(vec![format!(
@@ -393,7 +402,20 @@ impl State {
             .0)
     }
 
-    async fn fill_command(&self, command: &Builtin, args: &[String]) -> Result<Vec<String>> {
+    fn source_world(&self, source: CommandSource<'_>) -> Result<&Arc<World>> {
+        let dimension = match source {
+            CommandSource::Console => Dimension::Overworld,
+            CommandSource::Player { uuid, .. } => self.dimension_of(uuid),
+        };
+        Ok(self.world_in(dimension).ok_or("world unavailable")?)
+    }
+
+    async fn fill_command(
+        &self,
+        source: CommandSource<'_>,
+        command: &Builtin,
+        args: &[String],
+    ) -> Result<Vec<String>> {
         let [x1, y1, z1, x2, y2, z2, block] = args else {
             return usage(command);
         };
@@ -418,22 +440,22 @@ impl State {
                 }
             }
         }
-        let world = self.world.as_ref().ok_or("world unavailable")?;
-        let changed = world.edit_blocks(edits).await?;
+        let changed = self.source_world(source)?.edit_blocks(edits).await?;
         Ok(vec![format!("Successfully filled {changed} block(s)")])
     }
 
-    async fn setblock_command(&self, command: &Builtin, args: &[String]) -> Result<Vec<String>> {
+    async fn setblock_command(
+        &self,
+        source: CommandSource<'_>,
+        command: &Builtin,
+        args: &[String],
+    ) -> Result<Vec<String>> {
         let [x, y, z, block] = args else {
             return usage(command);
         };
         let (x, y, z) = (x.parse::<i32>()?, y.parse::<i32>()?, z.parse::<i32>()?);
         let block = self.block_state(block)?;
-        self.world
-            .as_ref()
-            .ok_or("world unavailable")?
-            .set_block(x, y, z, block)
-            .await?;
+        self.source_world(source)?.set_block(x, y, z, block).await?;
         Ok(vec![format!("Block set at {x} {y} {z}")])
     }
 

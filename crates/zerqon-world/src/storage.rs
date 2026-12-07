@@ -47,6 +47,51 @@ impl WorldStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, WorldError> {
         Self::open_inner(root.as_ref(), false)
     }
+
+    /// Opens another dimension inside this store's database. Chunks and item entities
+    /// get their own tables; player records stay shared so edits commit atomically.
+    /// `root` only holds the dimension's lock and auxiliary files.
+    pub fn open_dimension(
+        &self,
+        dimension: crate::Dimension,
+        root: impl AsRef<Path>,
+    ) -> Result<Self, WorldError> {
+        let root = root.as_ref();
+        crate::metadata::reject_links(root)?;
+        let transactions = self
+            .transactions
+            .as_ref()
+            .ok_or_else(|| WorldError::Storage("transactions unavailable during import".into()))?
+            .view(dimension)?;
+        std::fs::create_dir_all(root)?;
+        crate::metadata::reject_links(&root.join("world.lock"))?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("world.lock"))?;
+        let mut lock = ExclusiveFileLock::new(lock);
+        lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => WorldError::Locked,
+            TryLockError::Error(error) => WorldError::Io(error),
+        })?;
+        Ok(Self {
+            root: root.to_owned(),
+            _lock: lock,
+            stripes: std::array::from_fn(|_| RwLock::new(())),
+            metadata: None,
+            transactions: Some(transactions),
+        })
+    }
+
+    /// Whether both handles commit into the same database.
+    pub fn same_database(&self, other: &Self) -> bool {
+        match (&self.transactions, &other.transactions) {
+            (Some(left), Some(right)) => left.same_database(right),
+            _ => std::ptr::eq(self, other),
+        }
+    }
     pub(crate) fn open_import(root: &Path) -> Result<Self, WorldError> {
         Self::open_inner(root, true)
     }

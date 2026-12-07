@@ -36,7 +36,13 @@ fn normal_palette_and_chunk_biomes_use_prepared_registry_ids() {
         })
         .expect("bounded terrain region crosses a biome boundary");
     let chunk = generator.generate(x, z);
-    let encoded = packets::chunk_with_generator(&chunk, &data, Some(generator)).unwrap();
+    let encoded = packets::chunk_in(
+        &chunk,
+        &data,
+        zerqon_world::Dimension::Overworld,
+        Some(&|x, z| generator.biome_at(x, z)),
+    )
+    .unwrap();
     let mut body = encoded.as_slice();
     assert_eq!(get_varint(&mut body).unwrap(), 46);
     assert_eq!(take(&mut body, 4).unwrap(), x.to_be_bytes());

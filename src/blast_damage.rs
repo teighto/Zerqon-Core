@@ -1,4 +1,4 @@
-use crate::{Result, mobs::Mobs, players::Players, runtime::World};
+use crate::{Result, mobs::Mobs, players::WorldPlayers, runtime::World};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -27,7 +27,7 @@ pub struct PreparedBlast {
 
 pub struct BlastDamage {
     world: Arc<World>,
-    players: Arc<Players>,
+    players: WorldPlayers,
     mobs: Option<Arc<Mobs>>,
     blocks: Arc<Catalog>,
     gameplay: Arc<RwLock<()>>,
@@ -36,7 +36,7 @@ pub struct BlastDamage {
 impl BlastDamage {
     pub fn new(
         world: Arc<World>,
-        players: Arc<Players>,
+        players: WorldPlayers,
         mobs: Option<Arc<Mobs>>,
         blocks: Arc<Catalog>,
         gameplay: Arc<RwLock<()>>,
@@ -106,7 +106,7 @@ impl BlastDamage {
             mobs.apply_blast(blast.center, Arc::clone(&view), blast.mobs)
                 .await?;
         }
-        let players = Arc::clone(&self.players);
+        let players = self.players.clone();
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
         self.world
             .execute(move || {
@@ -394,7 +394,11 @@ mod tests {
                     .unwrap();
             }
         }
-        let players = Players::new(2, 64.0, 0, Arc::new(EntityIds::default()));
+        let all = crate::players::Players::new(2, 64.0, 0, Arc::new(EntityIds::default()));
+        let players = crate::players::WorldPlayers::new(
+            Arc::clone(&all),
+            crate::players::Dimension::Overworld,
+        );
         let mut handles = Vec::new();
         let mut receivers = Vec::new();
         for (uuid, name, mode) in [
@@ -403,7 +407,7 @@ mod tests {
         ] {
             let (sender, receiver) = tokio::sync::mpsc::channel(32);
             let (disconnect, _) = tokio::sync::watch::channel(false);
-            let handle = players
+            let handle = all
                 .reserve(
                     Identity {
                         uuid,

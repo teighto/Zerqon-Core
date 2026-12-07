@@ -41,6 +41,7 @@ mod player_storage;
 mod player_store;
 mod players;
 mod plugin_services;
+mod portals;
 mod profiling;
 mod runtime;
 mod rust_plugins;

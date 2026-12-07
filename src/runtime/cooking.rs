@@ -23,16 +23,23 @@ impl Drop for Publication {
 }
 
 pub(super) async fn tick(state: &State, tick: u64) -> Result<()> {
+    for dimension in zerqon_world::Dimension::ALL {
+        tick_in(state, dimension, tick).await?;
+    }
+    Ok(())
+}
+
+async fn tick_in(state: &State, dimension: zerqon_world::Dimension, tick: u64) -> Result<()> {
     let (Some(world), Some(items), Some(inventories), Some(drops), Some(rules)) = (
-        &state.world,
+        state.world_in(dimension),
         &state.items,
         &state.inventories,
-        &state.drops,
+        state.drops_in(dimension),
         &state.blocks,
     ) else {
         return Ok(());
     };
-    let players = state.players.snapshots()?;
+    let players = state.players.snapshots_in(dimension)?;
     if players.is_empty() {
         return Ok(());
     }

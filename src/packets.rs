@@ -2,7 +2,7 @@ use crate::{game_data::GameData, game_mode::GameMode};
 use std::collections::HashMap;
 use uuid::Uuid;
 use zerqon_protocol::codec::{put_string, put_varint};
-use zerqon_world::{Chunk, SECTION_COUNT, SECTION_VOLUME, Section};
+use zerqon_world::{Chunk, Dimension, SECTION_VOLUME, Section};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PacketError {
@@ -25,25 +25,33 @@ pub fn configuration_brand(brand: &str) -> Vec<u8> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn login(
     entity_id: i32,
     max_players: i32,
     view_distance: i32,
     dimension_type: i32,
+    dimension: &str,
     game_mode: GameMode,
     previous: Option<GameMode>,
     online_mode: bool,
 ) -> Vec<u8> {
     let mut out = vec![50];
     out.extend_from_slice(&entity_id.to_be_bytes());
-    out.extend_from_slice(&[0, 1]);
-    put_string("minecraft:overworld", &mut out);
+    out.extend_from_slice(&[0, 3]);
+    for name in [
+        "minecraft:overworld",
+        "minecraft:the_nether",
+        "minecraft:the_end",
+    ] {
+        put_string(name, &mut out);
+    }
     for value in [max_players, view_distance, view_distance] {
         put_varint(value, &mut out);
     }
     out.extend_from_slice(&[0, 1, 0]);
     put_varint(dimension_type, &mut out);
-    put_string("minecraft:overworld", &mut out);
+    put_string(dimension, &mut out);
     out.extend_from_slice(&0_i64.to_be_bytes());
     put_varint(i32::from(game_mode), &mut out);
     put_varint(previous.map_or(0, |mode| i32::from(mode) + 1), &mut out);
@@ -159,20 +167,17 @@ pub fn bossbar_remove(id: Uuid) -> Vec<u8> {
     boss_packet(id, 1)
 }
 
-pub fn chunk(chunk: &Chunk, data: &GameData) -> Result<Vec<u8>, PacketError> {
-    chunk_with_generator(chunk, data, None)
-}
-
-pub fn chunk_with_generator(
+pub fn chunk_in(
     chunk: &Chunk,
     data: &GameData,
-    generator: Option<zerqon_world::NormalGenerator>,
+    dimension: Dimension,
+    biomes: Option<&dyn Fn(i64, i64) -> i32>,
 ) -> Result<Vec<u8>, PacketError> {
     let mut biome_data = Vec::new();
-    if let Some(generator) = generator {
+    if let Some(biome_at) = biomes {
         let mut palette = Vec::new();
         let indices: [u32; 16] = std::array::from_fn(|index| {
-            let biome = generator.biome_at(
+            let biome = biome_at(
                 i64::from(chunk.x) * 16 + (index % 4) as i64 * 4,
                 i64::from(chunk.z) * 16 + (index / 4) as i64 * 4,
             );
@@ -207,7 +212,9 @@ pub fn chunk_with_generator(
     }
     let mut section_data = Vec::with_capacity(8192);
     let mut heights = [0_u32; 256];
-    for (section_index, section) in chunk.sections().iter().enumerate() {
+    let first = dimension.first_section();
+    let count = dimension.section_count();
+    for (section_index, section) in chunk.sections()[first..first + count].iter().enumerate() {
         let mut non_air = 0_u16;
         let mut fluids = 0_u16;
         if let Some(state) = section.uniform_state() {
@@ -265,8 +272,22 @@ pub fn chunk_with_generator(
         put_varint(kind, &mut out);
         out.extend_from_slice(&[10, 0]);
     }
-    encode_skylight(&heights, &mut out);
+    if dimension.has_skylight() {
+        encode_skylight(&heights, count, &mut out);
+    } else {
+        encode_unlit(count, &mut out);
+    }
     Ok(out)
+}
+
+fn encode_unlit(sections: usize, out: &mut Vec<u8>) {
+    let all = (1_u64 << (sections + 2)) - 1;
+    bitset(0, out);
+    bitset(0, out);
+    bitset(all, out);
+    bitset(all, out);
+    put_varint(0, out);
+    put_varint(0, out);
 }
 
 fn encode_section(section: &Section, global_bits: u8, out: &mut Vec<u8>) {
@@ -330,7 +351,7 @@ fn bitset(value: u64, out: &mut Vec<u8>) {
     out.extend_from_slice(&value.to_le_bytes()[..length]);
 }
 
-fn encode_skylight(heights: &[u32; 256], out: &mut Vec<u8>) {
+fn encode_skylight(heights: &[u32; 256], sections: usize, out: &mut Vec<u8>) {
     let lowest = heights.iter().copied().min().unwrap_or(0) as i32;
     let highest = heights.iter().copied().max().unwrap_or(0) as i32;
     let mut sky_mask = 0_u64;
@@ -338,7 +359,7 @@ fn encode_skylight(heights: &[u32; 256], out: &mut Vec<u8>) {
     let mut count = 0;
     let mut layers = Vec::new();
     let mut layer = [0_u8; SECTION_VOLUME / 2];
-    for section in 0..SECTION_COUNT + 2 {
+    for section in 0..sections + 2 {
         let base = (section as i32 - 1) * 16;
         if base + 15 < lowest {
             empty_sky |= 1 << section;
@@ -367,7 +388,7 @@ fn encode_skylight(heights: &[u32; 256], out: &mut Vec<u8>) {
     bitset(sky_mask, out);
     bitset(0, out);
     bitset(empty_sky, out);
-    bitset((1 << (SECTION_COUNT + 2)) - 1, out);
+    bitset((1 << (sections + 2)) - 1, out);
     put_varint(count, out);
     out.extend_from_slice(&layers);
     out.push(0);
@@ -457,6 +478,7 @@ pub fn command_tree(commands: &[&str]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zerqon_world::SECTION_COUNT;
 
     fn reference_skylight(heights: &[u32; 256], out: &mut Vec<u8>) {
         let mut sky_mask = 0_u64;
@@ -506,7 +528,7 @@ mod tests {
         for heights in cases {
             let mut fast = Vec::new();
             let mut reference = Vec::new();
-            encode_skylight(&heights, &mut fast);
+            encode_skylight(&heights, SECTION_COUNT, &mut fast);
             reference_skylight(&heights, &mut reference);
             assert_eq!(fast, reference);
         }

@@ -1,6 +1,7 @@
 pub mod anvil;
 mod cache;
 mod chunk;
+mod dimensions;
 mod file_lock;
 pub mod metadata;
 mod normal;
@@ -12,6 +13,10 @@ mod workers;
 
 pub use cache::ChunkCache;
 pub use chunk::{Chunk, FlatPalette, MIN_Y, SECTION_COUNT, WORLD_HEIGHT};
+pub use dimensions::{
+    Dimension, END_SPAWN, EndGenerator, EndPalette, NETHER_CEILING, NETHER_LAVA_LEVEL,
+    NetherGenerator, NetherPalette,
+};
 pub use file_lock::ExclusiveFileLock;
 pub use metadata::{GenerationPolicy, SpawnPoint, WorldMetadata};
 pub use normal::{NORMAL_SEA_LEVEL, NormalGenerator, NormalPalette};

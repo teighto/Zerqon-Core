@@ -48,6 +48,7 @@ Before running managed Java, Zerqon checks the JRE files against the sizes and S
 | `level-name` | `world` | Main world directory inside `worlds/`; player data is stored in this world |
 | `level-type` | `normal` in newly created files | `normal` or `flat`; older files without this key retain `flat` |
 | `level-seed` | empty | Empty picks a random seed; numbers and text work like vanilla. An existing world keeps the seed it was created with |
+| `allow-nether` | `true` | Open `worlds/<level-name>_nether` and allow nether portals |
 | `white-list` | `false` | Allow only players from `whitelist.json` (operators always join); `/whitelist on|off` updates this key |
 | `enforce-whitelist` | `false` | Disconnect players who are not whitelisted when the list changes |
 | `op-permission-level` | `4` | Level 1–4 granted by `/op` |
@@ -93,6 +94,7 @@ This file uses TOML. Missing keys use defaults; unknown keys are errors.
 | `auto_download_runtime` | `true` | Download a private Java 25 runtime when needed; custom paths are never replaced |
 | `max_entities` | `128` | Maximum mobs, from 1 to 10,000 |
 | `spawn_mobs` | `true` | Natural passive mob spawning near players |
+| `allow_end` | `true` | Open `worlds/<level-name>_the_end` and allow end portals |
 | `update_check` | `true` | Check the public GitHub repository for a newer stable release |
 | `update_check_interval_hours` | `6` | 1–168 hours between successful update checks |
 
@@ -155,6 +157,7 @@ Creative is the default for new players. In Creative, ordinary blocks, logs, dry
 | `level-name` | `world` | Папка основного мира внутри `worlds/`; в нём же хранятся данные игроков |
 | `level-type` | `normal` в новых файлах | `normal` или `flat`; отсутствие ключа в старом конфиге сохраняет `flat` |
 | `level-seed` | пусто | Пусто — случайный сид; числа и текст как в ванилле. Существующий мир сохраняет свой сид |
+| `allow-nether` | `true` | Открывать `worlds/<level-name>_nether` и разрешать порталы в Незер |
 
 `normal` включает нативный Rust-генератор холмов, гор, океанов, рек, климатических биомов, пещер, руд и деревьев. Это первоначальный собственный генератор: совпадение seed не воспроизводит мир vanilla Minecraft. Тип генератора и seed уже созданного обычного мира менять нельзя. Для перехода с существующего плоского или импортированного мира выберите новый свободный `level-name`; прежний мир сохраняется без преобразования. Вместе с резервной копией мира сохраняйте `normal-generator.json` и `IMPORT_INCOMPLETE`: последний также защищает мир от генерации плоских чанков старой сборкой.
 

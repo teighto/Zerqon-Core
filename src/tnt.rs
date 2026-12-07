@@ -3,7 +3,7 @@ use crate::{
     blast_damage::BlastDamage,
     entity_packets,
     game_data::GameData,
-    players::{EntityIds, PacketBatch, PlayerSnapshot, Players},
+    players::{EntityIds, PacketBatch, PlayerSnapshot, WorldPlayers},
     runtime::{BulkEditConflict, World},
     tnt_packets,
     tnt_physics::{Body, Terrain},
@@ -73,7 +73,7 @@ struct Live {
 
 pub struct TntService {
     world: Arc<World>,
-    players: Arc<Players>,
+    players: WorldPlayers,
     data: Arc<GameData>,
     ids: Arc<EntityIds>,
     blocks: Arc<zerqon_blocks::Catalog>,
@@ -93,7 +93,7 @@ pub struct TntService {
 impl TntService {
     pub fn new(
         world: Arc<World>,
-        players: Arc<Players>,
+        players: WorldPlayers,
         data: Arc<GameData>,
         ids: Arc<EntityIds>,
         explosions_per_tick: usize,

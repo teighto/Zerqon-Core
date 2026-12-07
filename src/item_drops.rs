@@ -4,7 +4,7 @@ use crate::{
     entity_packets,
     game_data::GameData,
     item_physics::Terrain,
-    players::{EntityIds, Players},
+    players::{EntityIds, WorldPlayers},
     runtime::World,
 };
 use bytes::Bytes;
@@ -37,7 +37,7 @@ struct Live {
 }
 pub struct ItemDrops {
     world: Arc<World>,
-    players: Arc<Players>,
+    players: WorldPlayers,
     catalog: Arc<ItemCatalog>,
     blocks: Arc<zerqon_blocks::Catalog>,
     ids: Arc<EntityIds>,
@@ -62,7 +62,7 @@ pub(crate) struct DropLease {
 impl ItemDrops {
     pub async fn open(
         world: Arc<World>,
-        players: Arc<Players>,
+        players: WorldPlayers,
         data: Arc<GameData>,
         catalog: Arc<ItemCatalog>,
         blocks: Arc<zerqon_blocks::Catalog>,

@@ -7,6 +7,7 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
+pub use zerqon_world::Dimension;
 
 #[cfg(test)]
 mod tracking_review;
@@ -71,6 +72,7 @@ pub struct PlayerSnapshot {
     pub id: i32,
     pub name: String,
     pub position: Position,
+    pub dimension: Dimension,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +135,8 @@ impl EntityIds {
 }
 
 struct Player {
+    dimension: Dimension,
+    travel: Option<Dimension>,
     sleep: Option<[i32; 3]>,
     wake: watch::Sender<Option<Position>>,
     identity: Identity,
@@ -155,6 +159,7 @@ struct Player {
 }
 #[derive(Clone)]
 struct ReplicatedPlayer {
+    dimension: Dimension,
     sleep: Option<[i32; 3]>,
     id: i32,
     position: Position,
@@ -201,6 +206,7 @@ fn player_snapshot(player: &Player) -> PlayerSnapshot {
         id: player.id,
         name: player.identity.name.clone(),
         position: player.position,
+        dimension: player.dimension,
     }
 }
 
@@ -284,6 +290,7 @@ impl Players {
             pitch: player.position.pitch,
             health: player.health,
             hunger: player.hunger,
+            dimension: player.dimension,
         })
     }
     pub(crate) fn is_sneaking(&self, uuid: Uuid, id: i32) -> Result<bool, PlayerError> {
@@ -380,13 +387,16 @@ impl Players {
         }
         Ok(())
     }
-    pub(crate) fn combat_targets(&self) -> Result<Vec<zerqon_entities::PlayerTarget>, PlayerError> {
+    pub(crate) fn combat_targets_in(
+        &self,
+        dimension: Dimension,
+    ) -> Result<Vec<zerqon_entities::PlayerTarget>, PlayerError> {
         Ok(self
             .inner
             .lock()
             .map_err(|_| PlayerError::Unavailable)?
             .values()
-            .filter(|p| p.active && p.health > 0.0)
+            .filter(|p| p.active && p.health > 0.0 && p.dimension == dimension)
             .map(|p| zerqon_entities::PlayerTarget {
                 id: p.id,
                 position: p.position.xyz,
@@ -455,7 +465,12 @@ impl Players {
         }
         Ok(())
     }
-    pub fn teleport(&self, uuid: Uuid, position: Position) -> Result<bool, PlayerError> {
+    pub fn teleport_in(
+        &self,
+        uuid: Uuid,
+        dimension: Option<Dimension>,
+        position: Position,
+    ) -> Result<bool, PlayerError> {
         if !position.xyz.iter().all(|value| value.is_finite()) {
             return Err(PlayerError::Invalid);
         }
@@ -466,6 +481,7 @@ impl Players {
         else {
             return Ok(false);
         };
+        player.travel = dimension.filter(|dimension| *dimension != player.dimension);
         player.position = position;
         player.wake.send_replace(Some(position));
         self.tracking_dirty.store(true, Ordering::Relaxed);
@@ -537,12 +553,17 @@ impl Players {
             .is_some_and(|player| player.id == id && player.active && player.health > 0.0))
     }
 
-    pub(crate) fn blast_targets(&self, center: [f64; 3]) -> Result<Vec<(Uuid, i32)>, PlayerError> {
+    pub(crate) fn blast_targets_in(
+        &self,
+        dimension: Dimension,
+        center: [f64; 3],
+    ) -> Result<Vec<(Uuid, i32)>, PlayerError> {
         let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         Ok(inner
             .values()
             .filter(|player| {
                 player.active
+                    && player.dimension == dimension
                     && player.health > 0.0
                     && player.game_mode == GameMode::Survival
                     && crate::blast_damage::within_blast(center, player.position.xyz)
@@ -649,6 +670,7 @@ impl Players {
                 (
                     player.identity.uuid,
                     ReplicatedPlayer {
+                        dimension: player.dimension,
                         sleep: player.sleep,
                         id: player.id,
                         position: player.position,
@@ -711,12 +733,10 @@ impl Players {
                 let mut removed_profiles = Vec::new();
                 for (&uuid, old) in previous.iter() {
                     let next = current.get(&uuid).filter(|next| next.id == old.id);
-                    let was_visible =
-                        uuid != observer_uuid && self.visible(old.position, old_observer.position);
+                    let was_visible = uuid != observer_uuid && self.sees(old, old_observer);
                     if was_visible
                         && next.is_none_or(|next| {
-                            !self.visible(next.position, observer.position)
-                                || next.spawn_revision != old.spawn_revision
+                            !self.sees(next, observer) || next.spawn_revision != old.spawn_revision
                         })
                     {
                         removed_entities.push(old.id);
@@ -743,12 +763,11 @@ impl Players {
                 if player.latency != old.map_or(0, |old| old.latency) {
                     batch.push(encoded.latency.clone());
                 }
-                if uuid == observer_uuid || !self.visible(player.position, observer.position) {
+                if uuid == observer_uuid || !self.sees(player, observer) {
                     continue;
                 }
                 let was_visible = old.zip(old_observer).is_some_and(|(old, observer)| {
-                    old.spawn_revision == player.spawn_revision
-                        && self.visible(old.position, observer.position)
+                    old.spawn_revision == player.spawn_revision && self.sees(old, observer)
                 });
                 if !was_visible {
                     batch.extend(
@@ -777,6 +796,14 @@ impl Players {
         // observer has the same last-enqueued baseline, in its reliable FIFO.
         *previous = current;
         Ok(())
+    }
+    pub fn snapshots_in(&self, dimension: Dimension) -> Result<Vec<PlayerSnapshot>, PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner
+            .values()
+            .filter(|player| player.active && player.dimension == dimension)
+            .map(player_snapshot)
+            .collect())
     }
     pub fn snapshots(&self) -> Result<Vec<PlayerSnapshot>, PlayerError> {
         let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
@@ -899,6 +926,8 @@ impl Players {
         inner.insert(
             uuid,
             Player {
+                dimension: Dimension::Overworld,
+                travel: None,
                 sleep: None,
                 wake: watch::channel(None).0,
                 identity,
@@ -972,12 +1001,48 @@ impl Players {
         }
         Ok(true)
     }
+    pub fn broadcast_in(&self, dimension: Dimension, packet: Bytes) -> Result<(), PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        for player in inner
+            .values()
+            .filter(|player| player.active && player.dimension == dimension)
+        {
+            enqueue(player, vec![packet.clone()]);
+        }
+        Ok(())
+    }
+    pub fn dimension_of(&self, uuid: Uuid) -> Result<Option<Dimension>, PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner.get(&uuid).map(|player| player.dimension))
+    }
+    pub fn change_dimension(
+        &self,
+        uuid: Uuid,
+        id: i32,
+        dimension: Dimension,
+        position: Position,
+    ) -> Result<bool, PlayerError> {
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let Some(player) = inner.get_mut(&uuid).filter(|player| player.id == id) else {
+            return Ok(false);
+        };
+        player.dimension = dimension;
+        player.travel = None;
+        player.position = position;
+        player.sleep = None;
+        player.spawn_revision = player.spawn_revision.wrapping_add(1);
+        self.tracking_dirty.store(true, Ordering::Relaxed);
+        Ok(true)
+    }
     pub fn broadcast(&self, packet: Bytes) -> Result<(), PlayerError> {
         let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         for player in inner.values().filter(|player| player.active) {
             enqueue(player, vec![packet.clone()]);
         }
         Ok(())
+    }
+    fn sees(&self, left: &ReplicatedPlayer, right: &ReplicatedPlayer) -> bool {
+        left.dimension == right.dimension && self.visible(left.position, right.position)
     }
     fn visible(&self, left: Position, right: Position) -> bool {
         (left.xyz[0] - right.xyz[0]).abs() <= self.radius
@@ -1119,6 +1184,30 @@ impl PlayerHandle {
         }
         player.active = true;
         self.players.tracking_dirty.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+    pub fn take_travel(&self) -> Result<Option<Dimension>, PlayerError> {
+        let mut inner = self
+            .players
+            .inner
+            .lock()
+            .map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner
+            .get_mut(&self.uuid)
+            .filter(|player| player.id == self.id)
+            .and_then(|player| player.travel.take()))
+    }
+    pub fn set_dimension(&self, dimension: Dimension) -> Result<(), PlayerError> {
+        let mut inner = self
+            .players
+            .inner
+            .lock()
+            .map_err(|_| PlayerError::Unavailable)?;
+        let player = inner
+            .get_mut(&self.uuid)
+            .filter(|player| player.id == self.id)
+            .ok_or(PlayerError::Unavailable)?;
+        player.dimension = dimension;
         Ok(())
     }
     pub fn move_to(&self, position: Position) -> Result<(), PlayerError> {
@@ -2001,5 +2090,37 @@ mod tests {
                 Err(PlayerError::Invalid)
             );
         }
+    }
+}
+
+/// A dimension-scoped view: position queries and broadcasts only reach players inside it.
+#[derive(Clone)]
+pub struct WorldPlayers {
+    players: Arc<Players>,
+    dimension: Dimension,
+}
+
+impl WorldPlayers {
+    pub fn new(players: Arc<Players>, dimension: Dimension) -> Self {
+        Self { players, dimension }
+    }
+    pub fn snapshots(&self) -> Result<Vec<PlayerSnapshot>, PlayerError> {
+        self.players.snapshots_in(self.dimension)
+    }
+    pub fn broadcast(&self, packet: Bytes) -> Result<(), PlayerError> {
+        self.players.broadcast_in(self.dimension, packet)
+    }
+    pub(crate) fn blast_targets(&self, center: [f64; 3]) -> Result<Vec<(Uuid, i32)>, PlayerError> {
+        self.players.blast_targets_in(self.dimension, center)
+    }
+    pub(crate) fn combat_targets(&self) -> Result<Vec<zerqon_entities::PlayerTarget>, PlayerError> {
+        self.players.combat_targets_in(self.dimension)
+    }
+}
+
+impl std::ops::Deref for WorldPlayers {
+    type Target = Players;
+    fn deref(&self) -> &Players {
+        &self.players
     }
 }

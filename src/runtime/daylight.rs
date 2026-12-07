@@ -261,11 +261,16 @@ impl World {
         Ok(self.day()?.dark())
     }
     pub(crate) fn rain_at(&self, x: i32, z: i32) -> Result<bool> {
-        Ok(self.day()?.clock.weather.raining
-            && self.generator.zip(self.data.normal).is_none_or(|(g, p)| {
-                let biome = g.biome_at(i64::from(x), i64::from(z));
-                biome != p.desert
-            }))
+        Ok(self.dimension == zerqon_world::Dimension::Overworld
+            && self.day()?.clock.weather.raining
+            && self
+                .generator
+                .normal()
+                .zip(self.data.normal)
+                .is_none_or(|(g, p)| {
+                    let biome = g.biome_at(i64::from(x), i64::from(z));
+                    biome != p.desert
+                }))
     }
     pub(crate) fn weather_packets(&self) -> Result<[Vec<u8>; 3]> {
         Ok(self.day()?.clock.weather.packets())

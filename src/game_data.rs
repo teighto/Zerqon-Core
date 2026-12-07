@@ -7,7 +7,7 @@ use std::{
 use serde::Deserialize;
 use zerqon_protocol::codec::{put_string, put_varint};
 
-use zerqon_world::{FlatPalette, NormalPalette};
+use zerqon_world::{EndPalette, FlatPalette, NetherPalette, NormalPalette};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DataError {
@@ -79,8 +79,10 @@ impl BlockResolver {
 pub struct GameData {
     pub flat: FlatPalette,
     pub normal: Option<NormalPalette>,
+    pub nether: Option<NetherPalette>,
+    pub end: Option<EndPalette>,
     pub plains_biome: i32,
-    pub overworld_dimension: i32,
+    pub dimension_types: [i32; 3],
     pub overworld_clock: Option<i32>,
     pub block_bits: u8,
     pub max_block_state: u32,
@@ -257,8 +259,18 @@ impl GameData {
             "minecraft:dimension_type",
             "minecraft:overworld",
         )?;
+        let dimension_types = [
+            "minecraft:overworld",
+            "minecraft:the_nether",
+            "minecraft:the_end",
+        ]
+        .map(|name| {
+            registry_id(&registry_data.registries, "minecraft:dimension_type", name)
+                .unwrap_or(overworld_dimension)
+        });
         let configuration = configuration_packets(&registry_data.registries, &tags.registries)?;
         let normal = normal_palette(&blocks, &registry_data.registries, flat)?;
+        let (nether, end) = dimension_palettes(&blocks, &registry_data.registries, flat);
         let block_defaults = blocks
             .keys()
             .map(|name| Ok((name.clone(), default(name)?)))
@@ -270,8 +282,10 @@ impl GameData {
             container_types,
             flat,
             normal,
+            nether,
+            end,
             plains_biome,
-            overworld_dimension,
+            dimension_types,
             overworld_clock: registry_data
                 .registries
                 .iter()
@@ -427,6 +441,73 @@ fn normal_palette(
         river: biome("minecraft:river")?,
         mountains: biome("minecraft:jagged_peaks")?,
     }))
+}
+
+fn dimension_palettes(
+    blocks: &BTreeMap<String, Block>,
+    registries: &[Registry],
+    flat: FlatPalette,
+) -> (Option<NetherPalette>, Option<EndPalette>) {
+    let state = |name: &str| {
+        blocks
+            .get(&format!("minecraft:{name}"))
+            .and_then(|block| block.states.iter().find(|state| state.default))
+            .map(|state| state.id)
+    };
+    let biome = |name: &str| {
+        registry_id(
+            registries,
+            "minecraft:worldgen/biome",
+            &format!("minecraft:{name}"),
+        )
+        .ok()
+    };
+    let nether = (|| {
+        Some(NetherPalette {
+            air: flat.air,
+            bedrock: flat.bedrock,
+            netherrack: state("netherrack")?,
+            lava: state("lava")?,
+            soul_sand: state("soul_sand")?,
+            soul_soil: state("soul_soil")?,
+            gravel: state("gravel")?,
+            glowstone: state("glowstone")?,
+            magma: state("magma_block")?,
+            quartz_ore: state("nether_quartz_ore")?,
+            gold_ore: state("nether_gold_ore")?,
+            ancient_debris: state("ancient_debris")?,
+            basalt: state("basalt")?,
+            blackstone: state("blackstone")?,
+            crimson_nylium: state("crimson_nylium")?,
+            warped_nylium: state("warped_nylium")?,
+            crimson_stem: state("crimson_stem")?,
+            warped_stem: state("warped_stem")?,
+            nether_wart_block: state("nether_wart_block")?,
+            warped_wart_block: state("warped_wart_block")?,
+            shroomlight: state("shroomlight")?,
+            crimson_roots: state("crimson_roots")?,
+            warped_roots: state("warped_roots")?,
+            crimson_fungus: state("crimson_fungus")?,
+            warped_fungus: state("warped_fungus")?,
+            nether_wastes: biome("nether_wastes")?,
+            soul_sand_valley: biome("soul_sand_valley")?,
+            crimson_forest: biome("crimson_forest")?,
+            warped_forest: biome("warped_forest")?,
+            basalt_deltas: biome("basalt_deltas")?,
+        })
+    })();
+    let end = (|| {
+        Some(EndPalette {
+            air: flat.air,
+            bedrock: flat.bedrock,
+            end_stone: state("end_stone")?,
+            obsidian: state("obsidian")?,
+            end_portal: state("end_portal")?,
+            the_end: biome("the_end")?,
+            end_highlands: biome("end_highlands")?,
+        })
+    })();
+    (nether, end)
 }
 
 #[derive(Deserialize)]

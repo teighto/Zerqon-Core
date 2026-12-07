@@ -29,7 +29,8 @@ use zerqon_plugins::Limits;
 #[cfg(test)]
 use zerqon_plugins::PluginManager;
 use zerqon_world::{
-    Chunk, ChunkCache, ChunkWorkers, GenerationPolicy, NormalGenerator, SpawnPoint, WorldStore,
+    Chunk, ChunkCache, ChunkWorkers, Dimension, EndGenerator, GenerationPolicy, NetherGenerator,
+    NormalGenerator, SpawnPoint, WorldStore,
 };
 
 mod admin;
@@ -137,6 +138,7 @@ pub struct State {
     pub gameplay: Arc<RwLock<()>>,
     pub data: Option<Arc<GameData>>,
     pub world: Option<Arc<World>>,
+    pub realms: Vec<Realm>,
     pub items: Option<Arc<ItemCatalog>>,
     pub blocks: Option<Arc<zerqon_blocks::Catalog>>,
     pub inventories: Option<Arc<InventoryService>>,
@@ -163,6 +165,49 @@ pub struct State {
     pub shutdown: watch::Sender<bool>,
     pub java: java_host::JavaHost,
     pub updates: Option<watch::Receiver<Option<crate::updates::UpdateAvailable>>>,
+}
+
+pub struct Realm {
+    pub world: Arc<World>,
+    pub drops: Option<Arc<crate::item_drops::ItemDrops>>,
+    pub tnt: Option<Arc<crate::tnt::TntService>>,
+}
+
+impl State {
+    pub fn world_in(&self, dimension: Dimension) -> Option<&Arc<World>> {
+        if dimension == Dimension::Overworld {
+            return self.world.as_ref();
+        }
+        self.realms
+            .iter()
+            .find(|realm| realm.world.dimension == dimension)
+            .map(|realm| &realm.world)
+    }
+    pub fn drops_in(&self, dimension: Dimension) -> Option<&Arc<crate::item_drops::ItemDrops>> {
+        if dimension == Dimension::Overworld {
+            return self.drops.as_ref();
+        }
+        self.realms
+            .iter()
+            .find(|realm| realm.world.dimension == dimension)
+            .and_then(|realm| realm.drops.as_ref())
+    }
+    pub fn tnt_in(&self, dimension: Dimension) -> Option<&Arc<crate::tnt::TntService>> {
+        if dimension == Dimension::Overworld {
+            return self.tnt.as_ref();
+        }
+        self.realms
+            .iter()
+            .find(|realm| realm.world.dimension == dimension)
+            .and_then(|realm| realm.tnt.as_ref())
+    }
+    pub fn dimension_of(&self, uuid: Uuid) -> Dimension {
+        self.players
+            .dimension_of(uuid)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Default)]
@@ -258,6 +303,51 @@ impl State {
         )
         .await
     }
+    async fn explode_bed(
+        &self,
+        world: &World,
+        dimension: Dimension,
+        position: [i32; 3],
+        block: zerqon_blocks::State<'_>,
+    ) -> Result<()> {
+        let facing = match block.property("facing") {
+            Some("north") => [0, -1],
+            Some("south") => [0, 1],
+            Some("west") => [-1, 0],
+            _ => [1, 0],
+        };
+        let sign = if block.property("part") == Some("head") {
+            -1
+        } else {
+            1
+        };
+        let other = [
+            position[0] + facing[0] * sign,
+            position[1],
+            position[2] + facing[1] * sign,
+        ];
+        let air = self.data.as_ref().ok_or("game data unavailable")?.flat.air;
+        world
+            .edit_blocks(vec![(position, air), (other, air)])
+            .await?;
+        if let Some(tnt) = self.tnt_in(dimension) {
+            tnt.summon(
+                [
+                    f64::from(position[0]) + 0.5,
+                    f64::from(position[1]) + 0.5,
+                    f64::from(position[2]) + 0.5,
+                ],
+                1,
+            )
+            .await?;
+        }
+        tracing::debug!(
+            ?position,
+            dimension = dimension.key(),
+            "Bed exploded outside the overworld"
+        );
+        Ok(())
+    }
     pub async fn pickup_item(&self, uuid: Uuid, id: i32, key: zerqon_world::DropKey) -> Result<()> {
         mixed::edit_item(self, uuid, id, None, mixed::ItemAction::Pickup(key)).await
     }
@@ -274,12 +364,16 @@ impl State {
                 .held_stack(zerqon_inventory::Hand::Main)?
                 .is_some()
                 || inventory.held_stack(zerqon_inventory::Hand::Off)?.is_some();
+            let dimension = self.dimension_of(uuid);
             if !(secondary && holding)
-                && let (Some(world), Some(rules)) = (&self.world, &self.blocks)
+                && let (Some(world), Some(rules)) = (self.world_in(dimension), &self.blocks)
             {
                 let position = [request.block.x, request.block.y, request.block.z];
                 let values = world.read_blocks(vec![position]).await?;
                 let block = rules.state(zerqon_blocks::StateId(values[0]))?;
+                if block.key().ends_with("_bed") && dimension != Dimension::Overworld {
+                    return self.explode_bed(world, dimension, position, block).await;
+                }
                 if block.key().ends_with("_bed") {
                     return mixed::edit_item(
                         self,
@@ -471,14 +565,17 @@ impl State {
                 startup_work(lifecycle, stop, "open world", move || {
                     let seed = crate::world_generation::prepare(&path, normal, configured)?;
                     tracing::info!(level = %level_name, generator = level_type, seed = seed as i64, "Opening world");
-                    let generator = palette.map(|palette| NormalGenerator::new(seed, palette));
+                    let generator = palette.map_or(Generator::Flat, |palette| {
+                        Generator::Normal(NormalGenerator::new(seed, palette))
+                    });
                     World::new(
                         seed,
-                        &path,
+                        Dimension::Overworld,
+                        WorldStore::open(&path)?,
                         &settings,
                         data,
                         gameplay,
-                        players,
+                        crate::players::WorldPlayers::new(players, Dimension::Overworld),
                         shutdown,
                         world_lifecycle,
                         generator,
@@ -530,7 +627,7 @@ impl State {
                         visibility_radius: f64::from(properties.view_distance) * 16.0,
                     },
                     Arc::clone(world),
-                    Arc::clone(&players),
+                    world.players.clone(),
                     Arc::clone(data),
                     Arc::clone(blocks),
                     Arc::clone(&entity_ids),
@@ -547,7 +644,7 @@ impl State {
                 Some(
                     crate::item_drops::ItemDrops::open(
                         Arc::clone(world),
-                        Arc::clone(&players),
+                        world.players.clone(),
                         Arc::clone(data),
                         Arc::clone(items),
                         Arc::clone(blocks),
@@ -568,16 +665,16 @@ impl State {
                 let blocks = blocks.as_ref().ok_or("block catalog unavailable")?;
                 let damage = Arc::new(crate::blast_damage::BlastDamage::new(
                     Arc::clone(world),
-                    Arc::clone(&players),
+                    world.players.clone(),
                     mobs.clone(),
                     Arc::clone(blocks),
                     Arc::clone(&gameplay),
                 ));
                 Some(Arc::new(crate::tnt::TntService::new(
                     Arc::clone(world),
-                    Arc::clone(&players),
+                    world.players.clone(),
                     Arc::clone(data),
-                    entity_ids,
+                    Arc::clone(&entity_ids),
                     settings.tnt_explosions_per_tick,
                     Arc::clone(blocks),
                     damage,
@@ -585,6 +682,104 @@ impl State {
             }
             _ => None,
         };
+        let mut realms = Vec::new();
+        if let (Some(overworld), Some(data), Some(items), Some(blocks)) =
+            (&world, &data, &items, &blocks)
+            && !status_only
+        {
+            for dimension in [Dimension::Nether, Dimension::End] {
+                let enabled = match dimension {
+                    Dimension::Nether => properties.allow_nether,
+                    _ => settings.allow_end,
+                };
+                let generator = match dimension {
+                    Dimension::Nether => data.nether.map(|palette| {
+                        Generator::Nether(NetherGenerator::new(overworld.seed, palette))
+                    }),
+                    _ => data
+                        .end
+                        .map(|palette| Generator::End(EndGenerator::new(overworld.seed, palette))),
+                };
+                let Some(generator) = generator.filter(|_| enabled) else {
+                    continue;
+                };
+                let path = settings.world_path(
+                    directory,
+                    &format!("{}{}", properties.level_name, dimension.folder_suffix()),
+                );
+                let seed = overworld.seed;
+                let base = Arc::clone(&overworld.store);
+                let world_settings = settings.clone();
+                let world_data = Arc::clone(data);
+                let world_gameplay = Arc::clone(&gameplay);
+                let view = crate::players::WorldPlayers::new(Arc::clone(&players), dimension);
+                let world_shutdown = shutdown.clone();
+                let world_lifecycle = lifecycle.clone();
+                let realm_world = Arc::new(
+                    startup_work(lifecycle, stop, "open dimension", move || {
+                        World::new(
+                            seed,
+                            dimension,
+                            base.open_dimension(dimension, &path)?,
+                            &world_settings,
+                            world_data,
+                            world_gameplay,
+                            view,
+                            world_shutdown,
+                            world_lifecycle,
+                            generator,
+                        )
+                    })
+                    .await?,
+                );
+                let drops = if data.entity_type("minecraft:item").is_some() {
+                    Some(
+                        crate::item_drops::ItemDrops::open(
+                            Arc::clone(&realm_world),
+                            realm_world.players.clone(),
+                            Arc::clone(data),
+                            Arc::clone(items),
+                            Arc::clone(blocks),
+                            Arc::clone(&entity_ids),
+                            crate::item_drops::ItemConfig {
+                                maximum: settings.max_item_entities,
+                                memory: settings.item_memory_mib * 1024 * 1024,
+                                stop: stop.clone(),
+                            },
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                let tnt = if data.default_block_state("minecraft:tnt").is_some() {
+                    let damage = Arc::new(crate::blast_damage::BlastDamage::new(
+                        Arc::clone(&realm_world),
+                        realm_world.players.clone(),
+                        None,
+                        Arc::clone(blocks),
+                        Arc::clone(&gameplay),
+                    ));
+                    Some(Arc::new(crate::tnt::TntService::new(
+                        Arc::clone(&realm_world),
+                        realm_world.players.clone(),
+                        Arc::clone(data),
+                        Arc::clone(&entity_ids),
+                        settings.tnt_explosions_per_tick,
+                        Arc::clone(blocks),
+                        damage,
+                    )?))
+                } else {
+                    None
+                };
+                tracing::info!(dimension = dimension.key(), "Opened dimension");
+                realms.push(Realm {
+                    world: realm_world,
+                    drops,
+                    tnt,
+                });
+            }
+        }
         let tick = Arc::new(AtomicU64::new(0));
         let worlds: Arc<[crate::plugin_services::NativeWorld]> = world
             .as_ref()
@@ -723,6 +918,7 @@ impl State {
             slots: Arc::new(Semaphore::new(properties.max_players)),
             tnt,
             drops,
+            realms,
             packet_budget,
             properties,
             settings,
@@ -1297,11 +1493,13 @@ impl Drop for PreparedChunkCompletion {
 
 pub struct World {
     pub(crate) seed: u64,
+    pub(crate) portals: crate::portals::PortalIndex,
     daylight: Mutex<daylight::Daylight>,
     cooking_epoch: u64,
-    generator: Option<NormalGenerator>,
+    pub(crate) dimension: Dimension,
+    generator: Generator,
     generated_spawn: [i32; 3],
-    players: Arc<Players>,
+    pub(crate) players: crate::players::WorldPlayers,
     shutdown: watch::Sender<bool>,
     failed: Arc<AtomicBool>,
     gameplay: Arc<RwLock<()>>,
@@ -1435,16 +1633,19 @@ impl World {
     #[expect(clippy::too_many_arguments)]
     fn new(
         seed: u64,
-        path: &Path,
+        dimension: Dimension,
+        store: WorldStore,
         settings: &Settings,
         data: Arc<GameData>,
         gameplay: Arc<RwLock<()>>,
-        players: Arc<Players>,
+        players: crate::players::WorldPlayers,
         shutdown: watch::Sender<bool>,
         lifecycle: crate::lifecycle::Lifecycle,
-        generator: Option<NormalGenerator>,
+        generator: Generator,
     ) -> Result<Self> {
-        let store = Arc::new(WorldStore::open(path)?);
+        let path = store.root().to_owned();
+        let path = path.as_path();
+        let store = Arc::new(store);
         let failed = Arc::new(AtomicBool::new(false));
         if settings.world_sync_interval_ms > 0 {
             store.set_deferred_sync(true);
@@ -1469,11 +1670,12 @@ impl World {
         }
         Ok(Self {
             seed,
+            portals: crate::portals::PortalIndex::open(path),
             cooking_epoch: Uuid::new_v4().as_u128() as u64,
             daylight,
+            dimension,
             generator,
-            generated_spawn: generator
-                .map_or([0, 64, 0], |generator| normal_spawn(generator, &data)),
+            generated_spawn: generator.spawn(&data),
             players,
             shutdown,
             failed,
@@ -1568,6 +1770,7 @@ impl World {
                     let stripes = Arc::clone(&world.stripes);
                     let failed = Arc::clone(&world.failed);
                     let generator = world.generator;
+                    let dimension = world.dimension;
                     let ticket = world.workers.try_submit(move || {
                         snapshot.mark();
                         let _guard = stripes[stripe(x, z)].lock().map_err(|_| {
@@ -1594,11 +1797,7 @@ impl World {
                                 .insert(Arc::clone(&chunk));
                             chunk
                         };
-                        let packet = if generator.is_some() {
-                            crate::packets::chunk_with_generator(&chunk, &data, generator)
-                        } else {
-                            crate::packets::chunk(&chunk, &data)
-                        };
+                        let packet = generator.encode(&chunk, &data, dimension);
                         packet.map_err(|_| zerqon_world::WorldError::Corrupt("unknown block state"))
                     })?;
                     let result = ticket.wait();
@@ -1645,7 +1844,7 @@ impl World {
         {
             return Err("invalid block position or state".into());
         }
-        let players = Arc::clone(&self.players);
+        let players = self.players.clone();
         let shutdown = self.shutdown.clone();
         let failed = Arc::clone(&self.failed);
         let permit = Arc::clone(&self.inflight).acquire_owned().await?;
@@ -1742,11 +1941,72 @@ impl World {
     }
 }
 
-fn generate_chunk(x: i32, z: i32, data: &GameData, generator: Option<NormalGenerator>) -> Chunk {
-    generator.map_or_else(
-        || Chunk::flat(x, z, data.flat),
-        |generator| generator.generate(x, z),
-    )
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Generator {
+    Flat,
+    Normal(NormalGenerator),
+    Nether(NetherGenerator),
+    End(EndGenerator),
+}
+
+impl Generator {
+    fn generate(self, x: i32, z: i32, data: &GameData) -> Chunk {
+        match self {
+            Self::Flat => Chunk::flat(x, z, data.flat),
+            Self::Normal(generator) => generator.generate(x, z),
+            Self::Nether(generator) => generator.generate(x, z),
+            Self::End(generator) => generator.generate(x, z),
+        }
+    }
+    fn persistent(self) -> bool {
+        !matches!(self, Self::Flat)
+    }
+    pub(crate) fn normal(self) -> Option<NormalGenerator> {
+        match self {
+            Self::Normal(generator) => Some(generator),
+            _ => None,
+        }
+    }
+    fn encode(
+        self,
+        chunk: &Chunk,
+        data: &GameData,
+        dimension: Dimension,
+    ) -> std::result::Result<Vec<u8>, crate::packets::PacketError> {
+        match self {
+            Self::Flat => crate::packets::chunk_in(chunk, data, dimension, None),
+            Self::Normal(generator) => crate::packets::chunk_in(
+                chunk,
+                data,
+                dimension,
+                Some(&|x, z| generator.biome_at(x, z)),
+            ),
+            Self::Nether(generator) => crate::packets::chunk_in(
+                chunk,
+                data,
+                dimension,
+                Some(&|x, z| generator.biome_at(x, z)),
+            ),
+            Self::End(generator) => crate::packets::chunk_in(
+                chunk,
+                data,
+                dimension,
+                Some(&|x, z| generator.biome_at(x, z)),
+            ),
+        }
+    }
+    fn spawn(self, data: &GameData) -> [i32; 3] {
+        match self {
+            Self::Flat => [0, 64, 0],
+            Self::Normal(generator) => normal_spawn(generator, data),
+            Self::Nether(generator) => [0, generator.floor_at(0, 0).unwrap_or(64), 0],
+            Self::End(_) => zerqon_world::END_SPAWN,
+        }
+    }
+}
+
+fn generate_chunk(x: i32, z: i32, data: &GameData, generator: Generator) -> Chunk {
+    generator.generate(x, z, data)
 }
 
 fn load_or_generate(
@@ -1754,14 +2014,14 @@ fn load_or_generate(
     x: i32,
     z: i32,
     data: &GameData,
-    generator: Option<NormalGenerator>,
+    generator: Generator,
 ) -> std::result::Result<Chunk, zerqon_world::WorldError> {
     if let Some(chunk) = store.load(x, z)? {
         return Ok(chunk);
     }
     let chunk = generate_chunk(x, z, data, generator);
     validate_chunk(&chunk, data)?;
-    if generator.is_some() {
+    if generator.persistent() {
         store.save(&chunk)?;
     }
     Ok(chunk)

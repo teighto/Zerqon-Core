@@ -128,6 +128,7 @@ fn play_state(epoch: u64) -> PlayState {
         chat: crate::chat::SpamGuard::new(std::time::Instant::now()),
         last_action: tokio::time::Instant::now(),
         motion: crate::movement::MovementGuard::default(),
+        portal: super::PortalTimer::default(),
     }
 }
 

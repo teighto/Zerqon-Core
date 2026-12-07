@@ -433,21 +433,31 @@ impl State {
             _ => return usage(),
         };
         let current = subject.position;
-        let position = match destination {
-            Ok([x, y, z]) => Position {
-                xyz: [
-                    coordinate(x, current.xyz[0])?,
-                    coordinate(y, current.xyz[1])?,
-                    coordinate(z, current.xyz[2])?,
-                ],
-                ..current
-            },
-            Err(target) => self.online_player(target)?.position,
+        let (dimension, position) = match destination {
+            Ok([x, y, z]) => (
+                subject.dimension,
+                Position {
+                    xyz: [
+                        coordinate(x, current.xyz[0])?,
+                        coordinate(y, current.xyz[1])?,
+                        coordinate(z, current.xyz[2])?,
+                    ],
+                    ..current
+                },
+            ),
+            Err(target) => {
+                let target = self.online_player(target)?;
+                (target.dimension, target.position)
+            }
         };
         if !world_view::valid_position(position) || !(-2048.0..=2048.0).contains(&position.xyz[1]) {
             return Ok(vec!["Destination is outside the world".into()]);
         }
-        if !self.players.teleport(subject.uuid, position)? {
+        if self.world_in(dimension).is_none()
+            || !self
+                .players
+                .teleport_in(subject.uuid, Some(dimension), position)?
+        {
             return Ok(vec![format!(
                 "{} cannot be teleported right now",
                 subject.name

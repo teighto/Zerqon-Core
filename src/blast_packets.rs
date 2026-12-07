@@ -14,13 +14,14 @@ pub(crate) fn combat_kill(entity_id: i32, message: &str) -> Vec<u8> {
 
 pub fn respawn(
     dimension_type: i32,
+    dimension: &str,
     mode: GameMode,
     previous: Option<GameMode>,
     flat: bool,
 ) -> Vec<u8> {
     let mut packet = vec![84];
     put_varint(dimension_type, &mut packet);
-    put_string("minecraft:overworld", &mut packet);
+    put_string(dimension, &mut packet);
     packet.extend_from_slice(&0i64.to_be_bytes());
     put_varint(i32::from(mode), &mut packet);
     put_varint(
@@ -38,7 +39,8 @@ mod tests {
     #[test]
     fn death_and_respawn_match_original_26_3_codec() {
         assert_eq!(combat_kill(300, "TNT"), [69, 172, 2, 8, 0, 3, 84, 78, 84]);
-        let encoded: String = respawn(0, GameMode::Survival, None, false)[1..]
+        let encoded: String = respawn(0, "minecraft:overworld", GameMode::Survival, None, false)
+            [1..]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();

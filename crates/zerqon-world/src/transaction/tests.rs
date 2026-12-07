@@ -151,13 +151,14 @@ fn reset(disk: &Disk) {
 }
 fn store(db: Database) -> Transactions {
     Transactions {
-        db,
+        db: Arc::new(db),
         world_uuid: Uuid::new_v4(),
         token_owner: Uuid::new_v4(),
         policy: GenerationPolicy::NativeFlat,
-        failed: AtomicBool::new(false),
-        deferred: AtomicBool::new(false),
-        dirty: AtomicBool::new(false),
+        failed: Arc::new(AtomicBool::new(false)),
+        deferred: Arc::new(AtomicBool::new(false)),
+        dirty: Arc::new(AtomicBool::new(false)),
+        tables: Tables::of(crate::Dimension::Overworld),
     }
 }
 fn chunk(x: i32, value: u32) -> Chunk {

@@ -2,6 +2,8 @@
 
 Zerqon stores current chunks and player inventories in `world/chunks.redb`. Each player record includes the owned inventory, cursor, selected slot and game mode. Crafting output is recalculated from the grid. The chunk payload uses Zerqon's palette format and CRC checks.
 
+The Nether and the End live in separate tables of the same `chunks.redb`, so one edit can change a chunk, a player and a dropped item together in any dimension. `worlds/<level-name>_nether` and `worlds/<level-name>_the_end` hold their lock file, clock and `portals.json`, the list of known nether portals used to link travel back to existing portals. Back up all three folders together. A player's dimension is saved with their position.
+
 Opening an older Zerqon world copies its `c.x.z.zqc` files into a temporary database in bounded batches. The original files remain unchanged. After migration, `chunks.redb` is the only current chunk store. Copying old chunk files back over it does not restore the world. Keep the entire world directory in backups, including the database and metadata.
 
 `storage-format.json` identifies the database and world. Storage version 3 adds player and drop records. Upgrading a version 2 database writes a V3 guard in `IMPORT_INCOMPLETE` before changing the database, then updates `storage-format.json`. Older builds refuse the new guard. Do not remove it to run an older server. A genuine unfinished-import marker still prevents startup.
@@ -45,6 +47,8 @@ Tests cover restart, concurrent reads and writers, conflicts, migration, importe
 ## По-русски
 
 Текущие чанки, инвентари и режимы игроков хранятся в `world/chunks.redb`. Транзакционный API сохраняет изменения чанков, игроков и записей выпавших предметов одной операцией. Эти записи используются для выбрасывания, добычи, объединения и подбора предметов. Положение сохраняется периодически; смена количества и владельца — сразу вместе с инвентарём.
+
+Незер и Энд хранятся в отдельных таблицах той же `chunks.redb`, поэтому одна правка атомарно меняет чанк, игрока и выпавший предмет в любом измерении. В `worlds/<level-name>_nether` и `worlds/<level-name>_the_end` лежат файл блокировки, часы и `portals.json` — список известных порталов, по которому путешествие возвращает к уже построенному порталу. Бэкапьте все три папки вместе. Измерение игрока сохраняется вместе с позицией.
 
 При первом открытии старого мира файлы `.zqc` копируются в базу небольшими порциями. Исходные файлы остаются как резервная копия. После переноса сервер читает текущий мир из базы. Для бэкапа сохраняйте всю папку мира.
 
