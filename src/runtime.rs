@@ -1301,7 +1301,7 @@ pub struct World {
     shutdown: watch::Sender<bool>,
     failed: Arc<AtomicBool>,
     gameplay: Arc<RwLock<()>>,
-    store: Arc<WorldStore>,
+    pub(crate) store: Arc<WorldStore>,
     cache: Arc<Mutex<ChunkCache>>,
     workers: ChunkWorkers,
     inflight: Arc<Semaphore>,
@@ -1439,7 +1439,17 @@ impl World {
         lifecycle: crate::lifecycle::Lifecycle,
         generator: Option<NormalGenerator>,
     ) -> Result<Self> {
-        let store = WorldStore::open(path)?;
+        let store = Arc::new(WorldStore::open(path)?);
+        let failed = Arc::new(AtomicBool::new(false));
+        if settings.world_sync_interval_ms > 0 {
+            store.set_deferred_sync(true);
+            spawn_world_sync(
+                Arc::downgrade(&store),
+                Duration::from_millis(settings.world_sync_interval_ms),
+                Arc::clone(&failed),
+                shutdown.clone(),
+            )?;
+        }
         let daylight = Mutex::new(daylight::Daylight::open(
             path,
             store.uuid()?,
@@ -1460,9 +1470,9 @@ impl World {
                 .map_or([0, 64, 0], |generator| normal_spawn(generator, &data)),
             players,
             shutdown,
-            failed: Arc::new(AtomicBool::new(false)),
+            failed,
             gameplay,
-            store: Arc::new(store),
+            store,
             cache: Arc::new(Mutex::new(ChunkCache::with_limits(
                 settings.chunk_cache_capacity,
                 256 * 1024 * 1024,
@@ -1782,6 +1792,30 @@ fn normal_spawn(generator: NormalGenerator, data: &GameData) -> [i32; 3] {
             + 12,
         0,
     ]
+}
+
+fn spawn_world_sync(
+    store: std::sync::Weak<WorldStore>,
+    interval: Duration,
+    failed: Arc<AtomicBool>,
+    shutdown: watch::Sender<bool>,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("zerqon-world-sync".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(interval);
+                let Some(store) = store.upgrade() else {
+                    return;
+                };
+                if let Err(error) = store.sync() {
+                    tracing::error!(%error, "World sync failed; stopping to protect saved data");
+                    fail_world(&failed, &shutdown);
+                    return;
+                }
+            }
+        })
+        .map(drop)
 }
 
 fn fail_world(failed: &AtomicBool, shutdown: &watch::Sender<bool>) {

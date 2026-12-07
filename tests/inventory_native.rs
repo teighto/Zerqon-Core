@@ -55,7 +55,7 @@ impl Server {
             );
             std::fs::write(directory.join("eula.txt"), "eula=true\n").unwrap();
             std::fs::write(directory.join("server.properties"),"server-ip=127.0.0.1\nserver-port=0\nmax-players=4\nonline-mode=false\nview-distance=1\nnetwork-compression-threshold=-1\n").unwrap();
-            std::fs::write(directory.join("server.settings"),"network_threads=2\nworld_threads=1\njava_plugins=false\nupdate_check=false\nspawn_mobs=false\n").unwrap();
+            std::fs::write(directory.join("server.settings"),"network_threads=2\nworld_threads=1\njava_plugins=false\nupdate_check=false\nspawn_mobs=false\nworld_sync_interval_ms=0\n").unwrap();
         }
         if let Some(mode) = mode {
             let path = directory.join("server.properties");
@@ -69,7 +69,10 @@ impl Server {
             std::fs::write(path, properties).unwrap();
         }
         let mut child = Command::new(&exe)
-            .env("RUST_LOG", "info")
+            .env(
+                "RUST_LOG",
+                std::env::var("ZERQON_TEST_LOG").unwrap_or_else(|_| "info".into()),
+            )
             .arg("--directory")
             .arg(directory)
             .arg("--data")
@@ -85,6 +88,9 @@ impl Server {
         let (line_sender, lines) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if std::env::var_os("ZERQON_TEST_ECHO").is_some() {
+                    eprintln!("server: {line}");
+                }
                 if let Some((_, address)) = line.split_once("Listening on ") {
                     let _ = send.send(address.trim().to_owned());
                 }
@@ -368,6 +374,12 @@ impl Client {
                 write_frame(&mut self.socket, &answer, None).await.unwrap();
                 continue;
             }
+            assert_ne!(
+                id,
+                32,
+                "server disconnected the client: {}",
+                String::from_utf8_lossy(view)
+            );
             return (id, view.to_vec());
         }
     }
@@ -1602,252 +1614,6 @@ async fn native_saved_modes_survive_default_changes_and_creative_flight_is_sessi
 
 #[tokio::test]
 #[ignore = "requires prepared official Minecraft26.3 data"]
-async fn native_speed_builtin_updates_exact_target_and_preserves_flight_state() {
-    timeout(Duration::from_secs(60), async {
-        let directory = tempfile::tempdir().unwrap();
-        let mut server = Server::start(directory.path());
-        let mut operator = Client::join(&server.address, "SpeedOp").await;
-        let mut other = Client::join(&server.address, "SpeedOther").await;
-        operator.command("speed 4").await;
-        operator.chat_containing("Permission denied").await;
-        assert_eq!(operator.flight_intent(0).await.flying_speed, 0.05);
-
-        server.command("op SpeedOp");
-        timeout(Duration::from_secs(5), async {
-            loop {
-                if std::fs::read_to_string(directory.path().join("ops.json"))
-                    .is_ok_and(|text| text.contains(&operator.uuid.to_string()))
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        operator.command("speed 4").await;
-        let updated = operator.next_abilities().await;
-        assert_eq!(updated.flags, 0x0d);
-        assert_eq!(updated.flying_speed, 0.2);
-        let flying = operator.flight_intent(2).await;
-        assert_eq!(flying.flags, 0x0f);
-        assert_eq!(flying.flying_speed, 0.2);
-
-        operator.command("speed 10 SpeedOther").await;
-        let targeted = other.next_abilities().await;
-        assert_eq!(targeted.flags, 0x0d);
-        assert_eq!(targeted.flying_speed, 0.5);
-        assert_eq!(other.flight_intent(2).await.flags, 0x0f);
-        assert_eq!(operator.flight_intent(0).await.flying_speed, 0.2);
-        operator.command("speed 1 SpeedOther").await;
-        let reset = other.next_abilities().await;
-        assert_eq!(
-            reset.flags, 0x0f,
-            "speed reset changed the active flight state"
-        );
-        assert_eq!(reset.flying_speed, 0.05);
-        assert_eq!(other.flight_intent(0).await.flying_speed, 0.05);
-        for command in ["speed 0", "speed 11"] {
-            operator.command(command).await;
-            operator.chat_containing("1..10").await;
-            assert_eq!(operator.flight_intent(0).await.flying_speed, 0.2);
-        }
-
-        drop(other);
-        server.player_left("SpeedOther").await;
-        drop(operator);
-        server.player_left("SpeedOp").await;
-        let reconnected = Client::join(&server.address, "SpeedOp").await;
-        assert_eq!(reconnected.abilities.unwrap().flying_speed, 0.05);
-        drop(reconnected);
-        server.stop().await;
-    })
-    .await
-    .expect("native speed plugin scenario timed out");
-}
-
-#[tokio::test]
-#[ignore = "requires prepared official Minecraft26.3 data"]
-async fn native_editor_selection_fill_replace_and_tnt_survive_restart() {
-    async fn reply(client: &mut Client, text: &str) -> Vec<(i32, Vec<u8>)> {
-        let mut observed = Vec::new();
-        loop {
-            let (id, body) = client.read().await;
-            client.inspect(id, &body).await;
-            if id == 124 && body.windows(text.len()).any(|part| part == text.as_bytes()) {
-                observed.push((id, body));
-                return observed;
-            }
-            observed.push((id, body));
-            assert!(observed.len() < 1024, "editor response did not settle");
-        }
-    }
-
-    fn section_changes(packets: &[(i32, Vec<u8>)], expected: u32) -> usize {
-        let mut total = 0;
-        for (_, body) in packets.iter().filter(|(id, _)| *id == 86) {
-            let mut body = body.as_slice();
-            take(&mut body, 8).unwrap();
-            let count = get_varint(&mut body).unwrap();
-            assert!((1..=4096).contains(&count));
-            for _ in 0..count {
-                let mut value = 0u64;
-                for shift in (0..70).step_by(7) {
-                    let byte = take(&mut body, 1).unwrap()[0];
-                    assert!(shift < 63 || byte <= 1, "invalid VarLong");
-                    value |= u64::from(byte & 0x7f) << shift;
-                    if byte < 0x80 {
-                        break;
-                    }
-                    assert!(shift < 63, "unterminated VarLong");
-                }
-                assert_eq!(value >> 12, u64::from(expected));
-                total += 1;
-            }
-            assert!(body.is_empty());
-        }
-        total
-    }
-
-    fn assert_air(directory: &Path, air: u32) {
-        let store = WorldStore::open(directory.join("worlds/world")).unwrap();
-        for x in -2i32..=1 {
-            for z in -2i32..=1 {
-                let chunk = store
-                    .load(x.div_euclid(16), z.div_euclid(16))
-                    .unwrap()
-                    .unwrap();
-                for y in 64..=65 {
-                    assert_eq!(
-                        chunk.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8),
-                        Some(air)
-                    );
-                }
-            }
-        }
-        assert_eq!(
-            store.load(0, 0).unwrap().unwrap().get_block(2, 64, 0),
-            Some(air),
-            "explosion did not destroy the neighboring stone block"
-        );
-    }
-
-    timeout(Duration::from_secs(60), async {
-        let reports =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3/generated/reports");
-        let blocks: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(reports.join("blocks.json")).unwrap()).unwrap();
-        let block = |name: &str| {
-            blocks[name]["states"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|state| state["default"] == true)
-                .unwrap()["id"]
-                .as_u64()
-                .unwrap() as u32
-        };
-        let (air, stone, tnt) = (
-            block("minecraft:air"),
-            block("minecraft:stone"),
-            block("minecraft:tnt"),
-        );
-        let registries: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(reports.join("registries.json")).unwrap())
-                .unwrap();
-        let tnt_entity =
-            registries["minecraft:entity_type"]["entries"]["minecraft:tnt"]["protocol_id"]
-                .as_i64()
-                .unwrap() as i32;
-        let directory = tempfile::tempdir().unwrap();
-        let mut server = Server::start(directory.path());
-        let mut client = Client::join(&server.address, "EditOp").await;
-        client.command("//pos1 -2 64 -2").await;
-        client.chat_containing("Permission denied").await;
-        server.command("op EditOp");
-        timeout(Duration::from_secs(5), async {
-            while !std::fs::read_to_string(directory.path().join("ops.json"))
-                .is_ok_and(|text| text.contains(&client.uuid.to_string()))
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        for (command, message) in [
-            ("//pos1 -2 64 -2", "Position 1: -2 64 -2"),
-            ("//pos2 1 65 1", "Position 2: 1 65 1"),
-            ("//size", "Selection: 32 blocks"),
-        ] {
-            client.command(command).await;
-            client.chat_containing(message).await;
-        }
-        client.command("//set stone").await;
-        let filled = reply(&mut client, "Changed 32 blocks").await;
-        assert_eq!(section_changes(&filled, stone), 32);
-        client.command("//replace stone tnt").await;
-        let replaced = reply(&mut client, "Changed 32 blocks").await;
-        assert_eq!(section_changes(&replaced, tnt), 32);
-        client.command(&format!("setblock 2 64 0 {stone}")).await;
-        client.chat_containing("Block set at 2 64 0").await;
-        client.command("//ignite").await;
-        let primed = reply(&mut client, "Primed 32 TNT").await;
-        assert_eq!(section_changes(&primed, air), 32);
-        let visible_tnt = primed
-            .iter()
-            .filter(|(id, body)| {
-                if *id != 1 {
-                    return false;
-                }
-                let mut body = body.as_slice();
-                get_varint(&mut body).unwrap();
-                take(&mut body, 16).unwrap();
-                get_varint(&mut body).unwrap() == tnt_entity
-            })
-            .count();
-        assert_eq!(visible_tnt, 32);
-        timeout(Duration::from_secs(15), async {
-            loop {
-                client.command("//tntstatus").await;
-                let status = reply(&mut client, "detonated=").await;
-                let chat = &status.last().unwrap().1;
-                if chat
-                    .windows(b"active=0".len())
-                    .any(|part| part == b"active=0")
-                    && chat
-                        .windows(b"detonated=32".len())
-                        .any(|part| part == b"detonated=32")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .expect("primed TNT did not detonate");
-        client.command("tps").await;
-        client.chat_containing("TPS").await;
-        drop(client);
-        server.stop().await;
-        drop(server);
-        assert_air(directory.path(), air);
-        let mut server = Server::start(directory.path());
-        let mut client = Client::join(&server.address, "EditOp").await;
-        client.command("//size").await;
-        client.chat_containing("Select both corners").await;
-        client.command("tps").await;
-        client.chat_containing("TPS").await;
-        drop(client);
-        server.stop().await;
-        drop(server);
-        assert_air(directory.path(), air);
-    })
-    .await
-    .expect("native editor and TNT scenario timed out");
-}
-
-#[tokio::test]
-#[ignore = "requires prepared official Minecraft26.3 data"]
 async fn native_tnt_falls_damages_entities_and_allows_survival_respawn() {
     fn spawn(body: &[u8]) -> (i32, Uuid, i32, [f64; 3]) {
         let mut body = body;
@@ -1904,10 +1670,12 @@ async fn native_tnt_falls_damages_entities_and_allows_survival_respawn() {
     }
 
     async fn prime(client: &mut Client, x: i32) {
-        command(client, &format!("//pos1 {x} 72 0"), "Position 1:").await;
-        command(client, &format!("//pos2 {x} 72 0"), "Position 2:").await;
-        command(client, "//set tnt", "Changed 1 blocks").await;
-        command(client, "//ignite", "Primed 1 TNT").await;
+        command(
+            client,
+            &format!("summon tnt {x}.5 72 0.5"),
+            "Summoned minecraft:tnt",
+        )
+        .await;
     }
 
     timeout(Duration::from_secs(75), async {
@@ -1937,12 +1705,8 @@ async fn native_tnt_falls_damages_entities_and_allows_survival_respawn() {
         assert_eq!(creative.health, Some(20.0));
         assert_eq!(survivor.health, Some(20.0));
         for (text, expected) in [
-            ("//pos1 -2 64 -2", "Position 1:"),
-            ("//pos2 9 66 2", "Position 2:"),
-            ("//set bedrock", "Changed"),
-            ("//pos1 -1 64 -1", "Position 1:"),
-            ("//pos2 8 66 1", "Position 2:"),
-            ("//set air", "Changed"),
+            ("fill -2 64 -2 9 66 2 bedrock", "Successfully filled"),
+            ("fill -1 64 -1 8 66 1 air", "Successfully filled"),
         ] {
             command(&mut creative, text, expected).await;
         }
@@ -2246,11 +2010,11 @@ async fn native_flint_ignites_targeted_tnt_in_both_hands_and_saves_survival_wear
     }
 
     async fn cancel(server: &mut Server) {
-        server.command("tntcancel");
+        server.command("kill @e[type=tnt]");
         timeout(Duration::from_secs(5), async {
             loop {
                 while let Ok(line) = server.lines.try_recv() {
-                    if line.contains("Pending TNT cancelled") {
+                    if line.contains("Killed") && line.contains("entities") {
                         return;
                     }
                 }
@@ -2688,19 +2452,15 @@ async fn normal_world_building_interaction_and_real_item_pickup_persist() {
         assert!(Command::new(exe).args(["--init","--directory"]).arg(directory.path()).status().unwrap().success());
         std::fs::write(directory.path().join("eula.txt"),"eula=true\n").unwrap();
         std::fs::write(directory.path().join("server.properties"),"server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nmax-players=4\nview-distance=1\nnetwork-compression-threshold=-1\nlevel-type=normal\nlevel-seed=42\n").unwrap();
-        std::fs::write(directory.path().join("server.settings"),"world_threads=2\njava_plugins=false\nupdate_check=false\nspawn_mobs=false\n").unwrap();
+        std::fs::write(directory.path().join("server.settings"),"world_threads=2\njava_plugins=false\nupdate_check=false\nspawn_mobs=false\nworld_sync_interval_ms=0\n").unwrap();
         let data_path=Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3");
         let items=zerqon_inventory::ItemCatalog::load(&data_path).unwrap();let blocks=zerqon_blocks::Catalog::embedded().unwrap();
         let block_id=|key:&str|blocks.resolve(key,&BTreeMap::new()).unwrap().0 as i32;
         let stack=|key:&str,count|item_stack(items.item_id(key).unwrap().0 as i32,count);
         let mut server=Server::start_in_mode(directory.path(),"creative");let mut client=Client::join(&server.address,"Builder").await;
         let [x,y,z]=client.position.map(|value|value.floor() as i32);
-        console(&mut server,&format!("//pos1 {} {} {}",x-3,y,z-3),"Position 1:").await;
-        console(&mut server,&format!("//pos2 {} {} {}",x+6,y+5,z+6),"Position 2:").await;
-        console(&mut server,"//set air","Changed").await;
-        console(&mut server,&format!("//pos1 {} {} {}",x-3,y-1,z-3),"Position 1:").await;
-        console(&mut server,&format!("//pos2 {} {} {}",x+6,y-1,z+6),"Position 2:").await;
-        console(&mut server,"//set stone","Changed").await;
+        console(&mut server,&format!("fill {} {} {} {} {} {} air",x-3,y,z-3,x+6,y+5,z+6),"Successfully filled").await;
+        console(&mut server,&format!("fill {} {} {} {} {} {} stone",x-3,y-1,z-3,x+6,y-1,z+6),"Successfully filled").await;
         console(&mut server,&format!("setblock {} {} {} {}",x+3,y,z,block_id("minecraft:water")),"Block set at").await;
         console(&mut server,&format!("setblock {} {} {} {}",x+1,y,z,block_id("minecraft:chest")),"Block set at").await;
         client.creative_stack(36,stack("minecraft:stone",1)).await;

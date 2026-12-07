@@ -156,6 +156,8 @@ fn store(db: Database) -> Transactions {
         token_owner: Uuid::new_v4(),
         policy: GenerationPolicy::NativeFlat,
         failed: AtomicBool::new(false),
+        deferred: AtomicBool::new(false),
+        dirty: AtomicBool::new(false),
     }
 }
 fn chunk(x: i32, value: u32) -> Chunk {
@@ -666,4 +668,29 @@ fn waiting_domain_writer_cannot_commit_after_a_corrupt_read_latches_failure() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn deferred_commits_share_one_sync_and_survive_after_it() {
+    let original = baseline();
+    let disk = restore(&original);
+    let current = store(database(Arc::clone(&disk)));
+    current.set_deferred(true);
+    reset(&disk);
+    for _ in 0..8 {
+        update(&current, Uuid::new_v4()).unwrap();
+    }
+    assert_eq!(disk.syncs.load(Ordering::SeqCst), 0);
+    assert_eq!(values(&current), (99, 99));
+    let unsynced = disk.durable.lock().unwrap().clone();
+    assert_eq!(values(&store(database(restore(&unsynced)))), (0, 0));
+    assert!(current.sync().unwrap());
+    assert!(disk.syncs.load(Ordering::SeqCst) > 0);
+    assert!(!current.sync().unwrap());
+    let synced = disk.durable.lock().unwrap().clone();
+    assert_eq!(values(&store(database(restore(&synced)))), (99, 99));
+    update(&current, Uuid::new_v4()).unwrap();
+    drop(current);
+    let closed = disk.durable.lock().unwrap().clone();
+    assert_eq!(values(&store(database(restore(&closed)))), (99, 99));
 }

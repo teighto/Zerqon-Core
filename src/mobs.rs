@@ -34,6 +34,7 @@ pub struct Mobs {
     ids: Arc<EntityIds>,
     live: Arc<Mutex<LiveMobs>>,
     serial: tokio::sync::Mutex<()>,
+    explosions: Mutex<Vec<[f64; 3]>>,
 }
 type Observer = (Uuid, i32);
 type Dispatch = Vec<(Uuid, i32, PacketBatch)>;
@@ -46,10 +47,18 @@ struct LiveMobs {
 }
 
 impl Mobs {
+    pub(crate) fn take_explosions(&self) -> Result<Vec<[f64; 3]>> {
+        Ok(std::mem::take(
+            &mut *self
+                .explosions
+                .lock()
+                .map_err(|_| "mob explosion lock poisoned")?,
+        ))
+    }
     pub(crate) fn unsafe_bed(&self, bed: [i32; 3]) -> Result<bool> {
         let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
         Ok(live.engine.entities().any(|mob| {
-            mob.kind == MobKind::Zombie
+            mob.kind.hostile()
                 && mob.health > 0.0
                 && (0..3).all(|axis| {
                     (mob.position[axis] - f64::from(bed[axis]) - 0.5).abs()
@@ -198,7 +207,7 @@ impl Mobs {
         ids: Arc<EntityIds>,
         gameplay: Arc<tokio::sync::RwLock<()>>,
     ) -> Result<Arc<Self>> {
-        for kind in [MobKind::Pig, MobKind::Cow, MobKind::Zombie] {
+        for kind in MobKind::ALL {
             data.entity_type(kind.identifier())
                 .ok_or("missing mob entity type in prepared data")?;
         }
@@ -228,6 +237,7 @@ impl Mobs {
                 dirty: false,
             })),
             serial: tokio::sync::Mutex::new(()),
+            explosions: Mutex::new(Vec::new()),
         }))
     }
 
@@ -270,7 +280,7 @@ impl Mobs {
         let capacity = self.config.capacity;
         let targets = self.players.combat_targets()?;
         let players = Arc::clone(&self.players);
-        let (batches, save_error) = self
+        let (batches, save_error, explosions) = self
             .world
             .execute(move || {
                 let _gameplay = gameplay;
@@ -282,7 +292,7 @@ impl Mobs {
                     let zombies: Vec<_> = live
                         .engine
                         .entities()
-                        .filter(|mob| mob.kind == MobKind::Zombie)
+                        .filter(|mob| mob.kind.burns_in_daylight())
                         .map(|mob| (mob.id, mob.position))
                         .collect();
                     for (id, pos) in zombies {
@@ -346,8 +356,15 @@ impl Mobs {
                         spawned = true;
                     }
                 }
+                let explosions: Vec<_> = changes
+                    .iter()
+                    .filter_map(|change| match change {
+                        EntityChange::Exploded { position, .. } => Some(*position),
+                        _ => None,
+                    })
+                    .collect();
                 live.dirty = true;
-                let save_error = if spawned || tick.is_multiple_of(100) {
+                let save_error = if spawned || !explosions.is_empty() || tick.is_multiple_of(100) {
                     match mob_store::save(&path, &live.engine.snapshot()) {
                         Ok(()) => {
                             live.dirty = false;
@@ -361,10 +378,17 @@ impl Mobs {
                 Ok((
                     live.batches(&observers, &changes, &data, radius)?,
                     save_error,
+                    explosions,
                 ))
             })
             .await?;
         self.players.dispatch_batches(batches)?;
+        if !explosions.is_empty() {
+            self.explosions
+                .lock()
+                .map_err(|_| "mob explosion lock poisoned")?
+                .extend(explosions);
+        }
         if let Some(error) = save_error {
             return Err(error.into());
         }
@@ -438,6 +462,45 @@ impl Mobs {
             .await?;
         self.players.dispatch_batches(batches)?;
         Ok(id)
+    }
+
+    pub async fn remove_all(&self, kind: Option<MobKind>) -> Result<usize> {
+        let _serial = self.serial.lock().await;
+        let gameplay = Arc::clone(&self.gameplay).read_owned().await;
+        let observers = self.players.snapshots()?;
+        let live = Arc::clone(&self.live);
+        let data = Arc::clone(&self.data);
+        let path = self.config.path.clone();
+        let capacity = self.config.capacity;
+        let radius = self.config.visibility_radius;
+        let (count, batches) = self
+            .world
+            .execute(move || {
+                let _gameplay = gameplay;
+                let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
+                let ids: Vec<_> = live
+                    .engine
+                    .entities()
+                    .filter(|mob| kind.is_none_or(|kind| mob.kind == kind))
+                    .map(|mob| mob.id)
+                    .collect();
+                if ids.is_empty() {
+                    return Ok((0, Vec::new()));
+                }
+                let before = live.engine.snapshot();
+                let mut changes = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    changes.push(live.engine.remove(*id)?);
+                }
+                persist_mutation(&mut live, &path, before, capacity)?;
+                Ok((
+                    ids.len(),
+                    live.batches(&observers, &changes, &data, radius)?,
+                ))
+            })
+            .await?;
+        self.players.dispatch_batches(batches)?;
+        Ok(count)
     }
 
     pub async fn attack(&self, uuid: Uuid, player_id: i32, target: i32) -> Result<()> {
@@ -519,14 +582,7 @@ impl Mobs {
             let Some(mob) = live.engine.get(target) else {
                 return Ok(false);
             };
-            let food = match mob.kind {
-                MobKind::Cow => item == "minecraft:wheat",
-                MobKind::Pig => matches!(
-                    item.as_str(),
-                    "minecraft:carrot" | "minecraft:potato" | "minecraft:beetroot"
-                ),
-                _ => false,
-            };
+            let food = mob.kind.eats(&item);
             if !food
                 || !mob.can_feed()
                 || !live
@@ -732,7 +788,7 @@ fn spawn_packets(mob: &Mob, data: &GameData) -> Result<PacketBatch> {
         .into(),
         entity_packets::mob_health(mob.id, mob.health).into(),
     ];
-    if mob.kind != MobKind::Zombie {
+    if !mob.kind.hostile() {
         packets.push(entity_packets::animal_age(mob.id, mob.is_baby()).into());
     }
     if mob.fire_ticks > 0 {

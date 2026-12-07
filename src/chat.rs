@@ -19,6 +19,16 @@ pub fn validate(message: &str) -> Result<&str, &'static str> {
     Ok(trimmed)
 }
 
+/// Commands that send text to other players count toward the chat spam limit.
+pub fn messaging_command(input: &str) -> bool {
+    let name = input.split_whitespace().next().unwrap_or("");
+    let name = name.rsplit(':').next().unwrap_or(name);
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "msg" | "tell" | "w" | "me" | "say" | "teammsg" | "tm"
+    )
+}
+
 pub fn player_line(name: &str, message: &str) -> String {
     format!("<{name}> {message}")
 }
@@ -58,6 +68,21 @@ impl SpamGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_messaging_commands_count_as_chat() {
+        for input in [
+            "msg Bob hi",
+            "minecraft:tell Bob hi",
+            "ME waves",
+            "say hello",
+        ] {
+            assert!(messaging_command(input), "{input}");
+        }
+        for input in ["tps", "give Bob stone", "", "message"] {
+            assert!(!messaging_command(input), "{input}");
+        }
+    }
 
     #[test]
     fn rejects_formatting_and_control_characters() {

@@ -19,7 +19,6 @@ pub struct BulkEditConflict;
 type Edit = ([i32; 3], Option<u32>, u32);
 
 impl World {
-    #[cfg(test)]
     pub async fn edit_blocks(&self, edits: Vec<([i32; 3], u32)>) -> Result<usize> {
         if edits.len() > MAX_EDIT_BLOCKS {
             return Err("edit exceeds the 65536 block limit".into());

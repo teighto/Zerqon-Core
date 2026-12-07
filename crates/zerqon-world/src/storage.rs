@@ -30,6 +30,20 @@ impl WorldStore {
             ))
     }
 
+    /// Commits stop waiting for the disk; `sync` makes all of them durable at once.
+    pub fn set_deferred_sync(&self, deferred: bool) {
+        if let Some(transactions) = &self.transactions {
+            transactions.set_deferred(deferred);
+        }
+    }
+
+    /// Returns whether there were unsynced commits.
+    pub fn sync(&self) -> Result<bool, WorldError> {
+        self.transactions
+            .as_ref()
+            .map_or(Ok(false), crate::transaction::Transactions::sync)
+    }
+
     pub fn open(root: impl AsRef<Path>) -> Result<Self, WorldError> {
         Self::open_inner(root.as_ref(), false)
     }

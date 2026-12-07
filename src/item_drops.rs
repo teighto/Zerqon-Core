@@ -530,16 +530,12 @@ impl DropLease {
         animal: Uuid,
         loot: zerqon_entities::AnimalDrop,
     ) -> Result<bool> {
-        let meat = match loot.kind {
-            zerqon_entities::MobKind::Pig => "minecraft:porkchop",
-            zerqon_entities::MobKind::Cow => "minecraft:beef",
-            _ => return Err("invalid animal drop".into()),
-        };
+        let (primary, secondary) = loot.kind.loot();
         let store = self.service.world.storage();
-        for (name, count) in [(meat, loot.meat), ("minecraft:leather", loot.leather)] {
-            if count == 0 {
+        for (name, count) in [(Some(primary), loot.meat), (secondary, loot.leather)] {
+            let Some(name) = name.filter(|_| count > 0) else {
                 continue;
-            }
+            };
             let key = DropKey::new(Uuid::new_v3(&animal, name.as_bytes()));
             let reads = store.snapshot_domain(&[], &[], &[key])?;
             // A tombstone also means this item was delivered before a restart.

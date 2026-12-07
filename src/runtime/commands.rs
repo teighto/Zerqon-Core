@@ -28,8 +28,13 @@ pub const BUILTINS: &[Builtin] = &[
     builtin("weather", 2, "/weather clear|rain|thunder [duration]"),
     builtin("gamemode", 2, "/gamemode creative|survival [player]"),
     builtin("give", 2, "/give <player> <item> [count 1..4096]"),
-    builtin("summon", 2, "/summon pig|cow|zombie [x y z]"),
-    builtin("setblock", 2, "/setblock <x> <y> <z> <state-id>"),
+    builtin(
+        "summon",
+        2,
+        "/summon pig|cow|sheep|chicken|zombie|spider|creeper|tnt [x y z]",
+    ),
+    builtin("setblock", 2, "/setblock <x> <y> <z> <block>"),
+    builtin("fill", 2, "/fill <x1> <y1> <z1> <x2> <y2> <z2> <block>"),
     builtin("msg", 0, "/msg <player> <message>"),
     builtin("tell", 0, "/tell <player> <message>"),
     builtin("w", 0, "/w <player> <message>"),
@@ -41,7 +46,7 @@ pub const BUILTINS: &[Builtin] = &[
         2,
         "/teleport <x> <y> <z> | <target> | <player> <target>",
     ),
-    builtin("kill", 2, "/kill [player]"),
+    builtin("kill", 2, "/kill [player|@e|@e[type=<entity>]]"),
     builtin("seed", 2, "/seed"),
     builtin("kick", 3, "/kick <player> [reason]"),
     builtin("ban", 3, "/ban <player> [reason]"),
@@ -186,11 +191,12 @@ impl State {
             "give" => self.give_command(command, &args).await,
             "summon" => self.summon_command(source, command, &args).await,
             "setblock" => self.setblock_command(command, &args).await,
+            "fill" => self.fill_command(command, &args).await,
             "msg" | "tell" | "w" => self.message_command(source, &args),
             "me" => self.say_command(source, &args, true),
             "say" => self.say_command(source, &args, false),
             "tp" | "teleport" => self.teleport_command(source, &args),
-            "kill" => self.kill_command(source, &args),
+            "kill" => self.kill_command(source, &args).await,
             "seed" => Ok(vec![format!("Seed: [{}]", self.properties.level_seed)]),
             "kick" => self.kick_command(&args),
             "ban" => self.ban_command(source, &args).await,
@@ -317,12 +323,13 @@ impl State {
         if args.len() != 1 && args.len() != 4 {
             return usage(command);
         }
-        let kind = match args[0].strip_prefix("minecraft:").unwrap_or(&args[0]) {
-            "pig" => zerqon_entities::MobKind::Pig,
-            "cow" => zerqon_entities::MobKind::Cow,
-            "zombie" => zerqon_entities::MobKind::Zombie,
-            _ => return Ok(vec!["Supported mobs: pig, cow, zombie".into()]),
-        };
+        let name = args[0].strip_prefix("minecraft:").unwrap_or(&args[0]);
+        let kind = zerqon_entities::MobKind::from_name(name);
+        if kind.is_none() && name != "tnt" {
+            return Ok(vec![
+                "Supported entities: pig, cow, sheep, chicken, zombie, spider, creeper, tnt".into(),
+            ]);
+        }
         let position = if args.len() == 4 {
             [
                 args[1].parse::<f64>()?,
@@ -339,6 +346,11 @@ impl State {
         } else {
             self.source_player(source)?.position.xyz
         };
+        let Some(kind) = kind else {
+            let tnt = self.tnt.as_ref().ok_or("TNT simulation unavailable")?;
+            let id = tnt.summon(position, 80).await?;
+            return Ok(vec![format!("Summoned minecraft:tnt (entity {id})")]);
+        };
         let mobs = self.mobs.as_ref().ok_or("mob simulation unavailable")?;
         let id = mobs.summon(kind, position).await?;
         Ok(vec![format!(
@@ -347,12 +359,73 @@ impl State {
         )])
     }
 
+    fn block_state(&self, text: &str) -> Result<u32> {
+        if let Ok(state) = text.parse::<u32>() {
+            return Ok(state);
+        }
+        let blocks = self.blocks.as_ref().ok_or("block rules unavailable")?;
+        let (name, properties) = match text.split_once('[') {
+            Some((name, rest)) => (
+                name,
+                rest.strip_suffix(']')
+                    .ok_or_else(|| format!("Unclosed block state: {text}"))?,
+            ),
+            None => (text, ""),
+        };
+        let key = if name.contains(':') {
+            name.to_owned()
+        } else {
+            format!("minecraft:{name}")
+        };
+        let mut parsed = std::collections::BTreeMap::new();
+        for pair in properties.split(',').filter(|pair| !pair.trim().is_empty()) {
+            let (property, value) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("Invalid block property: {pair}"))?;
+            parsed.insert(property.trim().to_owned(), value.trim().to_owned());
+        }
+        Ok(blocks
+            .resolve(&key, &parsed)
+            .map_err(|_| format!("Unknown block: {text}"))?
+            .0)
+    }
+
+    async fn fill_command(&self, command: &Builtin, args: &[String]) -> Result<Vec<String>> {
+        let [x1, y1, z1, x2, y2, z2, block] = args else {
+            return usage(command);
+        };
+        let from = [x1.parse::<i32>()?, y1.parse::<i32>()?, z1.parse::<i32>()?];
+        let to = [x2.parse::<i32>()?, y2.parse::<i32>()?, z2.parse::<i32>()?];
+        let min = [0, 1, 2].map(|axis| from[axis].min(to[axis]));
+        let max = [0, 1, 2].map(|axis| from[axis].max(to[axis]));
+        let volume = (0..3)
+            .map(|axis| i64::from(max[axis]) - i64::from(min[axis]) + 1)
+            .product::<i64>();
+        if volume > 32_768 {
+            return Ok(vec![format!(
+                "Too many blocks in the specified area (maximum 32768, specified {volume})"
+            )]);
+        }
+        let state = self.block_state(block)?;
+        let mut edits = Vec::with_capacity(volume as usize);
+        for x in min[0]..=max[0] {
+            for y in min[1]..=max[1] {
+                for z in min[2]..=max[2] {
+                    edits.push(([x, y, z], state));
+                }
+            }
+        }
+        let world = self.world.as_ref().ok_or("world unavailable")?;
+        let changed = world.edit_blocks(edits).await?;
+        Ok(vec![format!("Successfully filled {changed} block(s)")])
+    }
+
     async fn setblock_command(&self, command: &Builtin, args: &[String]) -> Result<Vec<String>> {
         let [x, y, z, block] = args else {
             return usage(command);
         };
         let (x, y, z) = (x.parse::<i32>()?, y.parse::<i32>()?, z.parse::<i32>()?);
-        let block = block.parse::<u32>()?;
+        let block = self.block_state(block)?;
         self.world
             .as_ref()
             .ok_or("world unavailable")?

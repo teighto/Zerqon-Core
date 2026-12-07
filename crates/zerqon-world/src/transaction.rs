@@ -1,5 +1,7 @@
 use crate::{Chunk, GenerationPolicy, WorldError, WorldMetadata};
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -275,6 +277,14 @@ pub(crate) struct Transactions {
     token_owner: Uuid,
     policy: GenerationPolicy,
     failed: AtomicBool,
+    deferred: AtomicBool,
+    dirty: AtomicBool,
+}
+
+impl Drop for Transactions {
+    fn drop(&mut self) {
+        let _ = self.sync();
+    }
 }
 
 fn error(value: impl std::fmt::Display) -> WorldError {
@@ -404,6 +414,8 @@ impl Transactions {
             token_owner: Uuid::new_v4(),
             policy,
             failed: AtomicBool::new(false),
+            deferred: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
         })
     }
 
@@ -506,6 +518,26 @@ impl Transactions {
         #[cfg(unix)]
         File::open(root)?.sync_all()?;
         Ok(())
+    }
+
+    pub(crate) fn set_deferred(&self, deferred: bool) {
+        self.deferred.store(deferred, Ordering::Release);
+    }
+
+    pub(crate) fn sync(&self) -> Result<bool, WorldError> {
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return Ok(false);
+        }
+        self.healthy()?;
+        let mut transaction = self
+            .db
+            .begin_write()
+            .map_err(|cause| self.backend_error(cause))?;
+        transaction.set_two_phase_commit(true);
+        transaction
+            .commit()
+            .map_err(|cause| self.backend_error(cause))?;
+        Ok(true)
     }
 
     pub(crate) fn healthy(&self) -> Result<(), WorldError> {
@@ -993,6 +1025,12 @@ impl Transactions {
         // independent reader latches failure later; records still commit atomically.
         self.healthy()?;
         transaction.set_two_phase_commit(true);
+        let deferred = self.deferred.load(Ordering::Acquire);
+        if deferred {
+            transaction
+                .set_durability(Durability::None)
+                .map_err(|cause| self.backend_error(cause))?;
+        }
         let mut chunks = transaction
             .open_table(CHUNKS)
             .map_err(|cause| self.backend_error(cause))?;
@@ -1237,7 +1275,12 @@ impl Transactions {
         // commit. This is not an atomic fence with concurrent reader failures.
         self.healthy()?;
         match transaction.commit() {
-            Ok(()) => Ok(receipt),
+            Ok(()) => {
+                if deferred {
+                    self.dirty.store(true, Ordering::Release);
+                }
+                Ok(receipt)
+            }
             Err(cause) => {
                 self.failed.store(true, Ordering::Release);
                 Err(CommitError::Indeterminate {

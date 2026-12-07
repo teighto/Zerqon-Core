@@ -48,6 +48,8 @@ fn main() {
         }
     }
     code.push_str("];\n");
-    code.push_str(&format!("pub const FINGERPRINT: &str = \"{fingerprint:016x}\";\n"));
+    code.push_str(&format!(
+        "pub const FINGERPRINT: &str = \"{fingerprint:016x}\";\n"
+    ));
     fs::write(output, code).expect("write bundle index");
 }

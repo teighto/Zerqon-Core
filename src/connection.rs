@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     sync::{mpsc, watch},
     task::JoinHandle,
@@ -76,6 +76,29 @@ impl Writer {
             }
         }
         Ok(())
+    }
+
+    async fn send_all<P: AsRef<[u8]>>(
+        &mut self,
+        packets: impl IntoIterator<Item = P>,
+    ) -> Result<()> {
+        if *self.shutdown.borrow() {
+            return Err("server stopping".into());
+        }
+        let mut framed = Vec::new();
+        for packet in packets {
+            zerqon_protocol::codec::encode_frame(packet.as_ref(), self.compression, &mut framed)?;
+        }
+        if framed.is_empty() {
+            return Ok(());
+        }
+        tokio::select! {
+            result = timeout(self.deadline, async {
+                self.io.write_all(&framed).await?;
+                self.io.flush().await
+            }) => { result??; Ok(()) },
+            _ = self.shutdown.changed() => Err("server stopping".into()),
+        }
     }
 
     async fn send(&mut self, packet: &[u8]) -> Result<()> {
@@ -658,21 +681,22 @@ impl PendingChunk {
     }
 }
 
+async fn kick(writer: &mut Writer, player: &str, reason: &str) -> Result<()> {
+    tracing::info!(player, reason, "Kicked");
+    writer.send(&packets::play_disconnect(reason)).await
+}
+
 async fn send_outbound_batch(
     writer: &mut Writer,
     inventory: &InventoryHandle,
     batch: PacketBatch,
 ) -> Result<()> {
     if batch.closes() {
-        for packet in batch {
-            writer.send(&packet).await?;
-        }
+        writer.send_all(batch).await?;
         return Err(Kicked.into());
     }
     if inventory.allow_outbound(&batch) {
-        for packet in batch {
-            writer.send(&packet).await?;
-        }
+        writer.send_all(batch).await?;
     }
     Ok(())
 }
@@ -1045,7 +1069,7 @@ async fn play(
                 if play.outstanding.is_some_and(|(_,sent)|sent.elapsed()>Duration::from_secs(30)){return Err("keepalive timeout".into());}
                 let idle = state.properties.player_idle_timeout_minutes;
                 if idle > 0 && play.last_action.elapsed() >= Duration::from_secs(u64::from(idle) * 60) && !state.is_operator(profile.uuid) {
-                    writer.send(&packets::play_disconnect("You have been idle for too long!")).await?;
+                    kick(&mut writer, &profile.name, "You have been idle for too long!").await?;
                     return Ok(());
                 }
                 if play.outstanding.is_none()&&play.last_keepalive.elapsed()>=Duration::from_secs(10){play.nonce=play.nonce.wrapping_add(1);let mut packet=vec![45];packet.extend_from_slice(&play.nonce.to_be_bytes());writer.send(&packet).await?;play.outstanding=Some((play.nonce,Instant::now()));play.last_keepalive=Instant::now();}
@@ -1495,14 +1519,12 @@ async fn play(
                     Ok(message) => message,
                     Err("Empty chat message") => continue,
                     Err(reason) => {
-                        writer.send(&packets::play_disconnect(reason)).await?;
+                        kick(&mut writer, &profile.name, reason).await?;
                         return Ok(());
                     }
                 };
                 if play.chat.record(std::time::Instant::now()) && !state.is_operator(profile.uuid) {
-                    writer
-                        .send(&packets::play_disconnect("Kicked for spamming"))
-                        .await?;
+                    kick(&mut writer, &profile.name, "Kicked for spamming").await?;
                     return Ok(());
                 }
                 let line = crate::chat::player_line(&profile.name, message);
@@ -1512,13 +1534,14 @@ async fn play(
                     .broadcast(packets::system_chat(&line).into())?;
             }
             7 | 8 => {
-                if play.chat.record(std::time::Instant::now()) && !state.is_operator(profile.uuid) {
-                    writer
-                        .send(&packets::play_disconnect("Kicked for spamming"))
-                        .await?;
+                let input = zerqon_protocol::decode_command(view, id == 8)?;
+                if crate::chat::messaging_command(input)
+                    && play.chat.record(std::time::Instant::now())
+                    && !state.is_operator(profile.uuid)
+                {
+                    kick(&mut writer, &profile.name, "Kicked for spamming").await?;
                     return Ok(());
                 }
-                let input = zerqon_protocol::decode_command(view, id == 8)?;
                 if input.trim() == "tpsbar" {
                     play.show_bar = !play.show_bar;
                     if play.show_bar {
@@ -1559,7 +1582,13 @@ async fn play(
                     let current = [play.position.0, play.position.1, play.position.2];
                     let outside = world.existing_only()
                         && !world_view::can_move(current, next.xyz, &play.loaded, &play.desired);
-                    if outside || crate::movement::too_fast(current, next.xyz) {
+                    if outside
+                        || crate::movement::too_fast(
+                            current,
+                            next.xyz,
+                            state.settings.moved_too_quickly_multiplier,
+                        )
+                    {
                         play.motion.reset();
                         play.teleport_id = play
                             .teleport_id
@@ -1587,11 +1616,12 @@ async fn play(
                         )
                         .await?
                         {
-                            writer
-                                .send(&packets::play_disconnect(
-                                    "Flying is not enabled on this server",
-                                ))
-                                .await?;
+                            kick(
+                                &mut writer,
+                                &profile.name,
+                                "Flying is not enabled on this server",
+                            )
+                            .await?;
                             return Ok(());
                         }
                         let _gameplay = state.gameplay.read().await;
@@ -1624,11 +1654,12 @@ async fn play(
                     if verify_motion(&state, world, &mut play, profile, inventory, next.xyz, next)
                         .await?
                     {
-                        writer
-                            .send(&packets::play_disconnect(
-                                "Flying is not enabled on this server",
-                            ))
-                            .await?;
+                        kick(
+                            &mut writer,
+                            &profile.name,
+                            "Flying is not enabled on this server",
+                        )
+                        .await?;
                         return Ok(());
                     }
                     let _gameplay = state.gameplay.read().await;
@@ -2118,7 +2149,6 @@ mod inbound_budget_tests {
 
     #[tokio::test]
     async fn shutdown_releases_an_incomplete_inbound_frame_reservation() {
-        use tokio::io::AsyncWriteExt;
         let global = PacketBudget::new(4096).unwrap();
         let account = global.connection(2048).unwrap();
         let (shutdown, _) = watch::channel(false);

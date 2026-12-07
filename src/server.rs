@@ -350,6 +350,20 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         }
     }
     if !*state.shutdown.borrow()
+        && let (Some(mobs), Some(tnt)) = (&state.mobs, &state.tnt)
+    {
+        match mobs.take_explosions() {
+            Ok(explosions) => {
+                for position in explosions {
+                    if let Err(error) = tnt.summon(position, 0).await {
+                        tracing::warn!(%error, "Creeper explosion failed");
+                    }
+                }
+            }
+            Err(error) => failures.push(format!("creeper explosions: {error}")),
+        }
+    }
+    if !*state.shutdown.borrow()
         && let Some(tnt) = &state.tnt
         && let Err(error) = tnt.tick(tick).await
     {

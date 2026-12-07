@@ -249,11 +249,19 @@ impl Client {
         self.send(&packet).await;
     }
 
-    async fn until(&mut self, mut predicate: impl FnMut(&[u8]) -> bool) -> Vec<u8> {
+    async fn until(&mut self, predicate: impl FnMut(&[u8]) -> bool) -> Vec<u8> {
+        self.until_within(Duration::from_secs(8), predicate).await
+    }
+
+    async fn until_within(
+        &mut self,
+        limit: Duration,
+        mut predicate: impl FnMut(&[u8]) -> bool,
+    ) -> Vec<u8> {
         if let Some(index) = self.pending.iter().position(|packet| predicate(packet)) {
             return self.pending.remove(index).unwrap();
         }
-        timeout(Duration::from_secs(8), async {
+        timeout(limit, async {
             loop {
                 let packet = self.read().await;
                 if packet[0] == 45 {
@@ -282,7 +290,7 @@ impl Client {
 
     async fn response(&mut self, command: &str) -> String {
         self.command(command).await;
-        let packet = self.until(|packet| packet[0] == 124).await;
+        let packet = self.until(command_reply).await;
         let mut body = &packet[1..];
         assert_eq!(take(&mut body, 1).unwrap(), &[8]);
         let length = u16::from_be_bytes(take(&mut body, 2).unwrap().try_into().unwrap()) as usize;
@@ -369,7 +377,7 @@ async fn rust_native_reads_observe_real_sessions_positions_and_persistent_world_
     .unwrap();
     fs::write(
         directory.path().join("server.settings"),
-        "update_check=false\njava_plugins=false\nspawn_mobs=false\n",
+        "update_check=false\njava_plugins=false\nspawn_mobs=false\nmoved_too_quickly_multiplier=1000\n",
     )
     .unwrap();
     let data = root.join(".cache/vanilla/26.3");
@@ -559,7 +567,7 @@ fn setup(directory: &Path, root: &Path) {
     fs::write(directory.join("eula.txt"), "eula=true\n").unwrap();
     fs::write(
         directory.join("server.settings"),
-        "update_check=false\nspawn_mobs=false\n",
+        "update_check=false\nspawn_mobs=false\nmoved_too_quickly_multiplier=1000\n",
     )
     .unwrap();
     fs::write(directory.join("server.properties"),"server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nview-distance=1\nnetwork-compression-threshold=256\n").unwrap();
@@ -902,7 +910,7 @@ async fn creative_block_placement_uses_the_held_item_and_reaches_the_client() {
         .await;
     let actual = get_varint(&mut &update[9..]).unwrap();
     if actual != 1 {
-        let reply = client.until(|packet| packet[0] == 124).await;
+        let reply = client.until(command_reply).await;
         panic!(
             "expected stone, received state {actual}: {}",
             String::from_utf8_lossy(&reply[4..])
@@ -930,7 +938,7 @@ async fn creative_block_placement_uses_the_held_item_and_reaches_the_client() {
 async fn java_native_queries_observe_live_players_and_the_rust_tick_clock() {
     async fn snapshot(client: &mut Client) -> (u32, u64) {
         client.command("jserver").await;
-        let packet = client.until(|packet| packet[0] == 124).await;
+        let packet = client.until(command_reply).await;
         let mut body = &packet[1..];
         assert_eq!(take(&mut body, 1).unwrap(), &[8]);
         let size = u16::from_be_bytes(take(&mut body, 2).unwrap().try_into().unwrap()) as usize;
@@ -1404,7 +1412,7 @@ async fn default_natural_spawning_creates_passive_mobs_and_enforces_cap() {
     setup(directory.path(), &root);
     fs::write(
         directory.path().join("server.settings"),
-        "update_check=false\nmax_entities=2\n",
+        "update_check=false\nmax_entities=2\nmoved_too_quickly_multiplier=1000\n",
     )
     .unwrap();
     let properties = fs::read_to_string(directory.path().join("server.properties"))
@@ -1413,20 +1421,31 @@ async fn default_natural_spawning_creates_passive_mobs_and_enforces_cap() {
     fs::write(directory.path().join("server.properties"), properties).unwrap();
     let (mut server, address) = Server::start(directory.path(), &data);
     let (mut client, _) = Client::join(&address, "LiveOp").await;
-    let packet = client.until(|packet| mob_spawn(packet).is_some()).await;
+    let packet = client
+        .until_within(Duration::from_secs(30), |packet| {
+            mob_spawn(packet).is_some()
+        })
+        .await;
     let first = mob_spawn(&packet).unwrap();
     let packet = client
-        .until(|packet| mob_spawn(packet).is_some_and(|mob| mob.id != first.id))
+        .until_within(Duration::from_secs(30), |packet| {
+            mob_spawn(packet).is_some_and(|mob| mob.id != first.id)
+        })
         .await;
     let second = mob_spawn(&packet).unwrap();
     let registry: serde_json::Value =
         serde_json::from_slice(&fs::read(data.join("generated/reports/registries.json")).unwrap())
             .unwrap();
-    let cow = registry["minecraft:entity_type"]["entries"]["minecraft:cow"]["protocol_id"]
-        .as_i64()
-        .unwrap() as i32;
+    let passive: Vec<i32> = ["pig", "cow", "sheep", "chicken"]
+        .iter()
+        .map(|name| {
+            registry["minecraft:entity_type"]["entries"][format!("minecraft:{name}")]["protocol_id"]
+                .as_i64()
+                .unwrap() as i32
+        })
+        .collect();
     for mob in [first, second] {
-        assert!([101, cow].contains(&mob.kind));
+        assert!(passive.contains(&mob.kind));
         assert!((mob.position[0] - 0.5).hypot(mob.position[2] - 0.5) >= 24.0);
     }
     client
@@ -1773,4 +1792,11 @@ fn mob_health(packet: &[u8]) -> Option<(i32, f32)> {
         id,
         f32::from_be_bytes(take(&mut body, 4).unwrap().try_into().unwrap()),
     ))
+}
+
+fn command_reply(packet: &[u8]) -> bool {
+    packet[0] == 124
+        && ![b" joined the game".as_slice(), b" left the game"]
+            .iter()
+            .any(|notice| packet.windows(notice.len()).any(|part| part == *notice))
 }

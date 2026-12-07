@@ -88,6 +88,8 @@ This file uses TOML. Missing keys use defaults; unknown keys are errors.
 | `java_startup_timeout_seconds` | `30` | Java plugin host startup limit, 1–600 seconds |
 | `connection_throttle_ms` | `4000` | Minimum time between logins from one remote IP address; `0` disables it |
 | `world_container` | `worlds` | Directory that holds the world folders (`world`, later `world_nether`, `world_the_end`); a world in the old location is moved here on startup |
+| `moved_too_quickly_multiplier` | `10` | As in Spigot and Paper: a player who moves more than `10 × √multiplier` blocks in one packet is moved back. `1` is the strict vanilla limit |
+| `world_sync_interval_ms` | `50` | World changes are written at once and flushed to disk together at this interval, so block edits do not wait for the disk. After a power loss or a killed process at most this much time is lost; `stop` and `save-all` flush immediately. `0` flushes every change before it is shown to players |
 | `auto_download_runtime` | `true` | Download a private Java 25 runtime when needed; custom paths are never replaced |
 | `max_entities` | `128` | Maximum mobs, from 1 to 10,000 |
 | `spawn_mobs` | `true` | Natural passive mob spawning near players |

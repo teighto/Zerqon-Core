@@ -53,6 +53,8 @@ pub struct Settings {
     pub java_request_timeout_ms: u64,
     pub java_startup_timeout_seconds: u64,
     pub connection_throttle_ms: u64,
+    pub world_sync_interval_ms: u64,
+    pub moved_too_quickly_multiplier: u32,
     pub update_check: bool,
     pub update_check_interval_hours: u64,
     pub max_entities: usize,
@@ -91,6 +93,8 @@ impl Default for Settings {
             java_request_timeout_ms: 5000,
             java_startup_timeout_seconds: 30,
             connection_throttle_ms: 4000,
+            world_sync_interval_ms: 50,
+            moved_too_quickly_multiplier: 10,
             update_check: true,
             update_check_interval_hours: 6,
             max_entities: 128,
@@ -157,9 +161,11 @@ impl Settings {
         if !(100..=60_000).contains(&self.java_request_timeout_ms)
             || !(1..=600).contains(&self.java_startup_timeout_seconds)
             || self.connection_throttle_ms > 600_000
+            || self.world_sync_interval_ms > 10_000
+            || !(1..=1000).contains(&self.moved_too_quickly_multiplier)
         {
             return Err(ConfigError::Invalid(
-                "java_request_timeout_ms must be 100..=60000, java_startup_timeout_seconds 1..=600 and connection_throttle_ms at most 600000"
+                "java_request_timeout_ms must be 100..=60000, java_startup_timeout_seconds 1..=600 connection_throttle_ms at most 600000 and world_sync_interval_ms at most 10000, moved_too_quickly_multiplier 1..=1000"
                     .into(),
             ));
         }

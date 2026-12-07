@@ -105,7 +105,8 @@ fn main() -> ExitCode {
 }
 
 fn start(mut args: Arguments) -> Result<()> {
-    let plain = !args.init && !args.check_config && !args.status_only && args.import_blocks.is_none();
+    let plain =
+        !args.init && !args.check_config && !args.status_only && args.import_blocks.is_none();
     if plain
         && args.directory == Path::new(".")
         && let Some(target) = setup::windows_install(&args.directory)?

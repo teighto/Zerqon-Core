@@ -1,16 +1,17 @@
 use crate::runtime::World;
 use zerqon_blocks::{Catalog, StateId};
 
-const MAX_HORIZONTAL_SQUARED: f64 = 100.0;
-const MAX_VERTICAL: f64 = 10.0;
+const VANILLA_LIMIT_SQUARED: f64 = 100.0;
 const SAFE_FALL: f64 = 3.0;
 const HOVER_LIMIT: u32 = 80;
 const HALF_WIDTH: f64 = 0.3;
 
-pub fn too_fast(previous: [f64; 3], next: [f64; 3]) -> bool {
-    let dx = next[0] - previous[0];
-    let dz = next[2] - previous[2];
-    dx * dx + dz * dz > MAX_HORIZONTAL_SQUARED || (next[1] - previous[1]).abs() > MAX_VERTICAL
+/// `multiplier` is Spigot's `moved-too-quickly-multiplier`; 1 is the vanilla limit.
+pub fn too_fast(previous: [f64; 3], next: [f64; 3], multiplier: u32) -> bool {
+    let distance: f64 = (0..3)
+        .map(|axis| (next[axis] - previous[axis]).powi(2))
+        .sum();
+    distance > VANILLA_LIMIT_SQUARED * f64::from(multiplier)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -145,9 +146,11 @@ mod tests {
 
     #[test]
     fn speed_limit_follows_vanilla_moved_too_quickly_threshold() {
-        assert!(!too_fast([0.0, 64.0, 0.0], [6.0, 64.0, 7.0]));
-        assert!(too_fast([0.0, 64.0, 0.0], [8.0, 64.0, 7.0]));
-        assert!(too_fast([0.0, 64.0, 0.0], [0.0, 80.0, 0.0]));
+        assert!(!too_fast([0.0, 64.0, 0.0], [6.0, 64.0, 7.0], 1));
+        assert!(too_fast([0.0, 64.0, 0.0], [8.0, 64.0, 7.0], 1));
+        assert!(too_fast([0.0, 64.0, 0.0], [0.0, 80.0, 0.0], 1));
+        assert!(!too_fast([0.0, 64.0, 0.0], [20.0, 64.0, 20.0], 10));
+        assert!(too_fast([0.0, 64.0, 0.0], [30.0, 64.0, 30.0], 10));
     }
 
     #[test]

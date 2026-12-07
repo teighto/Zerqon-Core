@@ -111,38 +111,52 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     Ok(result)
 }
 
+pub fn encode_frame(
+    payload: &[u8],
+    compression: Option<usize>,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    if payload.is_empty() || payload.len() > 2_097_151 {
+        return Err(Error::Invalid("invalid frame size"));
+    }
+    match compression {
+        None => {
+            put_varint(payload.len() as i32, out);
+            out.extend_from_slice(payload);
+        }
+        Some(threshold) if payload.len() < threshold => {
+            if payload.len() >= 2_097_151 {
+                return Err(Error::Invalid("frame too large"));
+            }
+            put_varint(payload.len() as i32 + 1, out);
+            out.push(0);
+            out.extend_from_slice(payload);
+        }
+        Some(_) => {
+            let mut body = Vec::with_capacity(payload.len() / 2 + 8);
+            put_varint(payload.len() as i32, &mut body);
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(&mut body, flate2::Compression::fast());
+            encoder.write_all(payload)?;
+            encoder.finish()?;
+            if body.len() > 2_097_151 {
+                return Err(Error::Invalid("frame too large"));
+            }
+            put_varint(body.len() as i32, out);
+            out.extend_from_slice(&body);
+        }
+    }
+    Ok(())
+}
+
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
     compression: Option<usize>,
 ) -> Result<(), Error> {
-    if payload.is_empty() || payload.len() > 2_097_151 {
-        return Err(Error::Invalid("invalid frame size"));
-    }
-    let mut framed = Vec::new();
-    let body = match compression {
-        None => payload,
-        Some(threshold) => {
-            if payload.len() >= threshold {
-                put_varint(payload.len() as i32, &mut framed);
-                let mut encoder =
-                    flate2::write::ZlibEncoder::new(&mut framed, flate2::Compression::fast());
-                encoder.write_all(payload)?;
-                encoder.finish()?;
-            } else {
-                framed.push(0);
-                framed.extend_from_slice(payload);
-            }
-            framed.as_slice()
-        }
-    };
-    if body.len() > 2_097_151 {
-        return Err(Error::Invalid("frame too large"));
-    }
-    let mut prefix = Vec::with_capacity(3);
-    put_varint(body.len() as i32, &mut prefix);
-    writer.write_all(&prefix).await?;
-    writer.write_all(body).await?;
+    let mut framed = Vec::with_capacity(payload.len() + 6);
+    encode_frame(payload, compression, &mut framed)?;
+    writer.write_all(&framed).await?;
     writer.flush().await?;
     Ok(())
 }

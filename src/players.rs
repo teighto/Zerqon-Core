@@ -166,7 +166,7 @@ struct ReplicatedPlayer {
     spawn_revision: u64,
 }
 struct TrackingPackets {
-    spawn: PacketBatch,
+    spawn: std::cell::OnceCell<PacketBatch>,
     movement: [Bytes; 2],
     latency: Bytes,
 }
@@ -662,6 +662,15 @@ impl Players {
                 )
             })
             .collect();
+        let destinations: BTreeMap<_, _> = current
+            .keys()
+            .map(|uuid| {
+                let player = &inner[uuid];
+                (*uuid, (player.outbound.clone(), player.disconnect.clone()))
+            })
+            .collect();
+        self.tracking_dirty.store(false, Ordering::Relaxed);
+        drop(inner);
         let packets: BTreeMap<_, _> = current
             .iter()
             .map(|(&uuid, player)| {
@@ -671,7 +680,7 @@ impl Players {
                 (
                     uuid,
                     TrackingPackets {
-                        spawn: spawn_packets(uuid, player, self.player_type),
+                        spawn: std::cell::OnceCell::new(),
                         movement: [
                             entity_packets::position_sync(
                                 player.id,
@@ -689,8 +698,8 @@ impl Players {
             })
             .collect();
         for (&observer_uuid, observer) in &current {
-            let destination = &inner[&observer_uuid];
-            if *destination.disconnect.borrow() {
+            let (outbound, disconnect) = &destinations[&observer_uuid];
+            if *disconnect.borrow() {
                 continue;
             }
             let old_observer = previous
@@ -742,7 +751,13 @@ impl Players {
                         && self.visible(old.position, observer.position)
                 });
                 if !was_visible {
-                    batch.extend(encoded.spawn.iter().cloned());
+                    batch.extend(
+                        encoded
+                            .spawn
+                            .get_or_init(|| spawn_packets(uuid, player, self.player_type))
+                            .iter()
+                            .cloned(),
+                    );
                 } else if let Some(old) = old {
                     if player.position != old.position {
                         batch.extend(encoded.movement.iter().cloned());
@@ -755,13 +770,12 @@ impl Players {
                 }
             }
             if !batch.is_empty() {
-                enqueue(destination, batch);
+                send_or_disconnect(outbound, disconnect, batch);
             }
         }
         // Failed enqueues permanently disconnect their observer. Every remaining
         // observer has the same last-enqueued baseline, in its reliable FIFO.
         *previous = current;
-        self.tracking_dirty.store(false, Ordering::Relaxed);
         Ok(())
     }
     pub fn snapshots(&self) -> Result<Vec<PlayerSnapshot>, PlayerError> {
@@ -1172,11 +1186,19 @@ impl Drop for PlayerHandle {
     }
 }
 fn enqueue(player: &Player, batch: impl Into<PacketBatch>) {
-    if *player.disconnect.borrow() {
+    send_or_disconnect(&player.outbound, &player.disconnect, batch);
+}
+
+fn send_or_disconnect(
+    outbound: &mpsc::Sender<PacketBatch>,
+    disconnect: &watch::Sender<bool>,
+    batch: impl Into<PacketBatch>,
+) {
+    if *disconnect.borrow() {
         return;
     }
-    if player.outbound.try_send(batch.into()).is_err() {
-        player.disconnect.send_replace(true);
+    if outbound.try_send(batch.into()).is_err() {
+        disconnect.send_replace(true);
     }
 }
 fn profile_packet(identity: &Identity, game_mode: GameMode) -> Bytes {

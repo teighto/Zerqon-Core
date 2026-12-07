@@ -21,27 +21,119 @@ pub enum MobKind {
     Pig,
     Cow,
     Zombie,
+    Sheep,
+    Chicken,
+    Spider,
+    Creeper,
 }
 
+pub const CREEPER_FUSE: u8 = 30;
+
 impl MobKind {
+    pub const ALL: [Self; 7] = [
+        Self::Pig,
+        Self::Cow,
+        Self::Sheep,
+        Self::Chicken,
+        Self::Zombie,
+        Self::Spider,
+        Self::Creeper,
+    ];
+    const PASSIVE: [Self; 4] = [Self::Pig, Self::Cow, Self::Sheep, Self::Chicken];
+    const HOSTILE: [Self; 3] = [Self::Zombie, Self::Spider, Self::Creeper];
+
     pub fn step_height(self) -> f32 {
         0.6
     }
     pub fn dimensions(self) -> [f64; 2] {
-        match self {
-            Self::Pig => [f64::from(0.9_f32), f64::from(0.9_f32)],
-            Self::Cow => [f64::from(0.9_f32), f64::from(1.4_f32)],
-            Self::Zombie => [f64::from(0.6_f32), f64::from(1.95_f32)],
-        }
+        let [width, height] = match self {
+            Self::Pig => [0.9_f32, 0.9],
+            Self::Cow => [0.9, 1.4],
+            Self::Zombie => [0.6, 1.95],
+            Self::Sheep => [0.9, 1.3],
+            Self::Chicken => [0.4, 0.7],
+            Self::Spider => [1.4, 0.9],
+            Self::Creeper => [0.6, 1.7],
+        };
+        [f64::from(width), f64::from(height)]
     }
     pub fn maximum_health(self) -> f32 {
-        if self == Self::Zombie { 20.0 } else { 10.0 }
+        match self {
+            Self::Zombie | Self::Creeper => 20.0,
+            Self::Spider => 16.0,
+            Self::Pig | Self::Cow => 10.0,
+            Self::Sheep => 8.0,
+            Self::Chicken => 4.0,
+        }
     }
     pub fn identifier(self) -> &'static str {
         match self {
             Self::Pig => "minecraft:pig",
             Self::Cow => "minecraft:cow",
             Self::Zombie => "minecraft:zombie",
+            Self::Sheep => "minecraft:sheep",
+            Self::Chicken => "minecraft:chicken",
+            Self::Spider => "minecraft:spider",
+            Self::Creeper => "minecraft:creeper",
+        }
+    }
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.strip_prefix("minecraft:").unwrap_or(name);
+        Self::ALL
+            .into_iter()
+            .find(|kind| &kind.identifier()["minecraft:".len()..] == name)
+    }
+    pub fn eats(self, item: &str) -> bool {
+        match self {
+            Self::Cow | Self::Sheep => item == "minecraft:wheat",
+            Self::Pig => matches!(
+                item,
+                "minecraft:carrot" | "minecraft:potato" | "minecraft:beetroot"
+            ),
+            Self::Chicken => matches!(
+                item,
+                "minecraft:wheat_seeds"
+                    | "minecraft:melon_seeds"
+                    | "minecraft:pumpkin_seeds"
+                    | "minecraft:beetroot_seeds"
+                    | "minecraft:torchflower_seeds"
+                    | "minecraft:pitcher_pod"
+            ),
+            Self::Zombie | Self::Spider | Self::Creeper => false,
+        }
+    }
+    pub fn hostile(self) -> bool {
+        Self::HOSTILE.contains(&self)
+    }
+    pub fn burns_in_daylight(self) -> bool {
+        self == Self::Zombie
+    }
+    pub fn attack_damage(self) -> f32 {
+        match self {
+            Self::Zombie => 3.0,
+            Self::Spider => 2.0,
+            _ => 0.0,
+        }
+    }
+    pub fn walk_speed(self) -> f64 {
+        match self {
+            Self::Zombie => 0.115,
+            Self::Spider => 0.15,
+            Self::Creeper => 0.1,
+            Self::Chicken => 0.06,
+            _ => 0.075,
+        }
+    }
+    /// Items dropped on death: the first count is `AnimalDrop::meat`, the second `leather`.
+    pub fn loot(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::Pig => ("minecraft:porkchop", None),
+            Self::Cow => ("minecraft:beef", Some("minecraft:leather")),
+            Self::Sheep => ("minecraft:mutton", Some("minecraft:white_wool")),
+            Self::Chicken => ("minecraft:chicken", Some("minecraft:feather")),
+            Self::Zombie => ("minecraft:rotten_flesh", None),
+            Self::Spider => ("minecraft:string", None),
+            Self::Creeper => ("minecraft:gunpowder", None),
         }
     }
 }
@@ -74,6 +166,8 @@ pub struct Mob {
     pub love_ticks: u16,
     #[serde(default, skip_serializing_if = "zero_fire")]
     pub fire_ticks: u8,
+    #[serde(default, skip_serializing_if = "zero_fire")]
+    pub fuse: u8,
 }
 fn zero_fire(ticks: &u8) -> bool {
     *ticks == 0
@@ -90,7 +184,7 @@ impl Mob {
         self.kind.dimensions().map(|value| value * self.scale())
     }
     pub fn can_feed(&self) -> bool {
-        self.kind != MobKind::Zombie && (self.age < 0 || (self.age == 0 && self.love_ticks == 0))
+        !self.kind.hostile() && (self.age < 0 || (self.age == 0 && self.love_ticks == 0))
     }
 }
 
@@ -157,6 +251,7 @@ pub enum RemovalReason {
     Killed,
     Void,
     Explicit,
+    Exploded,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -195,6 +290,10 @@ pub enum EntityChange {
         id: i32,
         uuid: Uuid,
         reason: RemovalReason,
+    },
+    Exploded {
+        id: i32,
+        position: [f64; 3],
     },
     AttackPlayer {
         attacker: i32,
@@ -288,6 +387,7 @@ impl EntityWorld {
             wander_target: [position[0], position[2]],
             wander_ticks: 0,
             attack_cooldown: 0,
+            fuse: 0,
             age: 0,
             forced_age: 0,
             love_ticks: 0,
@@ -310,6 +410,7 @@ impl EntityWorld {
         let targets = player_index(players);
         let mut changes = Vec::new();
         let mut void = Vec::new();
+        let mut exploded = Vec::new();
         let mut moved_buckets = Vec::new();
         let mut path_budget = 8usize;
         let mut neighbors = BTreeMap::<(i32, i32), Vec<(i32, [f64; 3])>>::new();
@@ -396,7 +497,7 @@ impl EntityWorld {
             let path_budget_before = path_budget;
             let brain = self.brains.entry(mob.id).or_default();
             mob.attack_cooldown = mob.attack_cooldown.saturating_sub(1);
-            let target = if mob.kind == MobKind::Zombie {
+            let target = if mob.kind.hostile() {
                 nearest_player(mob.position, &targets)
             } else {
                 food.iter()
@@ -485,13 +586,7 @@ impl EntityWorld {
             let dx = waypoint[0] - mob.position[0];
             let dz = waypoint[2] - mob.position[2];
             let length = dx.hypot(dz);
-            let speed = if panic {
-                0.15
-            } else if mob.kind == MobKind::Zombie {
-                0.115
-            } else {
-                0.075
-            };
+            let speed = if panic { 0.15 } else { mob.kind.walk_speed() };
             let close = !panic
                 && animal_goal.map_or_else(
                     || {
@@ -649,23 +744,35 @@ impl EntityWorld {
                 void.push(mob.id);
                 continue;
             }
-            if let Some(player) =
-                target.filter(|player| mob.kind == MobKind::Zombie && player.attackable)
-            {
+            let mut swelling = false;
+            if let Some(player) = target.filter(|player| mob.kind.hostile() && player.attackable) {
                 let mut eye = mob.position;
                 eye[1] += mob.dimensions()[1] * 0.85;
                 let mut target_eye = player.position;
                 target_eye[1] += 1.62;
-                if mob.attack_cooldown == 0
-                    && distance_squared(mob.position, player.position) <= 3.24
+                let distance = distance_squared(mob.position, player.position);
+                if mob.kind == MobKind::Creeper {
+                    swelling = distance <= 9.0 && physics::line_clear(eye, target_eye, world);
+                } else if mob.attack_cooldown == 0
+                    && distance <= reach_squared(mob.kind)
                     && physics::line_clear(eye, target_eye, world)
                 {
                     changes.push(EntityChange::AttackPlayer {
                         attacker: mob.id,
                         player: player.id,
-                        damage: 3.0,
+                        damage: mob.kind.attack_damage(),
                     });
                     mob.attack_cooldown = 20;
+                }
+            }
+            if mob.kind == MobKind::Creeper {
+                mob.fuse = if swelling {
+                    mob.fuse.saturating_add(1)
+                } else {
+                    mob.fuse.saturating_sub(1)
+                };
+                if mob.fuse >= CREEPER_FUSE {
+                    exploded.push(mob.id);
                 }
             }
             if old != (mob.position, mob.yaw, mob.on_ground) {
@@ -687,6 +794,15 @@ impl EntityWorld {
                 changes.push(change);
             }
         }
+        for id in exploded {
+            let Some(position) = self.entities.get(&id).map(|mob| mob.position) else {
+                continue;
+            };
+            if let Ok(change) = self.remove_with_reason(id, RemovalReason::Exploded) {
+                changes.push(change);
+                changes.push(EntityChange::Exploded { id, position });
+            }
+        }
         changes
     }
     pub fn damage(&mut self, id: i32, amount: f32) -> Result<Vec<EntityChange>, EntityError> {
@@ -694,26 +810,29 @@ impl EntityWorld {
             return Err(EntityError::Invalid("damage must be finite and positive"));
         }
         let mob = self.entities.get_mut(&id).ok_or(EntityError::Missing)?;
-        if amount >= mob.health && !mob.is_baby() && matches!(mob.kind, MobKind::Pig | MobKind::Cow)
-        {
+        if amount >= mob.health && !mob.is_baby() {
             if self.pending_loot.len() >= MAX_ENTITIES {
                 return Err(EntityError::Capacity);
             }
-            let meat = 1 + (random(&mut self.random_state) % 3) as u8;
-            let leather = if mob.kind == MobKind::Cow {
-                (random(&mut self.random_state) % 3) as u8
-            } else {
-                0
+            let mut roll = |range: u64| (random(&mut self.random_state) % range) as u8;
+            let (meat, leather) = match mob.kind {
+                MobKind::Pig => (1 + roll(3), 0),
+                MobKind::Cow => (1 + roll(3), roll(3)),
+                MobKind::Sheep => (1 + roll(2), 1),
+                MobKind::Chicken => (1, roll(3)),
+                MobKind::Zombie | MobKind::Spider | MobKind::Creeper => (roll(3), 0),
             };
-            self.pending_loot.insert(
-                mob.uuid,
-                AnimalDrop {
-                    kind: mob.kind,
-                    position: mob.position,
-                    meat,
-                    leather,
-                },
-            );
+            if meat > 0 || leather > 0 {
+                self.pending_loot.insert(
+                    mob.uuid,
+                    AnimalDrop {
+                        kind: mob.kind,
+                        position: mob.position,
+                        meat,
+                        leather,
+                    },
+                );
+            }
         }
         mob.health = (mob.health - amount).max(0.0);
         mob.love_ticks = 0;
@@ -734,7 +853,7 @@ impl EntityWorld {
         wet: bool,
     ) -> Result<Vec<EntityChange>, EntityError> {
         let mob = self.entities.get_mut(&id).ok_or(EntityError::Missing)?;
-        if mob.kind != MobKind::Zombie {
+        if !mob.kind.burns_in_daylight() {
             return Ok(Vec::new());
         }
         let was_burning = mob.fire_ticks > 0;
@@ -837,7 +956,7 @@ impl EntityWorld {
         {
             return Ok(None);
         }
-        if a.kind == MobKind::Zombie
+        if a.kind.hostile()
             || a.kind != b.kind
             || a.age != 0
             || b.age != 0
@@ -874,6 +993,7 @@ impl EntityWorld {
             wander_target: [position[0], position[2]],
             wander_ticks: 0,
             attack_cooldown: 0,
+            fuse: 0,
             age: -24000,
             forced_age: 0,
             love_ticks: 0,
@@ -904,7 +1024,7 @@ impl EntityWorld {
         }
         let changes = self.damage(id, amount)?;
         if let Some(mob) = self.entities.get_mut(&id) {
-            if mob.kind != MobKind::Zombie {
+            if !mob.kind.hostile() {
                 let brain = self.brains.entry(id).or_default();
                 brain.panic_until = self.tick + 80;
                 brain.flee_from = attacker;
@@ -1024,11 +1144,17 @@ impl EntityWorld {
             || snapshot.pending_loot.iter().any(|(id, drop)| {
                 id.is_nil()
                     || !valid_position(drop.position)
-                    || !(1..=3).contains(&drop.meat)
+                    || drop.meat > 3
+                    || drop.leather > 2
+                    || (drop.meat == 0 && drop.leather == 0)
                     || match drop.kind {
-                        MobKind::Pig => drop.leather != 0,
-                        MobKind::Cow => drop.leather > 2,
-                        MobKind::Zombie => true,
+                        MobKind::Pig => drop.meat == 0 || drop.leather != 0,
+                        MobKind::Cow => drop.meat == 0,
+                        MobKind::Sheep => drop.meat == 0 || drop.meat > 2 || drop.leather != 1,
+                        MobKind::Chicken => drop.meat != 1,
+                        MobKind::Zombie | MobKind::Spider | MobKind::Creeper => {
+                            drop.meat > 2 || drop.leather != 0
+                        }
                     }
             })
         {
@@ -1150,10 +1276,10 @@ impl EntityWorld {
             {
                 continue;
             }
-            let kind = match random(&mut self.random_state) % if hostile_allowed { 3 } else { 2 } {
-                0 => MobKind::Pig,
-                1 => MobKind::Cow,
-                _ => MobKind::Zombie,
+            let kind = if hostile_allowed && random(&mut self.random_state).is_multiple_of(3) {
+                MobKind::HOSTILE[(random(&mut self.random_state) % 3) as usize]
+            } else {
+                MobKind::PASSIVE[(random(&mut self.random_state) % 4) as usize]
             };
             match self.spawn_space(position, kind, world) {
                 Ok(true) => {}
@@ -1223,6 +1349,11 @@ impl EntityWorld {
             reason,
         })
     }
+}
+
+fn reach_squared(kind: MobKind) -> f64 {
+    let reach = kind.dimensions()[0] * 2.0;
+    (reach * reach + 0.6).max(3.24)
 }
 
 const DIRECTIONS: [[f64; 2]; 8] = [

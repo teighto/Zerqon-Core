@@ -938,29 +938,19 @@ impl InventoryService {
             let Some(current) = current.as_ref() else {
                 continue;
             };
-            let mut kinds = std::collections::BTreeSet::new();
+            let mut held = Vec::new();
             for stack in [current.selected_stack(), &current.slots()[45]]
                 .into_iter()
                 .flatten()
             {
-                let name = &self.catalog.item(stack.item())?.key;
-                if name == "minecraft:wheat" {
-                    kinds.insert(0);
-                }
-                if matches!(
-                    name.as_str(),
-                    "minecraft:carrot" | "minecraft:potato" | "minecraft:beetroot"
-                ) {
-                    kinds.insert(1);
-                }
+                held.push(self.catalog.item(stack.item())?.key.clone());
             }
-            for kind in kinds {
+            for kind in zerqon_entities::MobKind::ALL {
+                if !held.iter().any(|name| kind.eats(name)) {
+                    continue;
+                }
                 result.push((
-                    if kind == 0 {
-                        zerqon_entities::MobKind::Cow
-                    } else {
-                        zerqon_entities::MobKind::Pig
-                    },
+                    kind,
                     zerqon_entities::PlayerTarget {
                         id: player.id,
                         position: player.position.xyz,

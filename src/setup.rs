@@ -128,7 +128,9 @@ pub fn pause_on_exit() {
     }
 }
 
-pub fn windows_install(directory: &Path) -> Result<Option<PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
+pub fn windows_install(
+    directory: &Path,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
     if !cfg!(windows) || !bundled() || !interactive() {
         return Ok(None);
     }
@@ -140,14 +142,19 @@ pub fn windows_install(directory: &Path) -> Result<Option<PathBuf>, Box<dyn std:
         .map(|home| PathBuf::from(home).join("Zerqon"))
         .unwrap_or_else(|| current.clone());
     println!();
-    println!("Zerqon {} — Minecraft 26.3 server", env!("CARGO_PKG_VERSION"));
+    println!(
+        "Zerqon {} — Minecraft 26.3 server",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("Installer / Установщик");
     println!();
-    let target = PathBuf::from(ask(
-        "Install folder / Папка установки",
-        &default.to_string_lossy(),
-    )?
-    .trim_matches('"'));
+    let target = PathBuf::from(
+        ask(
+            "Install folder / Папка установки",
+            &default.to_string_lossy(),
+        )?
+        .trim_matches('"'),
+    );
     fs::create_dir_all(&target)?;
     let target = fs::canonicalize(&target)?;
     let executable = std::env::current_exe()?;

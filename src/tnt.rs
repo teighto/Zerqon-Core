@@ -168,6 +168,37 @@ impl TntService {
         })
     }
 
+    pub(crate) async fn remove_all(&self) -> Result<usize> {
+        let mut live = self.live.lock().await;
+        let count = live.active.len();
+        live.active.clear();
+        self.paused.store(0, Ordering::Relaxed);
+        self.counters(&live);
+        self.synchronize(&mut live, false)?;
+        Ok(count)
+    }
+
+    pub(crate) async fn summon(&self, position: [f64; 3], fuse: u16) -> Result<i32> {
+        if !position
+            .iter()
+            .all(|value| value.is_finite() && value.abs() < 30_000_000.0)
+        {
+            return Err("TNT position is outside the world".into());
+        }
+        self.world.check_available()?;
+        let mut live = self.live.lock().await;
+        if live.active.len() >= MAX_ACTIVE {
+            return Err("TNT active limit reached".into());
+        }
+        let mut entity = self.primed(position.map(|value| value.floor() as i32), fuse)?;
+        entity.body.position = position;
+        let id = entity.id;
+        live.active.insert(id, entity);
+        self.counters(&live);
+        self.synchronize(&mut live, false)?;
+        Ok(id)
+    }
+
     pub async fn tick(&self, tick: u64) -> Result<()> {
         let mut live = self.live.lock().await;
         if live.active.is_empty() && live.visible.is_empty() {

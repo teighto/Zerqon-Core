@@ -4,7 +4,7 @@ use crate::{
     players::{PlayerSnapshot, Position},
     world_view,
 };
-use std::net::IpAddr;
+use std::{net::IpAddr, sync::Arc};
 use uuid::Uuid;
 
 fn joined(args: &[String]) -> String {
@@ -460,11 +460,16 @@ impl State {
         )])
     }
 
-    pub(super) fn kill_command(
+    pub(super) async fn kill_command(
         &self,
         source: CommandSource<'_>,
         args: &[String],
     ) -> Result<Vec<String>> {
+        if let [selector] = args
+            && let Some(filter) = selector.strip_prefix("@e")
+        {
+            return self.kill_entities(filter).await;
+        }
         let player = match args {
             [] => self.source_player(source)?,
             [name] => self.online_player(name)?,
@@ -479,12 +484,46 @@ impl State {
         }
     }
 
+    async fn kill_entities(&self, filter: &str) -> Result<Vec<String>> {
+        let kind = match filter {
+            "" => None,
+            filter => {
+                let inner = filter
+                    .strip_prefix('[')
+                    .and_then(|rest| rest.strip_suffix(']'))
+                    .and_then(|rest| rest.strip_prefix("type="))
+                    .ok_or("Supported entity selectors: @e and @e[type=<entity>]")?;
+                Some(inner.strip_prefix("minecraft:").unwrap_or(inner).to_owned())
+            }
+        };
+        let mut count = 0;
+        if kind.as_deref().is_none_or(|kind| kind == "tnt")
+            && let Some(tnt) = &self.tnt
+        {
+            count += tnt.remove_all().await?;
+        }
+        let mob = match kind.as_deref() {
+            None => None,
+            Some("tnt") => return Ok(vec![format!("Killed {count} entities")]),
+            Some(name) => Some(
+                zerqon_entities::MobKind::from_name(name)
+                    .ok_or_else(|| format!("Unknown entity type: {name}"))?,
+            ),
+        };
+        if let Some(mobs) = &self.mobs {
+            count += mobs.remove_all(mob).await?;
+        }
+        Ok(vec![format!("Killed {count} entities")])
+    }
+
     pub(super) async fn save_command(&self) -> Result<Vec<String>> {
         if let Some(inventories) = &self.inventories {
             inventories.checkpoint_all().await?;
         }
         if let Some(world) = &self.world {
             world.check_available()?;
+            let store = Arc::clone(&world.store);
+            tokio::task::spawn_blocking(move || store.sync()).await??;
         }
         Ok(vec!["Saved the game".into()])
     }

@@ -331,34 +331,52 @@ fn bitset(value: u64, out: &mut Vec<u8>) {
 }
 
 fn encode_skylight(heights: &[u32; 256], out: &mut Vec<u8>) {
+    let lowest = heights.iter().copied().min().unwrap_or(0) as i32;
+    let highest = heights.iter().copied().max().unwrap_or(0) as i32;
     let mut sky_mask = 0_u64;
     let mut empty_sky = 0_u64;
+    let mut count = 0;
     let mut layers = Vec::new();
+    let mut layer = [0_u8; SECTION_VOLUME / 2];
     for section in 0..SECTION_COUNT + 2 {
-        let mut layer = [0_u8; SECTION_VOLUME / 2];
-        for index in 0..SECTION_VOLUME {
-            let y = (section as i32 - 1) * 16 + (index / 256) as i32;
-            if y >= heights[index % 256] as i32 {
-                layer[index / 2] |= 15 << ((index % 2) * 4);
-            }
-        }
-        if layer.iter().all(|byte| *byte == 0) {
+        let base = (section as i32 - 1) * 16;
+        if base + 15 < lowest {
             empty_sky |= 1 << section;
-        } else {
-            sky_mask |= 1 << section;
-            layers.push(layer);
+            continue;
         }
+        put_varint(layer.len() as i32, &mut layers);
+        if base >= highest {
+            layers.resize(layers.len() + layer.len(), 0xff);
+        } else {
+            layer.fill(0);
+            for (index, height) in (0..SECTION_VOLUME).zip(heights.iter().cycle()) {
+                if base + (index / 256) as i32 >= *height as i32 {
+                    layer[index / 2] |= 15 << ((index % 2) * 4);
+                }
+            }
+            if layer.iter().all(|byte| *byte == 0) {
+                layers.truncate(layers.len() - varint_len(layer.len()));
+                empty_sky |= 1 << section;
+                continue;
+            }
+            layers.extend_from_slice(&layer);
+        }
+        sky_mask |= 1 << section;
+        count += 1;
     }
     bitset(sky_mask, out);
     bitset(0, out);
     bitset(empty_sky, out);
     bitset((1 << (SECTION_COUNT + 2)) - 1, out);
-    put_varint(layers.len() as i32, out);
-    for layer in layers {
-        put_varint(layer.len() as i32, out);
-        out.extend_from_slice(&layer);
-    }
+    put_varint(count, out);
+    out.extend_from_slice(&layers);
     out.push(0);
+}
+
+fn varint_len(value: usize) -> usize {
+    let mut encoded = Vec::with_capacity(5);
+    put_varint(value as i32, &mut encoded);
+    encoded.len()
 }
 
 pub fn chunk_center(x: i32, z: i32) -> Vec<u8> {
@@ -434,4 +452,63 @@ pub fn command_tree(commands: &[&str]) -> Vec<u8> {
     }
     out.push(0);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_skylight(heights: &[u32; 256], out: &mut Vec<u8>) {
+        let mut sky_mask = 0_u64;
+        let mut empty_sky = 0_u64;
+        let mut layers = Vec::new();
+        for section in 0..SECTION_COUNT + 2 {
+            let mut layer = [0_u8; SECTION_VOLUME / 2];
+            for index in 0..SECTION_VOLUME {
+                let y = (section as i32 - 1) * 16 + (index / 256) as i32;
+                if y >= heights[index % 256] as i32 {
+                    layer[index / 2] |= 15 << ((index % 2) * 4);
+                }
+            }
+            if layer.iter().all(|byte| *byte == 0) {
+                empty_sky |= 1 << section;
+            } else {
+                sky_mask |= 1 << section;
+                layers.push(layer);
+            }
+        }
+        bitset(sky_mask, out);
+        bitset(0, out);
+        bitset(empty_sky, out);
+        bitset((1 << (SECTION_COUNT + 2)) - 1, out);
+        put_varint(layers.len() as i32, out);
+        for layer in layers {
+            put_varint(layer.len() as i32, out);
+            out.extend_from_slice(&layer);
+        }
+        out.push(0);
+    }
+
+    #[test]
+    fn skylight_matches_the_per_block_reference() {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut cases = vec![[0; 256], [64; 256], [400; 256], [17; 256]];
+        for spread in [1, 8, 40, 300] {
+            let mut heights = [0; 256];
+            for height in &mut heights {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *height = 60 + seed % spread;
+            }
+            cases.push(heights);
+        }
+        for heights in cases {
+            let mut fast = Vec::new();
+            let mut reference = Vec::new();
+            encode_skylight(&heights, &mut fast);
+            reference_skylight(&heights, &mut reference);
+            assert_eq!(fast, reference);
+        }
+    }
 }
