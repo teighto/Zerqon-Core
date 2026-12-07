@@ -347,6 +347,12 @@ pub trait WorldQuery {
     fn loaded_at(&self, _x: i32, _z: i32) -> bool {
         true
     }
+    fn floor_below(&self, _x: i32, _y: i32, _z: i32, _depth: i32) -> Option<f64> {
+        None
+    }
+    fn block_light_near(&self, _x: i32, _y: i32, _z: i32) -> u8 {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1812,6 +1818,14 @@ impl EntityWorld {
         if players.is_empty() {
             return Ok(None);
         }
+        let hostile = self
+            .entities
+            .values()
+            .filter(|mob| mob.kind.hostile())
+            .count();
+        let passive = self.entities.len() - hostile;
+        let hostile_room = hostile < 30 * players.len();
+        let passive_room = passive < 12 * players.len() && (self.tick / 20).is_multiple_of(20);
         for _ in 0..8 {
             let player = players[(random(&mut self.random_state) % players.len() as u64) as usize];
             let x = player.position[0].floor() as i32
@@ -1820,8 +1834,19 @@ impl EntityWorld {
             let z = player.position[2].floor() as i32
                 + (random(&mut self.random_state) % 97) as i32
                 - 48;
-            let Some(y) = world.surface_height(x, z) else {
+            let Some(surface) = world.surface_height(x, z) else {
                 continue;
+            };
+            let cave = hostile_room && random(&mut self.random_state).is_multiple_of(2);
+            let y = if cave {
+                let start = player.position[1].floor() as i32 - 40
+                    + (random(&mut self.random_state) % 56) as i32;
+                match world.floor_below(x, start, z, 24) {
+                    Some(y) if y + 2.0 < surface => y,
+                    _ => continue,
+                }
+            } else {
+                surface
             };
             if world.water_at(x, y.floor() as i32, z) {
                 continue;
@@ -1837,18 +1862,15 @@ impl EntityWorld {
             {
                 continue;
             }
-            let hostile = self
-                .entities
-                .values()
-                .filter(|mob| mob.kind.hostile())
-                .count();
-            let passive = self.entities.len() - hostile;
-            let kind = if hostile_allowed && hostile < 30 * players.len() {
+            let kind = if cave || (hostile_allowed && hostile_room) {
+                if world.block_light_near(x, y.floor() as i32, z) > 0 {
+                    continue;
+                }
                 MobKind::HOSTILE[(random(&mut self.random_state) % 4) as usize]
-            } else if passive < 12 * players.len() {
+            } else if passive_room || (!hostile_allowed && passive < 12 * players.len()) {
                 MobKind::PASSIVE[(random(&mut self.random_state) % 4) as usize]
             } else {
-                return Ok(None);
+                continue;
             };
             match self.spawn_space(position, kind, world) {
                 Ok(true) => {}

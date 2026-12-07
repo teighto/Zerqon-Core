@@ -459,3 +459,62 @@ proptest! {
         actual.sort();expected.sort();prop_assert_eq!(actual,expected);
     }
 }
+
+struct Cave {
+    lit: bool,
+}
+impl WorldQuery for Cave {
+    fn block_solid(&self, _x: i32, y: i32, _z: i32) -> bool {
+        y < 20 || (30..64).contains(&y)
+    }
+    fn surface_y(&self, _x: i32, _z: i32) -> Option<i32> {
+        Some(64)
+    }
+    fn floor_below(&self, x: i32, y: i32, z: i32, depth: i32) -> Option<f64> {
+        (y - depth..=y)
+            .rev()
+            .find(|&y| {
+                self.block_solid(x, y, z)
+                    && !self.block_solid(x, y + 1, z)
+                    && !self.block_solid(x, y + 2, z)
+            })
+            .map(|y| f64::from(y) + 1.0)
+    }
+    fn block_light_near(&self, _x: i32, _y: i32, _z: i32) -> u8 {
+        if self.lit { 10 } else { 0 }
+    }
+}
+
+#[test]
+fn hostile_mobs_spawn_in_dark_caves_during_the_day_but_not_near_light() {
+    let players = [PlayerTarget {
+        id: 90,
+        position: [0.0, 22.0, 0.0],
+        attackable: true,
+    }];
+    let mut dark = EntityWorld::new(5, 64).unwrap();
+    let mut caves = 0;
+    for id in 1..=40 {
+        if let Some(EntityChange::Spawned(mob)) = dark
+            .try_natural_spawn(&Cave { lit: false }, &players, false, || {
+                (id, Uuid::from_u128(id as u128))
+            })
+            .unwrap()
+            && mob.position[1] < 64.0
+        {
+            assert!(mob.kind.hostile());
+            assert_eq!(mob.position[1], 20.0);
+            caves += 1;
+        }
+    }
+    assert!(caves > 0, "no hostile mob spawned in the dark cave");
+    let mut lit = EntityWorld::new(5, 64).unwrap();
+    for id in 1..=40 {
+        let spawned = lit
+            .try_natural_spawn(&Cave { lit: true }, &players, false, || {
+                (id, Uuid::from_u128(id as u128))
+            })
+            .unwrap();
+        assert!(!matches!(spawned, Some(EntityChange::Spawned(mob)) if mob.kind.hostile()));
+    }
+}

@@ -359,9 +359,7 @@ impl Mobs {
             }
             return self.flush_locked().await;
         }
-        let natural = self.config.natural_spawning
-            && tick.is_multiple_of(20)
-            && (tick.is_multiple_of(400) || self.world.dark_outside()?);
+        let natural = self.config.natural_spawning && tick.is_multiple_of(20);
         let no_work = {
             let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
             live.engine.is_empty()
@@ -1317,6 +1315,70 @@ impl WorldQuery for ChunkView {
     fn surface_y(&self, x: i32, z: i32) -> Option<i32> {
         self.surface_height(x, z).map(|height| height.ceil() as i32)
     }
+    fn floor_below(&self, x: i32, y: i32, z: i32, depth: i32) -> Option<f64> {
+        let open = |y: i32| matches!(self.block_collision(x, y, z), BlockCollision::Empty);
+        let top = y.min(MIN_Y + WORLD_HEIGHT as i32 - 3);
+        for y in (top - depth.max(0)..=top).rev() {
+            if y <= MIN_Y {
+                return None;
+            }
+            if matches!(self.block_collision(x, y, z), BlockCollision::Full)
+                && open(y + 1)
+                && open(y + 2)
+            {
+                return Some(f64::from(y) + 1.0);
+            }
+            if let BlockCollision::Static(boxes) = self.block_collision(x, y, z)
+                && boxes.iter().any(|bounds| {
+                    bounds.max[1] >= 1.0
+                        && bounds.min[0] <= 0.0
+                        && bounds.max[0] >= 1.0
+                        && bounds.min[2] <= 0.0
+                        && bounds.max[2] >= 1.0
+                })
+                && open(y + 1)
+                && open(y + 2)
+            {
+                return Some(f64::from(y) + 1.0);
+            }
+        }
+        None
+    }
+    fn block_light_near(&self, x: i32, y: i32, z: i32) -> u8 {
+        let mut brightest = 0u8;
+        for dx in -14_i32..=14 {
+            for dz in -14_i32..=14 {
+                let flat = dx.abs() + dz.abs();
+                if flat > 14 {
+                    continue;
+                }
+                let Some(chunk) = self
+                    .chunks
+                    .get(&((x + dx).div_euclid(16), (z + dz).div_euclid(16)))
+                else {
+                    continue;
+                };
+                let (lx, lz) = ((x + dx).rem_euclid(16) as u8, (z + dz).rem_euclid(16) as u8);
+                for dy in -(14 - flat)..=(14 - flat) {
+                    let Some(state) = chunk.get_block(lx, y + dy, lz) else {
+                        continue;
+                    };
+                    if state == 0 {
+                        continue;
+                    }
+                    let emission = zerqon_blocks::light(state).0;
+                    let distance = (flat + dy.abs()) as u8;
+                    if emission > distance {
+                        brightest = brightest.max(emission - distance);
+                        if brightest >= 14 {
+                            return brightest;
+                        }
+                    }
+                }
+            }
+        }
+        brightest
+    }
     fn surface_height(&self, x: i32, z: i32) -> Option<f64> {
         if !self.loaded_at(x, z) {
             return None;
@@ -1380,6 +1442,16 @@ mod tests {
             .unwrap();
         chunks.push(Arc::new(center));
         ChunkView::new(chunks, blocks)
+    }
+
+    #[test]
+    fn chunk_view_finds_cave_floors_and_torch_light() {
+        let view = shape_view("minecraft:torch", &[]);
+        assert_eq!(view.block_light_near(1, 65, 1), 13);
+        assert_eq!(view.block_light_near(1, 64, 9), 6);
+        assert_eq!(view.block_light_near(15, 64, 15), 0);
+        assert_eq!(view.floor_below(6, 70, 6, 24), Some(64.0));
+        assert_eq!(view.floor_below(6, 70, 6, 3), None);
     }
 
     #[test]
