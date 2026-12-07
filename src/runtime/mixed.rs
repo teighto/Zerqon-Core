@@ -243,12 +243,18 @@ pub(super) async fn edit_item(
             Err("Player is dead or no longer connected".into())
         };
     }
-    let position = state
+    let position = match state
         .players
         .snapshot_of(uuid)?
         .filter(|p| p.id == entity_id)
-        .ok_or("Player session ended")?
-        .position;
+    {
+        Some(player) => player.position,
+        None if finishing => state
+            .players
+            .last_position(uuid, entity_id)?
+            .ok_or("Player session ended")?,
+        None => return Err("Player session ended".into()),
+    };
     let permit = Arc::clone(&world.inflight).acquire_owned().await?;
     let key = SessionKey {
         uuid,

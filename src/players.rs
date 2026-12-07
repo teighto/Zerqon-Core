@@ -787,6 +787,15 @@ impl Players {
             .collect())
     }
 
+    /// The last known position of a registered session, active or already leaving.
+    pub fn last_position(&self, uuid: Uuid, id: i32) -> Result<Option<Position>, PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner
+            .get(&uuid)
+            .filter(|player| player.id == id)
+            .map(|player| player.position))
+    }
+
     pub fn snapshot_of(&self, uuid: Uuid) -> Result<Option<PlayerSnapshot>, PlayerError> {
         let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         Ok(inner

@@ -2177,6 +2177,25 @@ async fn playable_survival_mining_placement_feeding_and_zombie_attack() {
         tokio::time::sleep(Duration::from_millis(1100)).await;
         client.send(41, &destroy_body(3, block, 504)).await;
         ack(&mut client, 504, false).await;
+        let step = |position: [f64; 3]| {
+            let mut body = Vec::new();
+            for coordinate in position {
+                body.extend_from_slice(&coordinate.to_be_bytes());
+            }
+            body.push(1);
+            body
+        };
+        let origin = client.position;
+        client.send(30, &step([2.5, 63.0, 0.5])).await;
+        timeout(Duration::from_secs(5), async {
+            while client.snapshot.slots[36].is_none() {
+                let (id, body) = client.read().await;
+                client.inspect(id, &body).await;
+            }
+        })
+        .await
+        .expect("mined dirt was not picked up");
+        client.send(30, &step(origin)).await;
         assert_eq!(client.snapshot.slots[36].as_ref().unwrap().item, dirt);
         assert_eq!(client.snapshot.slots[36].as_ref().unwrap().count, 1);
         client.send(66, &place_body([2, 62, 0], 505)).await;
