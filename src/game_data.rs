@@ -158,6 +158,23 @@ impl GameData {
             Ok(result)
         };
         let menu_types = ids("minecraft:menu")?;
+        crate::entity_packets::install(crate::entity_packets::Registries {
+            damage_types: registry_data
+                .registries
+                .iter()
+                .find(|registry| registry.name == "minecraft:damage_type")
+                .map(|registry| {
+                    registry
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .map(|(index, entry)| (entry.id.clone(), index as i32))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            sounds: ids("minecraft:sound_event")?,
+            items: ids("minecraft:item")?,
+        });
         let block_types = ids("minecraft:block")?;
         let block_entities = ids("minecraft:block_entity_type")?;
         let container_types = [

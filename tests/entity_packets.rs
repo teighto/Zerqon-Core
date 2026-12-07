@@ -364,3 +364,53 @@ fn live_packet_constructors_reject_nonfinite_state_and_invalid_item_stacks() {
             .is_err()
     );
 }
+
+#[test]
+fn mob_feedback_packets_follow_the_original_layouts() {
+    assert_eq!(
+        entity_packets::hurt(7, "minecraft:generic", None),
+        [43, 7, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        entity_packets::sound_entity("minecraft:entity.zombie.ambient", 5, 7, 1.0, 1.0, 0),
+        None
+    );
+    assert_eq!(entity_packets::main_hand(7, "minecraft:bow"), None);
+    entity_packets::install(entity_packets::Registries {
+        damage_types: [("minecraft:player_attack".to_string(), 34)].into(),
+        sounds: [("minecraft:entity.zombie.ambient".to_string(), 1500)].into(),
+        items: [("minecraft:bow".to_string(), 900)].into(),
+    });
+    assert_eq!(
+        entity_packets::hurt(7, "minecraft:player_attack", Some(3)),
+        [25, 7, 34, 4, 4, 0]
+    );
+    let sound =
+        entity_packets::sound_entity("minecraft:entity.zombie.ambient", 5, 7, 1.0, 0.5, 9).unwrap();
+    let mut body = &sound[1..];
+    assert_eq!(get_varint(&mut body).unwrap(), 1501);
+    assert_eq!(get_varint(&mut body).unwrap(), 5);
+    assert_eq!(get_varint(&mut body).unwrap(), 7);
+    assert_eq!(take(&mut body, 4).unwrap(), 1.0f32.to_be_bytes());
+    assert_eq!(take(&mut body, 4).unwrap(), 0.5f32.to_be_bytes());
+    assert_eq!(take(&mut body, 8).unwrap(), 9i64.to_be_bytes());
+    assert!(body.is_empty());
+    let equipment = entity_packets::main_hand(7, "minecraft:bow").unwrap();
+    let mut body = &equipment[1..];
+    assert_eq!(get_varint(&mut body).unwrap(), 7);
+    assert_eq!(take(&mut body, 1).unwrap(), [0]);
+    assert_eq!(get_varint(&mut body).unwrap(), 1);
+    assert_eq!(get_varint(&mut body).unwrap(), 900);
+    assert_eq!(body, [0, 0]);
+    assert_eq!(
+        entity_packets::creeper_swell(7, false),
+        [101, 7, 16, 1, 0xff, 0xff, 0xff, 0xff, 0x0f, 255]
+    );
+    assert_eq!(entity_packets::mob_flags(7, true), [101, 7, 15, 0, 4, 255]);
+    assert_eq!(entity_packets::swing(7), [2, 7, 0]);
+    assert_eq!(entity_packets::arrow_in_ground(7), [101, 7, 10, 8, 1, 255]);
+    let arrow =
+        entity_packets::add_projectile(8, Uuid::nil(), 5, [0.0; 3], [0.0, 0.0, 1.0], 7).unwrap();
+    assert_eq!(arrow.last(), Some(&7));
+    assert!(entity_packets::add_projectile(8, Uuid::nil(), 5, [f64::NAN; 3], [0.0; 3], 7).is_err());
+}

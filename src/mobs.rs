@@ -14,7 +14,8 @@ use std::{
 };
 use uuid::Uuid;
 use zerqon_entities::{
-    BlockCollision, EntityChange, EntityWorld, Mob, MobKind, PlayerTarget, WorldQuery,
+    BlockCollision, DamageCause, EntityChange, EntityWorld, Mob, MobKind, MobSound, PlayerTarget,
+    RemovalReason, WorldQuery,
 };
 use zerqon_world::{Chunk, MIN_Y, WORLD_HEIGHT};
 
@@ -41,9 +42,104 @@ type Dispatch = Vec<(Uuid, i32, PacketBatch)>;
 struct LiveMobs {
     engine: EntityWorld,
     visible: HashMap<Observer, BTreeSet<i32>>,
-    last_yaw: BTreeMap<i32, f32>,
+    last_head: BTreeMap<i32, u8>,
     last_attack: HashMap<Observer, Instant>,
+    arrows: Vec<Arrow>,
     dirty: bool,
+}
+
+struct Arrow {
+    id: i32,
+    owner: i32,
+    kind: MobKind,
+    position: [f64; 3],
+    velocity: [f64; 3],
+    age: u16,
+    stuck: bool,
+    viewers: Vec<Observer>,
+}
+
+pub fn display_name(kind: MobKind) -> &'static str {
+    match kind {
+        MobKind::Pig => "Pig",
+        MobKind::Cow => "Cow",
+        MobKind::Zombie => "Zombie",
+        MobKind::Sheep => "Sheep",
+        MobKind::Chicken => "Chicken",
+        MobKind::Spider => "Spider",
+        MobKind::Creeper => "Creeper",
+        MobKind::Skeleton => "Skeleton",
+    }
+}
+
+fn sound_name(kind: MobKind, sound: MobSound) -> Option<String> {
+    let name = &kind.identifier()["minecraft:".len()..];
+    match sound {
+        MobSound::Ambient if kind.has_ambient_sound() => {
+            Some(format!("minecraft:entity.{name}.ambient"))
+        }
+        MobSound::Step if kind != MobKind::Creeper => Some(format!("minecraft:entity.{name}.step")),
+        MobSound::Primed => Some("minecraft:entity.creeper.primed".into()),
+        MobSound::Shoot => Some("minecraft:entity.skeleton.shoot".into()),
+        _ => None,
+    }
+}
+
+fn damage_type(cause: DamageCause) -> (&'static str, Option<i32>) {
+    match cause {
+        DamageCause::Generic => ("minecraft:generic", None),
+        DamageCause::Player(id) => ("minecraft:player_attack", Some(id)),
+        DamageCause::Mob => ("minecraft:mob_attack", None),
+        DamageCause::Fall => ("minecraft:fall", None),
+        DamageCause::Fire => ("minecraft:on_fire", None),
+        DamageCause::Explosion => ("minecraft:explosion", None),
+        DamageCause::Arrow => ("minecraft:arrow", None),
+    }
+}
+
+fn noise() -> f32 {
+    (Uuid::new_v4().as_u128() as u32) as f32 / u32::MAX as f32
+}
+
+pub fn weapon(item: Option<&str>) -> (f32, f32) {
+    let Some(item) = item else {
+        return (1.0, 4.0);
+    };
+    let name = item.strip_prefix("minecraft:").unwrap_or(item);
+    let tier = |prefix: &str| -> Option<usize> {
+        [
+            "wooden",
+            "golden",
+            "stone",
+            "copper",
+            "iron",
+            "diamond",
+            "netherite",
+        ]
+        .iter()
+        .position(|material| prefix == *material)
+    };
+    let Some((material, tool)) = name.rsplit_once('_') else {
+        return match name {
+            "trident" => (9.0, 1.1),
+            "mace" => (6.0, 0.6),
+            _ => (1.0, 4.0),
+        };
+    };
+    let Some(index) = tier(material) else {
+        return (1.0, 4.0);
+    };
+    match tool {
+        "sword" => ([4.0, 4.0, 5.0, 5.0, 6.0, 7.0, 8.0][index], 1.6),
+        "axe" => (
+            [7.0, 7.0, 9.0, 9.0, 9.0, 9.0, 10.0][index],
+            [0.8, 1.0, 0.8, 0.8, 0.9, 1.0, 1.0][index],
+        ),
+        "pickaxe" => ([2.0, 2.0, 3.0, 3.0, 4.0, 5.0, 6.0][index], 1.2),
+        "shovel" => ([2.5, 2.5, 3.5, 3.5, 4.5, 5.5, 6.5][index], 1.0),
+        "hoe" => (1.0, [1.0, 1.0, 2.0, 2.0, 3.0, 4.0, 4.0][index]),
+        _ => (1.0, 4.0),
+    }
 }
 
 impl Mobs {
@@ -232,8 +328,9 @@ impl Mobs {
             live: Arc::new(Mutex::new(LiveMobs {
                 engine,
                 visible: HashMap::new(),
-                last_yaw: BTreeMap::new(),
+                last_head: BTreeMap::new(),
                 last_attack: HashMap::new(),
+                arrows: Vec::new(),
                 dirty: false,
             })),
             serial: tokio::sync::Mutex::new(()),
@@ -262,10 +359,15 @@ impl Mobs {
             }
             return self.flush_locked().await;
         }
-        let natural = self.config.natural_spawning && tick.is_multiple_of(200);
+        let natural = self.config.natural_spawning
+            && tick.is_multiple_of(20)
+            && (tick.is_multiple_of(400) || self.world.dark_outside()?);
         let no_work = {
             let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
-            live.engine.is_empty() && !live.dirty && live.visible.values().all(BTreeSet::is_empty)
+            live.engine.is_empty()
+                && live.arrows.is_empty()
+                && !live.dirty
+                && live.visible.values().all(BTreeSet::is_empty)
         };
         if no_work && !natural {
             return Ok(());
@@ -320,9 +422,39 @@ impl Mobs {
                     } = change
                         && let Some(mob) = live.engine.get(*attacker)
                     {
-                        players.mob_attack(*player, mob.position, *damage)?;
+                        players.mob_attack(
+                            *player,
+                            mob.position,
+                            *damage,
+                            (*attacker, display_name(mob.kind), false),
+                        )?;
                     }
                 }
+                for change in &changes {
+                    if let EntityChange::ShootArrow {
+                        shooter,
+                        origin,
+                        velocity,
+                    } = change
+                    {
+                        let kind = live
+                            .engine
+                            .get(*shooter)
+                            .map_or(MobKind::Skeleton, |mob| mob.kind);
+                        live.arrows.push(Arrow {
+                            id: ids.next()?,
+                            owner: *shooter,
+                            kind,
+                            position: *origin,
+                            velocity: *velocity,
+                            age: 0,
+                            stuck: false,
+                            viewers: Vec::new(),
+                        });
+                    }
+                }
+                let arrow_packets =
+                    live.tick_arrows(&view, &targets, &observers, &data, radius, &players)?;
                 for change in &changes {
                     if let EntityChange::PhysicsBlocked { id, reason } = change {
                         tracing::debug!(id,%reason,"Mob physics paused");
@@ -375,11 +507,9 @@ impl Mobs {
                 } else {
                     None
                 };
-                Ok((
-                    live.batches(&observers, &changes, &data, radius)?,
-                    save_error,
-                    explosions,
-                ))
+                let mut batches = live.batches(&observers, &changes, &data, radius)?;
+                batches.extend(arrow_packets);
+                Ok((batches, save_error, explosions))
             })
             .await?;
         self.players.dispatch_batches(batches)?;
@@ -503,16 +633,23 @@ impl Mobs {
         Ok(count)
     }
 
-    pub async fn attack(&self, uuid: Uuid, player_id: i32, target: i32) -> Result<()> {
+    pub async fn attack(
+        &self,
+        uuid: Uuid,
+        player_id: i32,
+        target: i32,
+        held: Option<String>,
+    ) -> Result<()> {
         let _serial = self.serial.lock().await;
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
         let observers = self.players.snapshots()?;
-        let attacker = observers
+        let attacker_position = observers
             .iter()
             .find(|player| player.uuid == uuid && player.id == player_id)
             .ok_or("attacker is no longer connected")?
-            .position
-            .xyz;
+            .position;
+        let attacker = attacker_position.xyz;
+        let (base, speed) = weapon(held.as_deref());
         let players = self.players.clone();
         let live = Arc::clone(&self.live);
         let data = Arc::clone(&self.data);
@@ -528,26 +665,74 @@ impl Mobs {
                 let view = ChunkView::new(world.cached_chunks()?, blocks);
                 let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
                 let observer = (uuid, player_id);
-                if live
-                    .last_attack
+                if !live
+                    .visible
                     .get(&observer)
-                    .is_some_and(|last| last.elapsed() < Duration::from_millis(500))
-                    || !live
-                        .visible
-                        .get(&observer)
-                        .is_some_and(|ids| ids.contains(&target))
+                    .is_some_and(|ids| ids.contains(&target))
                     || !live.engine.reachable_from(target, attacker, &view)
+                    || live.engine.get(target).is_none_or(|mob| !mob.alive())
                 {
                     return Ok(Vec::new());
                 }
-                let before = live.engine.snapshot();
-                let changes = live.engine.damage_with_knockback(target, 4.0, attacker)?;
-                persist_mutation(&mut live, &path, before, capacity)?;
-                if !changes.is_empty() {
-                    players.exhaust(uuid, player_id, 0.1)?;
+                let elapsed = live
+                    .last_attack
+                    .get(&observer)
+                    .map_or(Duration::from_secs(60), Instant::elapsed);
+                let ticks = elapsed.as_secs_f32() * 20.0;
+                let strength = ((ticks + 0.5) / (20.0 / speed)).clamp(0.0, 1.0);
+                let critical = strength > 0.9 && !attacker_position.on_ground;
+                let mut amount = base * (0.2 + strength * strength * 0.8);
+                if critical {
+                    amount *= 1.5;
                 }
+                let before = live.engine.snapshot();
+                let changes = live.engine.attacked(
+                    target,
+                    amount,
+                    attacker,
+                    DamageCause::Player(player_id),
+                )?;
+                persist_mutation(&mut live, &path, before, capacity)?;
                 live.last_attack.insert(observer, Instant::now());
-                live.batches(&observers, &changes, &data, radius)
+                if changes.is_empty() {
+                    return live.batches(&observers, &changes, &data, radius);
+                }
+                players.exhaust(uuid, player_id, 0.1)?;
+                let sound = if critical {
+                    "minecraft:entity.player.attack.crit"
+                } else if strength > 0.9 {
+                    "minecraft:entity.player.attack.strong"
+                } else {
+                    "minecraft:entity.player.attack.weak"
+                };
+                let mut extra: Vec<Bytes> = Vec::new();
+                if let Some(packet) = entity_packets::sound_entity(
+                    sound,
+                    7,
+                    player_id,
+                    1.0,
+                    1.0,
+                    Uuid::new_v4().as_u128() as i64,
+                ) {
+                    extra.push(packet.into());
+                }
+                if critical {
+                    let mut packet = vec![2];
+                    zerqon_protocol::codec::put_varint(target, &mut packet);
+                    packet.push(4);
+                    extra.push(packet.into());
+                }
+                let mut batches = live.batches(&observers, &changes, &data, radius)?;
+                if !extra.is_empty() {
+                    for player in &observers {
+                        if (player.position.xyz[0] - attacker[0]).abs() <= radius
+                            && (player.position.xyz[2] - attacker[2]).abs() <= radius
+                        {
+                            batches.push((player.uuid, player.id, extra.clone().into()));
+                        }
+                    }
+                }
+                Ok(batches)
             })
             .await?;
         self.players.dispatch_batches(batches)?;
@@ -707,10 +892,74 @@ impl LiveMobs {
                     && previous.contains(id)
                 {
                     batch.push(Bytes::from(entity_packets::mob_health(*id, *health)));
-                    // Original non-player LivingEntity.getHurtDir() returns zero.
-                    batch.push(entity_packets::hurt_animation(*id, 0.0)?.into());
+                }
+                if let EntityChange::Hurt { id, cause } = change
+                    && previous.contains(id)
+                {
+                    let (name, source) = damage_type(*cause);
+                    batch.push(entity_packets::hurt(*id, name, source).into());
                     if let Some(mob) = self.engine.get(*id) {
                         batch.push(entity_packets::entity_motion(*id, mob.velocity)?.into());
+                    }
+                }
+                if let EntityChange::Died { id } = change
+                    && previous.contains(id)
+                {
+                    batch.push(entity_packets::entity_event(*id, 3).into());
+                }
+                if let EntityChange::Removed {
+                    id,
+                    reason: RemovalReason::Killed,
+                    ..
+                } = change
+                    && previous.contains(id)
+                {
+                    batch.push(entity_packets::entity_event(*id, 60).into());
+                }
+                if let EntityChange::Swing { id } = change
+                    && previous.contains(id)
+                {
+                    batch.push(entity_packets::swing(*id).into());
+                }
+                if let EntityChange::Swell { id, active } = change
+                    && previous.contains(id)
+                {
+                    batch.push(entity_packets::creeper_swell(*id, *active).into());
+                }
+                if let EntityChange::Aggressive { id, active } = change
+                    && previous.contains(id)
+                {
+                    batch.push(entity_packets::mob_flags(*id, *active).into());
+                }
+                if let EntityChange::Drawing { id, active } = change
+                    && previous.contains(id)
+                {
+                    batch.push(entity_packets::using_item(*id, u8::from(*active)).into());
+                }
+                if let EntityChange::Sound { id, sound } = change
+                    && previous.contains(id)
+                    && let Some(mob) = self.engine.get(*id)
+                    && let Some(name) = sound_name(mob.kind, *sound)
+                {
+                    let (volume, pitch) = match sound {
+                        MobSound::Step => (0.15, 1.0),
+                        MobSound::Primed => (1.0, 0.5),
+                        MobSound::Shoot => (1.0, 1.0 / (noise() * 0.4 + 0.8)),
+                        MobSound::Ambient => (
+                            1.0,
+                            (noise() - noise()) * 0.2 + if mob.is_baby() { 1.5 } else { 1.0 },
+                        ),
+                    };
+                    let source = if mob.kind.hostile() { 5 } else { 6 };
+                    if let Some(packet) = entity_packets::sound_entity(
+                        &name,
+                        source,
+                        *id,
+                        volume,
+                        pitch,
+                        Uuid::new_v4().as_u128() as i64,
+                    ) {
+                        batch.push(packet.into());
                     }
                 }
             }
@@ -733,11 +982,11 @@ impl LiveMobs {
                         .into(),
                     );
                     if self
-                        .last_yaw
+                        .last_head
                         .get(&mob.id)
-                        .is_none_or(|yaw| yaw.to_bits() != mob.yaw.to_bits())
+                        .is_none_or(|head| *head != head_angle(mob.head_yaw))
                     {
-                        batch.push(entity_packets::head_rotation(mob.id, mob.yaw).into());
+                        batch.push(entity_packets::head_rotation(mob.id, mob.head_yaw).into());
                     }
                 }
             }
@@ -746,9 +995,206 @@ impl LiveMobs {
                 dispatch.push((player.uuid, player.id, batch.into()));
             }
         }
-        self.last_yaw = mobs.iter().map(|mob| (mob.id, mob.yaw)).collect();
+        self.last_head = mobs
+            .iter()
+            .map(|mob| (mob.id, head_angle(mob.head_yaw)))
+            .collect();
         Ok(dispatch)
     }
+
+    fn tick_arrows(
+        &mut self,
+        view: &ChunkView,
+        targets: &[PlayerTarget],
+        observers: &[PlayerSnapshot],
+        data: &GameData,
+        radius: f64,
+        players: &WorldPlayers,
+    ) -> Result<Dispatch> {
+        let mut packets: HashMap<Observer, Vec<Bytes>> = HashMap::new();
+        let arrow_type = data.entity_type("minecraft:arrow");
+        let mut remaining = Vec::with_capacity(self.arrows.len());
+        for mut arrow in std::mem::take(&mut self.arrows) {
+            if arrow.age == 0 {
+                let Some(kind) = arrow_type else {
+                    continue;
+                };
+                let spawn: Bytes = entity_packets::add_projectile(
+                    arrow.id,
+                    Uuid::new_v4(),
+                    kind,
+                    arrow.position,
+                    arrow.velocity,
+                    arrow.owner,
+                )?
+                .into();
+                for player in observers {
+                    if (player.position.xyz[0] - arrow.position[0]).abs() <= radius
+                        && (player.position.xyz[2] - arrow.position[2]).abs() <= radius
+                    {
+                        let observer = (player.uuid, player.id);
+                        arrow.viewers.push(observer);
+                        packets.entry(observer).or_default().push(spawn.clone());
+                    }
+                }
+            }
+            arrow.age = arrow.age.saturating_add(1);
+            let mut removed = arrow.age > if arrow.stuck { 600 } else { 200 };
+            if arrow.stuck {
+                if arrow.age.is_multiple_of(20) && !point_blocked(view, arrow.position) {
+                    removed = true;
+                }
+            } else if !removed {
+                let start = arrow.position;
+                let end = [
+                    start[0] + arrow.velocity[0],
+                    start[1] + arrow.velocity[1],
+                    start[2] + arrow.velocity[2],
+                ];
+                let hit_player = targets
+                    .iter()
+                    .filter_map(|player| {
+                        segment_box(start, end, player.position).map(|t| (t, player))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                let length = arrow.velocity.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let steps = (length / 0.1).ceil().max(1.0) as usize;
+                let mut block_hit = None;
+                for step in 1..=steps {
+                    let t = step as f64 / steps as f64;
+                    let point = [
+                        start[0] + arrow.velocity[0] * t,
+                        start[1] + arrow.velocity[1] * t,
+                        start[2] + arrow.velocity[2] * t,
+                    ];
+                    if point_blocked(view, point) {
+                        let back = (step - 1) as f64 / steps as f64;
+                        block_hit = Some((
+                            t,
+                            [
+                                start[0] + arrow.velocity[0] * back,
+                                start[1] + arrow.velocity[1] * back,
+                                start[2] + arrow.velocity[2] * back,
+                            ],
+                        ));
+                        break;
+                    }
+                }
+                match (hit_player, block_hit) {
+                    (Some((t, player)), block) if block.is_none_or(|(b, _)| t <= b) => {
+                        if player.attackable {
+                            let damage = (length as f32 * 2.0).ceil().clamp(1.0, 20.0);
+                            players.mob_attack(
+                                player.id,
+                                [
+                                    start[0] - arrow.velocity[0],
+                                    start[1],
+                                    start[2] - arrow.velocity[2],
+                                ],
+                                damage,
+                                (arrow.owner, display_name(arrow.kind), true),
+                            )?;
+                        }
+                        removed = true;
+                    }
+                    (_, Some((_, point))) => {
+                        arrow.position = point;
+                        arrow.velocity = [0.0; 3];
+                        arrow.stuck = true;
+                        arrow.age = 1;
+                        let sync: Bytes =
+                            entity_packets::position_sync(arrow.id, point, 0.0, 0.0, false).into();
+                        let ground: Bytes = entity_packets::arrow_in_ground(arrow.id).into();
+                        let sound = entity_packets::sound_entity(
+                            "minecraft:entity.arrow.hit",
+                            5,
+                            arrow.id,
+                            1.0,
+                            1.2 / (noise() * 0.2 + 0.9),
+                            Uuid::new_v4().as_u128() as i64,
+                        );
+                        for viewer in &arrow.viewers {
+                            let batch = packets.entry(*viewer).or_default();
+                            batch.push(sync.clone());
+                            batch.push(ground.clone());
+                            if let Some(sound) = &sound {
+                                batch.push(sound.clone().into());
+                            }
+                        }
+                    }
+                    _ => {
+                        arrow.position = end;
+                        arrow.velocity = arrow.velocity.map(|v| v * 0.99);
+                        arrow.velocity[1] -= 0.05;
+                        if !arrow.position.iter().all(|v| v.is_finite())
+                            || arrow.position[1] < -128.0
+                        {
+                            removed = true;
+                        }
+                    }
+                }
+            }
+            if removed {
+                let packet: Bytes = entity_packets::remove_entities(&[arrow.id]).into();
+                for viewer in &arrow.viewers {
+                    packets.entry(*viewer).or_default().push(packet.clone());
+                }
+            } else {
+                remaining.push(arrow);
+            }
+        }
+        self.arrows = remaining;
+        Ok(packets
+            .into_iter()
+            .map(|((uuid, id), batch)| (uuid, id, batch.into()))
+            .collect())
+    }
+}
+
+fn head_angle(yaw: f32) -> u8 {
+    (yaw * 256.0 / 360.0).floor() as i32 as u8
+}
+
+fn point_blocked(view: &ChunkView, point: [f64; 3]) -> bool {
+    let cell = point.map(|v| v.floor() as i32);
+    match view.block_collision(cell[0], cell[1], cell[2]) {
+        BlockCollision::Empty => false,
+        BlockCollision::Full | BlockCollision::Unavailable | BlockCollision::Unsupported => true,
+        BlockCollision::Static(boxes) => {
+            let local = [
+                point[0] - f64::from(cell[0]),
+                point[1] - f64::from(cell[1]),
+                point[2] - f64::from(cell[2]),
+            ];
+            boxes.iter().any(|bounds| {
+                (0..3).all(|axis| (bounds.min[axis]..=bounds.max[axis]).contains(&local[axis]))
+            })
+        }
+    }
+}
+
+fn segment_box(start: [f64; 3], end: [f64; 3], feet: [f64; 3]) -> Option<f64> {
+    let min = [feet[0] - 0.55, feet[1] - 0.25, feet[2] - 0.55];
+    let max = [feet[0] + 0.55, feet[1] + 2.05, feet[2] + 0.55];
+    let mut low = 0.0_f64;
+    let mut high = 1.0_f64;
+    for axis in 0..3 {
+        let delta = end[axis] - start[axis];
+        if delta.abs() < 1e-9 {
+            if start[axis] < min[axis] || start[axis] > max[axis] {
+                return None;
+            }
+        } else {
+            let a = (min[axis] - start[axis]) / delta;
+            let b = (max[axis] - start[axis]) / delta;
+            low = low.max(a.min(b));
+            high = high.min(a.max(b));
+            if low > high {
+                return None;
+            }
+        }
+    }
+    Some(low)
 }
 
 fn persist_mutation(
@@ -793,6 +1239,21 @@ fn spawn_packets(mob: &Mob, data: &GameData) -> Result<PacketBatch> {
     }
     if mob.fire_ticks > 0 {
         packets.push(entity_packets::on_fire(mob.id, true).into());
+    }
+    packets.push(entity_packets::head_rotation(mob.id, mob.head_yaw).into());
+    if mob.kind == MobKind::Skeleton
+        && let Some(packet) = entity_packets::main_hand(mob.id, "minecraft:bow")
+    {
+        packets.push(packet.into());
+    }
+    if mob.aggressive {
+        packets.push(entity_packets::mob_flags(mob.id, true).into());
+    }
+    if mob.kind == MobKind::Creeper && mob.fuse > 0 {
+        packets.push(entity_packets::creeper_swell(mob.id, true).into());
+    }
+    if mob.draw_ticks > 0 {
+        packets.push(entity_packets::using_item(mob.id, 1).into());
     }
     Ok(packets.into())
 }
@@ -1133,7 +1594,7 @@ mod tests {
         {
             let mut live = mobs.live.lock().unwrap();
             let mut snapshot = live.engine.snapshot();
-            snapshot.entities[0].position[1] = -79.99;
+            snapshot.entities[0].position[1] = -127.99;
             snapshot.entities[0].velocity[1] = -0.1;
             live.engine = EntityWorld::restore(snapshot, 128).unwrap();
         }

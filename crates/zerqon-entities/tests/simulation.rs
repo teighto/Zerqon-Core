@@ -30,7 +30,7 @@ fn falling_mob_lands_without_floor_drift() {
     let cow = world.get(1).unwrap();
     assert_eq!(cow.position[1], 64.0);
     assert!(cow.on_ground);
-    assert_eq!(cow.velocity[1], 0.0);
+    assert!((cow.velocity[1] + 0.0784).abs() < 1e-6);
 }
 
 #[test]
@@ -81,12 +81,31 @@ fn damage_updates_health_then_removes_dead_entity_and_index() {
     spawn(&mut world, 1, MobKind::Pig, [0.0, 64.0, 0.0]);
     assert!(world.damage(1, f32::NAN).is_err());
     let changes = world.damage(1, 3.0).unwrap();
-    assert_eq!(changes, [EntityChange::Health { id: 1, health: 7.0 }]);
+    assert_eq!(
+        changes,
+        [
+            EntityChange::Health { id: 1, health: 7.0 },
+            EntityChange::Hurt {
+                id: 1,
+                cause: zerqon_entities::DamageCause::Generic
+            }
+        ]
+    );
+    assert!(world.damage(1, 2.0).unwrap().is_empty());
+    for _ in 0..10 {
+        world.tick(&Floor, &[]);
+    }
     let changes = world.damage(1, 7.0).unwrap();
-    assert!(matches!(
-        changes.last(),
-        Some(EntityChange::Removed { id: 1, .. })
-    ));
+    assert_eq!(changes.last(), Some(&EntityChange::Died { id: 1 }));
+    assert!(world.damage(1, 7.0).unwrap().is_empty());
+    let mut removed = false;
+    for _ in 0..20 {
+        removed |= world
+            .tick(&Floor, &[])
+            .iter()
+            .any(|change| matches!(change, EntityChange::Removed { id: 1, .. }));
+    }
+    assert!(removed);
     assert!(world.get(1).is_none());
     assert!(world.nearby([0.0, 64.0, 0.0], 5.0).unwrap().is_empty());
 }
@@ -111,7 +130,7 @@ fn attacks_apply_persistent_knockback_that_survives_the_next_ai_tick() {
         let damaged = world.get(1).unwrap();
         assert_eq!(damaged.health, kind.maximum_health() - 4.0);
         assert!(damaged.velocity[0] > 0.3);
-        assert_eq!(damaged.velocity[1], 0.4);
+        assert!(damaged.velocity[1] > 0.35 && damaged.velocity[1] <= 0.4);
         let mut restored = EntityWorld::restore(world.snapshot(), 8).unwrap();
         restored.tick(&Floor, &[]);
         assert!(
@@ -340,11 +359,13 @@ fn nearest_player_ties_use_identity_not_input_order() {
             attackable: true,
         },
     ];
-    assert_eq!(
-        first.tick(&Floor, &players),
-        second.tick(&Floor, &[players[1], players[0]])
-    );
-    assert!(first.get(1).unwrap().position[0] < 0.0);
+    for _ in 0..30 {
+        assert_eq!(
+            first.tick(&Floor, &players),
+            second.tick(&Floor, &[players[1], players[0]])
+        );
+    }
+    assert!(first.get(1).unwrap().position[0] < -1.0);
 }
 
 #[test]

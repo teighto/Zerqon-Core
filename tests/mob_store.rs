@@ -55,6 +55,11 @@ fn animal_drops_survive_restart_until_claimed() {
     let path = tempfile::tempdir().unwrap();
     let file = path.path().join("entities.zqe");
     world.damage(7, 20.0).unwrap();
+    let dying = world.snapshot();
+    assert!(EntityWorld::restore(dying, 8).is_ok());
+    for _ in 0..20 {
+        world.tick(&Floor, &[]);
+    }
     mob_store::save(&file, &world.snapshot()).unwrap();
     let mut restored = mob_store::load(&file, 8).unwrap().unwrap();
     assert!(restored.get(7).is_none());

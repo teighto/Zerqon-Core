@@ -48,13 +48,22 @@ pub(crate) fn route(
     };
     let origin = cell(start);
     let distance = |p: [f64; 3]| {
-        (p[0] - goal[0]).abs() + (p[2] - goal[2]).abs() + (p[1] - goal[1]).abs() * 0.25
+        let dx = (p[0] - goal[0]).abs();
+        let dz = (p[2] - goal[2]).abs();
+        dx.max(dz) + (std::f64::consts::SQRT_2 - 1.0) * dx.min(dz) + (p[1] - goal[1]).abs() * 0.5
+    };
+    let mut ground = BTreeMap::<Cell, Option<[f64; 3]>>::new();
+    let mut stand = |x: i32, z: i32, y: f64| {
+        *ground
+            .entry([x, (y * 2.0).round() as i32, z])
+            .or_insert_with(|| standing(world, kind, scale, x, z, y))
     };
     let mut nodes =
         BTreeMap::<Cell, ([f64; 3], Option<Cell>, f64)>::from([(origin, (start, None, 0.0))]);
     let mut open = vec![origin];
+    let mut closed = std::collections::BTreeSet::new();
     let mut best = origin;
-    for _ in 0..128 {
+    for _ in 0..256 {
         if open.is_empty() {
             break;
         }
@@ -66,6 +75,9 @@ pub(crate) fn route(
             })
             .unwrap_or(0);
         let current = open.swap_remove(index);
+        if !closed.insert(current) {
+            continue;
+        }
         let (position, _, cost) = nodes[&current];
         if distance(position) < distance(nodes[&best].0) {
             best = current;
@@ -74,15 +86,42 @@ pub(crate) fn route(
             best = current;
             break;
         }
-        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for (dx, dz) in [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+        ] {
             let (x, z) = (current[0] + dx, current[2] + dz);
-            if (x - origin[0]).abs().max((z - origin[2]).abs()) > 12 {
+            if (x - origin[0]).abs().max((z - origin[2]).abs()) > 24 {
                 continue;
             }
-            let Some(next) = standing(world, kind, scale, x, z, position[1]) else {
+            let diagonal = dx != 0 && dz != 0;
+            if diagonal {
+                let level =
+                    |p: Option<[f64; 3]>| p.is_some_and(|p| (p[1] - position[1]).abs() < 0.01);
+                if !level(stand(current[0] + dx, current[2], position[1]))
+                    || !level(stand(current[0], current[2] + dz, position[1]))
+                {
+                    continue;
+                }
+            }
+            let Some(next) = stand(x, z, position[1]) else {
                 continue;
             };
-            if next[1] - position[1] > 1.01 || position[1] - next[1] > 2.01 {
+            if next[1] - position[1] > 1.01
+                || position[1] - next[1] > 3.01
+                || (diagonal && (next[1] - position[1]).abs() > 0.01)
+            {
+                continue;
+            }
+            if world.water_at(x, next[1].floor() as i32, z)
+                && !world.water_at(current[0], position[1].floor() as i32, current[2])
+            {
                 continue;
             }
             let lift = (next[1] - position[1]).max(0.0);
@@ -104,11 +143,19 @@ pub(crate) fn route(
                 continue;
             }
             let key = cell(next);
-            let next_cost = cost + 1.0 + (next[1] - position[1]).abs() * 0.25;
+            let step = if diagonal {
+                std::f64::consts::SQRT_2
+            } else {
+                1.0
+            };
+            let next_cost = cost
+                + step
+                + (next[1] - position[1]).abs() * 0.5
+                + f64::from(u8::from(position[1] - next[1] > 1.01)) * 2.0;
             if nodes.get(&key).is_some_and(|(_, _, old)| *old <= next_cost) {
                 continue;
             }
-            if nodes.len() >= 256 {
+            if nodes.len() >= 1024 {
                 continue;
             }
             nodes.insert(key, (next, Some(current), next_cost));
@@ -125,7 +172,83 @@ pub(crate) fn route(
         };
         at = parent;
     }
+    smooth(world, kind, scale, start, result, &mut stand)
+}
+
+fn smooth(
+    world: &impl WorldQuery,
+    kind: MobKind,
+    scale: f64,
+    start: [f64; 3],
+    path: VecDeque<[f64; 3]>,
+    stand: &mut impl FnMut(i32, i32, f64) -> Option<[f64; 3]>,
+) -> VecDeque<[f64; 3]> {
+    if path.len() < 2 {
+        return path;
+    }
+    let points: Vec<_> = path.into_iter().collect();
+    let mut result = VecDeque::new();
+    let mut from = start;
+    let mut index = 0;
+    while index < points.len() {
+        let mut furthest = index;
+        for candidate in (index + 1..points.len()).take(10) {
+            if straight(world, kind, scale, from, points[candidate], stand) {
+                furthest = candidate;
+            } else {
+                break;
+            }
+        }
+        result.push_back(points[furthest]);
+        from = points[furthest];
+        index = furthest + 1;
+    }
     result
+}
+
+fn straight(
+    world: &impl WorldQuery,
+    kind: MobKind,
+    scale: f64,
+    from: [f64; 3],
+    to: [f64; 3],
+    stand: &mut impl FnMut(i32, i32, f64) -> Option<[f64; 3]>,
+) -> bool {
+    if (to[1] - from[1]).abs() > 0.01 {
+        return false;
+    }
+    let dx = to[0] - from[0];
+    let dz = to[2] - from[2];
+    let length = dx.hypot(dz);
+    let samples = (length * 3.0).ceil() as usize;
+    let half = kind.dimensions()[0] * scale / 2.0;
+    for step in 1..=samples {
+        let t = step as f64 / samples as f64;
+        let x = from[0] + dx * t;
+        let z = from[2] + dz * t;
+        for (ox, oz) in [(-half, -half), (half, -half), (-half, half), (half, half)] {
+            let floor_x = (x + ox * 0.9).floor() as i32;
+            let floor_z = (z + oz * 0.9).floor() as i32;
+            if !stand(floor_x, floor_z, from[1]).is_some_and(|p| (p[1] - from[1]).abs() < 0.01) {
+                return false;
+            }
+            if world.water_at(floor_x, from[1].floor() as i32, floor_z) {
+                return false;
+            }
+        }
+    }
+    physics::move_scaled_with_scratch(
+        from,
+        kind,
+        scale,
+        [dx, 0.0, dz],
+        false,
+        world,
+        &mut physics::Scratch::default(),
+    )
+    .is_ok_and(|movement| {
+        (movement.position[0] - to[0]).abs() + (movement.position[2] - to[2]).abs() < 0.05
+    })
 }
 
 #[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -141,6 +264,22 @@ pub struct Brain {
     #[serde(rename = "flee_from_bits", with = "crate::array_bits")]
     pub flee_from: [f64; 3],
     pub rest_until: u64,
+    #[serde(default)]
+    pub target: Option<i32>,
+    #[serde(default)]
+    pub look_player: Option<i32>,
+    #[serde(default)]
+    pub look_until: u64,
+    #[serde(default)]
+    pub look_yaw: f32,
+    #[serde(default)]
+    pub ambient: i32,
+    #[serde(default)]
+    pub walked: f32,
+    #[serde(default)]
+    pub see_time: i32,
+    #[serde(default)]
+    pub swelling: bool,
 }
 
 mod path_bits {

@@ -301,3 +301,117 @@ pub fn no_gravity(id: i32, value: bool) -> Vec<u8> {
     packet.extend_from_slice(&[5, 8, u8::from(value), 255]);
     packet
 }
+
+#[derive(Default)]
+pub struct Registries {
+    pub damage_types: std::collections::BTreeMap<String, i32>,
+    pub sounds: std::collections::BTreeMap<String, i32>,
+    pub items: std::collections::BTreeMap<String, i32>,
+}
+
+static REGISTRIES: std::sync::OnceLock<Registries> = std::sync::OnceLock::new();
+
+pub fn install(registries: Registries) {
+    let _ = REGISTRIES.set(registries);
+}
+
+fn registries() -> Option<&'static Registries> {
+    REGISTRIES.get()
+}
+
+pub fn hurt(id: i32, damage_type: &str, cause: Option<i32>) -> Vec<u8> {
+    let Some(kind) = registries().and_then(|r| r.damage_types.get(damage_type).copied()) else {
+        return hurt_animation(id, 0.0).unwrap_or_default();
+    };
+    let mut packet = vec![25];
+    put_varint(id, &mut packet);
+    put_varint(kind, &mut packet);
+    put_varint(cause.map_or(0, |cause| cause + 1), &mut packet);
+    put_varint(cause.map_or(0, |cause| cause + 1), &mut packet);
+    packet.push(0);
+    packet
+}
+
+pub fn sound_entity(
+    sound: &str,
+    source: i32,
+    id: i32,
+    volume: f32,
+    pitch: f32,
+    seed: i64,
+) -> Option<Vec<u8>> {
+    let sound = registries()?.sounds.get(sound).copied()?;
+    let mut packet = vec![118];
+    put_varint(sound + 1, &mut packet);
+    put_varint(source, &mut packet);
+    put_varint(id, &mut packet);
+    packet.extend_from_slice(&volume.to_be_bytes());
+    packet.extend_from_slice(&pitch.to_be_bytes());
+    packet.extend_from_slice(&seed.to_be_bytes());
+    Some(packet)
+}
+
+pub fn main_hand(id: i32, item: &str) -> Option<Vec<u8>> {
+    let item = registries()?.items.get(item).copied()?;
+    let mut packet = vec![104];
+    put_varint(id, &mut packet);
+    packet.push(0);
+    put_varint(1, &mut packet);
+    put_varint(item, &mut packet);
+    put_varint(0, &mut packet);
+    put_varint(0, &mut packet);
+    Some(packet)
+}
+
+pub fn creeper_swell(id: i32, active: bool) -> Vec<u8> {
+    let mut packet = vec![101];
+    put_varint(id, &mut packet);
+    packet.extend_from_slice(&[16, 1]);
+    put_varint(if active { 1 } else { -1 }, &mut packet);
+    packet.push(255);
+    packet
+}
+
+pub fn mob_flags(id: i32, aggressive: bool) -> Vec<u8> {
+    let mut packet = vec![101];
+    put_varint(id, &mut packet);
+    packet.extend_from_slice(&[15, 0, if aggressive { 4 } else { 0 }, 255]);
+    packet
+}
+
+pub fn swing(id: i32) -> Vec<u8> {
+    let mut packet = vec![2];
+    put_varint(id, &mut packet);
+    packet.push(0);
+    packet
+}
+
+pub fn arrow_in_ground(id: i32) -> Vec<u8> {
+    let mut packet = vec![101];
+    put_varint(id, &mut packet);
+    packet.extend_from_slice(&[10, 8, 1, 255]);
+    packet
+}
+
+pub fn add_projectile(
+    id: i32,
+    uuid: Uuid,
+    type_id: i32,
+    position: [f64; 3],
+    velocity: [f64; 3],
+    owner: i32,
+) -> Result<Vec<u8>, EntityPacketError> {
+    validate_entity_id(id)?;
+    validate_velocity(velocity)?;
+    if position.iter().any(|value| !value.is_finite()) {
+        return Err(EntityPacketError::Invalid("nonfinite projectile position"));
+    }
+    let horizontal = velocity[0].hypot(velocity[2]);
+    let yaw = (velocity[0].atan2(velocity[2])).to_degrees() as f32;
+    let pitch = (velocity[1].atan2(horizontal)).to_degrees() as f32;
+    let mut packet = entity_header(id, uuid, type_id, position);
+    put_lp_vec3(velocity, &mut packet);
+    packet.extend_from_slice(&[angle(pitch), angle(yaw), angle(yaw)]);
+    put_varint(owner, &mut packet);
+    Ok(packet)
+}

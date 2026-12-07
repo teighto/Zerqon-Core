@@ -317,10 +317,8 @@ impl Players {
             if before.0 != player.health {
                 let mut packets = vec![entity_packets::mob_health(player.id, player.health).into()];
                 if before.0 > player.health {
-                    let hurt = Bytes::from(
-                        entity_packets::hurt_animation(player.id, 0.0)
-                            .map_err(|_| PlayerError::Invalid)?,
-                    );
+                    let hurt =
+                        Bytes::from(entity_packets::hurt(player.id, "minecraft:starve", None));
                     enqueue(player, vec![hurt.clone()]);
                     packets.push(hurt);
                 }
@@ -410,7 +408,14 @@ impl Players {
         id: i32,
         origin: [f64; 3],
         damage: f32,
+        attacker: (i32, &str, bool),
     ) -> Result<(), PlayerError> {
+        let (attacker_id, killer, ranged) = attacker;
+        let damage_type = if ranged {
+            "minecraft:arrow"
+        } else {
+            "minecraft:mob_attack"
+        };
         if !damage.is_finite() || damage <= 0.0 || origin.iter().any(|v| !v.is_finite()) {
             return Err(PlayerError::Invalid);
         }
@@ -434,15 +439,18 @@ impl Players {
             std::time::Instant::now() + std::time::Duration::from_millis(500);
         let mut packets: Vec<Bytes> = vec![
             player.health_packet(),
-            entity_packets::hurt_animation(id, 0.0)
-                .map_err(|_| PlayerError::Invalid)?
-                .into(),
+            entity_packets::hurt(id, damage_type, Some(attacker_id)).into(),
             entity_packets::entity_motion(id, impulse)
                 .map_err(|_| PlayerError::Invalid)?
                 .into(),
         ];
         if player.health == 0.0 {
-            packets.push(crate::blast_packets::combat_kill(id, "Slain by a zombie").into());
+            let message = format!(
+                "{} was {} by {killer}",
+                player.identity.name,
+                if ranged { "shot" } else { "slain" }
+            );
+            packets.push(crate::blast_packets::combat_kill(id, &message).into());
         }
         enqueue(player, packets);
         let (position, health) = (player.position, player.health);
@@ -454,9 +462,7 @@ impl Players {
                 observer,
                 vec![
                     Bytes::from(entity_packets::mob_health(id, health)),
-                    entity_packets::hurt_animation(id, 0.0)
-                        .map_err(|_| PlayerError::Invalid)?
-                        .into(),
+                    entity_packets::hurt(id, damage_type, Some(attacker_id)).into(),
                     entity_packets::entity_motion(id, impulse)
                         .map_err(|_| PlayerError::Invalid)?
                         .into(),
@@ -517,9 +523,7 @@ impl Players {
         let dead = player.health == 0.0;
         let mut packets: Vec<Bytes> = vec![
             player.health_packet(),
-            entity_packets::hurt_animation(id, 0.0)
-                .map_err(|_| PlayerError::Invalid)?
-                .into(),
+            entity_packets::hurt(id, "minecraft:generic", None).into(),
         ];
         if dead {
             packets.push(crate::blast_packets::combat_kill(id, death_message).into());
@@ -534,9 +538,7 @@ impl Players {
                 observer,
                 vec![
                     Bytes::from(entity_packets::mob_health(id, health)),
-                    entity_packets::hurt_animation(id, 0.0)
-                        .map_err(|_| PlayerError::Invalid)?
-                        .into(),
+                    entity_packets::hurt(id, "minecraft:generic", None).into(),
                 ],
             );
         }
@@ -602,9 +604,7 @@ impl Players {
             player.hunger.exhaust(0.1);
             let mut packets: Vec<Bytes> = vec![
                 player.health_packet(),
-                entity_packets::hurt_animation(player.id, 0.0)
-                    .map_err(|_| PlayerError::Invalid)?
-                    .into(),
+                entity_packets::hurt(player.id, "minecraft:explosion", None).into(),
                 entity_packets::entity_motion(player.id, effect.impulse)
                     .map_err(|_| PlayerError::Invalid)?
                     .into(),
@@ -618,9 +618,7 @@ impl Players {
         for (id, position, health, impulse) in notifications {
             let packets: Vec<Bytes> = vec![
                 entity_packets::mob_health(id, health).into(),
-                entity_packets::hurt_animation(id, 0.0)
-                    .map_err(|_| PlayerError::Invalid)?
-                    .into(),
+                entity_packets::hurt(id, "minecraft:explosion", None).into(),
                 entity_packets::entity_motion(id, impulse)
                     .map_err(|_| PlayerError::Invalid)?
                     .into(),

@@ -2258,7 +2258,7 @@ async fn playable_survival_mining_placement_feeding_and_zombie_attack() {
         let mut attack = Vec::new();
         put_varint(cow, &mut attack);
         client.send(1, &attack).await;
-        mob_health(&mut client, cow, 6.0).await;
+        mob_health(&mut client, cow, 9.0).await;
         let mut interact = Vec::new();
         put_varint(cow, &mut interact);
         put_varint(0, &mut interact);
@@ -3391,4 +3391,70 @@ async fn nether_portal_lights_links_both_ways_and_restores_dimension_after_resta
     })
     .await
     .expect("nether portal scenario timed out");
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft26.3 data"]
+async fn skeleton_draws_bow_and_its_arrows_hurt_survival_player() {
+    timeout(Duration::from_secs(40), async {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = Server::start_in_mode(directory.path(), "survival");
+        let mut client = Client::join(&server.address, "Target").await;
+        let registry: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join(".cache/vanilla/26.3/generated/reports/registries.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let kind = |name: &str| {
+            registry["minecraft:entity_type"]["entries"][name]["protocol_id"]
+                .as_i64()
+                .unwrap() as i32
+        };
+        let (skeleton_kind, arrow_kind) = (kind("minecraft:skeleton"), kind("minecraft:arrow"));
+        server.command("summon skeleton 9.5 64 0.5");
+        let mut skeleton = None;
+        let (mut equipped, mut drawing, mut arrow, mut shot_sound) = (false, false, false, false);
+        loop {
+            let (id, body) = client.read().await;
+            client.inspect(id, &body).await;
+            let mut data = body.as_slice();
+            match id {
+                1 => {
+                    let entity = get_varint(&mut data).unwrap();
+                    take(&mut data, 16).unwrap();
+                    let entity_kind = get_varint(&mut data).unwrap();
+                    if entity_kind == skeleton_kind {
+                        skeleton = Some(entity);
+                    }
+                    arrow |= entity_kind == arrow_kind;
+                }
+                104 => equipped |= Some(get_varint(&mut data).unwrap()) == skeleton,
+                101 => {
+                    drawing |= Some(get_varint(&mut data).unwrap()) == skeleton
+                        && data.starts_with(&[8, 0, 1]);
+                }
+                118 => {
+                    get_varint(&mut data).unwrap();
+                    get_varint(&mut data).unwrap();
+                    shot_sound |= Some(get_varint(&mut data).unwrap()) == skeleton;
+                }
+                _ => {}
+            }
+            if client.health.is_some_and(|hp| hp < 20.0) {
+                break;
+            }
+        }
+        assert!(equipped, "skeleton spawned without its bow");
+        assert!(drawing, "skeleton never drew its bow");
+        assert!(arrow, "no arrow entity was spawned");
+        assert!(shot_sound, "skeleton was silent");
+        assert!(client.health.unwrap() > 0.0);
+        drop(client);
+        server.stop().await;
+    })
+    .await
+    .expect("skeleton scenario timed out");
 }

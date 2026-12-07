@@ -237,7 +237,7 @@ impl Client {
         .await
         .unwrap()
         .unwrap();
-        if matches!(packet[0], 1 | 35 | 70 | 71 | 78 | 101) {
+        if matches!(packet[0], 1 | 34 | 35 | 70 | 71 | 78 | 101) {
             self.observed.push(packet.clone());
         }
         packet
@@ -1261,29 +1261,17 @@ async fn summoned_mob_has_real_motion_damage_and_persisted_lifecycle() {
             mob_spawn(packet).is_some_and(|mob| mob.id == pig.id && mob.uuid == pig.uuid)
         })
         .await;
-    let moved = first
-        .until(|packet| packet_entity(packet, 35) == Some(pig.id))
-        .await;
-    let mut body = &moved[1..];
-    get_varint(&mut body).unwrap();
-    assert_eq!(get_varint(&mut body).unwrap(), 0);
-    let position = std::array::from_fn(|_| {
-        f64::from_be_bytes(take(&mut body, 8).unwrap().try_into().unwrap())
-    });
-    assert_ne!(
-        position, pig.position,
-        "mob must run real simulation after summon"
-    );
     second.attack(pig.id).await;
     first
-        .until(|packet| mob_health(packet) == Some((pig.id, 6.0)))
+        .until(|packet| mob_health(packet) == Some((pig.id, 9.0)))
         .await;
     let hurt = first
-        .until(|packet| packet_entity(packet, 43) == Some(pig.id))
+        .until(|packet| packet_entity(packet, 25) == Some(pig.id))
         .await;
     let mut hurt_body = &hurt[1..];
     assert_eq!(get_varint(&mut hurt_body).unwrap(), pig.id);
-    assert_eq!(hurt_body, &0.0_f32.to_be_bytes());
+    get_varint(&mut hurt_body).unwrap();
+    assert_eq!(get_varint(&mut hurt_body).unwrap(), second.entity_id + 1);
     let motion = first
         .until(|packet| packet_entity(packet, 103) == Some(pig.id))
         .await;
@@ -1299,8 +1287,26 @@ async fn summoned_mob_has_real_motion_damage_and_persisted_lifecycle() {
         velocity[0].hypot(velocity[2]) > 0.25,
         "hit had no horizontal knockback"
     );
+    let moved = first
+        .until(|packet| {
+            packet_entity(packet, 35) == Some(pig.id) && {
+                let mut body = &packet[1..];
+                get_varint(&mut body).unwrap();
+                get_varint(&mut body).unwrap();
+                let position: [f64; 3] = std::array::from_fn(|_| {
+                    f64::from_be_bytes(take(&mut body, 8).unwrap().try_into().unwrap())
+                });
+                position != pig.position
+            }
+        })
+        .await;
+    assert_eq!(
+        packet_entity(&moved, 35),
+        Some(pig.id),
+        "mob must run real simulation"
+    );
     second
-        .until(|packet| mob_health(packet) == Some((pig.id, 6.0)))
+        .until(|packet| mob_health(packet) == Some((pig.id, 9.0)))
         .await;
     let registry: serde_json::Value =
         serde_json::from_slice(&fs::read(data.join("generated/reports/registries.json")).unwrap())
@@ -1334,7 +1340,7 @@ async fn summoned_mob_has_real_motion_damage_and_persisted_lifecycle() {
     assert_eq!((restored.id, restored.uuid), (pig.id, pig.uuid));
     assert_ne!(restored.id, first.entity_id);
     first
-        .until(|packet| mob_health(packet) == Some((pig.id, 6.0)))
+        .until(|packet| mob_health(packet) == Some((pig.id, 9.0)))
         .await;
     first
         .move_to(
@@ -1350,43 +1356,66 @@ async fn summoned_mob_has_real_motion_damage_and_persisted_lifecycle() {
     first.attack(pig.id).await;
     first.attack(pig.id).await;
     first
-        .until(|packet| mob_health(packet) == Some((pig.id, 2.0)))
+        .until(|packet| mob_health(packet) == Some((pig.id, 8.0)))
         .await;
     first.reply("version", "Zerqon").await;
     assert!(
         !first
             .observed
             .iter()
-            .any(|packet| removes_entity(packet, pig.id)),
-        "attack cooldown failed"
+            .any(|packet| mob_health(packet)
+                .is_some_and(|(id, health)| id == pig.id && health < 8.0)),
+        "hurt invulnerability failed"
     );
-    tokio::time::sleep(Duration::from_millis(550)).await;
-    first.reply("version", "Zerqon").await;
-    let latest = first
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        first.reply("version", "Zerqon").await;
+        if first
+            .observed
+            .iter()
+            .any(|packet| mob_health(packet) == Some((pig.id, 0.0)))
+        {
+            break;
+        }
+        let latest = first
+            .observed
+            .iter()
+            .rev()
+            .find_map(|packet| {
+                if packet_entity(packet, 35) != Some(pig.id) {
+                    return None;
+                }
+                let mut body = &packet[1..];
+                get_varint(&mut body).unwrap();
+                assert_eq!(get_varint(&mut body).unwrap(), 0);
+                Some(std::array::from_fn::<_, 3, _>(|_| {
+                    f64::from_be_bytes(take(&mut body, 8).unwrap().try_into().unwrap())
+                }))
+            })
+            .unwrap_or(restored.position);
+        first
+            .move_to([latest[0] - 1.0, latest[1], latest[2]], 0.0, 0.0)
+            .await;
+        first.reply("version", "Zerqon").await;
+        first.attack(pig.id).await;
+    }
+    let died = [&[34_u8][..], &pig.id.to_be_bytes(), &[3]].concat();
+    if !first.observed.contains(&died) {
+        first.until(|packet| *packet == died).await;
+    }
+    assert!(
+        first
+            .observed
+            .iter()
+            .any(|packet| mob_health(packet) == Some((pig.id, 0.0)))
+    );
+    if !first
         .observed
         .iter()
-        .rev()
-        .find_map(|packet| {
-            if packet_entity(packet, 35) != Some(pig.id) {
-                return None;
-            }
-            let mut body = &packet[1..];
-            get_varint(&mut body).unwrap();
-            assert_eq!(get_varint(&mut body).unwrap(), 0);
-            Some(std::array::from_fn::<_, 3, _>(|_| {
-                f64::from_be_bytes(take(&mut body, 8).unwrap().try_into().unwrap())
-            }))
-        })
-        .unwrap_or(restored.position);
-    first
-        .move_to([latest[0] - 1.0, latest[1], latest[2]], 0.0, 0.0)
-        .await;
-    first.reply("version", "Zerqon").await;
-    first.attack(pig.id).await;
-    first
-        .until(|packet| mob_health(packet) == Some((pig.id, 0.0)))
-        .await;
-    first.until(|packet| removes_entity(packet, pig.id)).await;
+        .any(|packet| removes_entity(packet, pig.id))
+    {
+        first.until(|packet| removes_entity(packet, pig.id)).await;
+    }
     drop(first);
     restarted.stop().await;
     let (mut final_server, address) = Server::start(directory.path(), &data);

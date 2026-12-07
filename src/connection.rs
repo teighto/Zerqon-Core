@@ -1480,7 +1480,12 @@ async fn play(
                     return Err("invalid attack packet".into());
                 }
                 if can_interact && let Some(mobs) = &state.mobs {
-                    mobs.attack(profile.uuid, registration.id(), target).await?;
+                    let held = match inventory.held_stack(zerqon_inventory::Hand::Main)? {
+                        Some(stack) => Some(inventory.item_key(&stack)?),
+                        None => None,
+                    };
+                    mobs.attack(profile.uuid, registration.id(), target, held)
+                        .await?;
                 }
             }
             0 => {

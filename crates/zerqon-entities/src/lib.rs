@@ -25,12 +25,32 @@ pub enum MobKind {
     Chicken,
     Spider,
     Creeper,
+    Skeleton,
 }
 
 pub const CREEPER_FUSE: u8 = 30;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DamageCause {
+    Generic,
+    Player(i32),
+    Mob,
+    Fall,
+    Fire,
+    Explosion,
+    Arrow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MobSound {
+    Ambient,
+    Step,
+    Primed,
+    Shoot,
+}
+
 impl MobKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Pig,
         Self::Cow,
         Self::Sheep,
@@ -38,9 +58,10 @@ impl MobKind {
         Self::Zombie,
         Self::Spider,
         Self::Creeper,
+        Self::Skeleton,
     ];
     const PASSIVE: [Self; 4] = [Self::Pig, Self::Cow, Self::Sheep, Self::Chicken];
-    const HOSTILE: [Self; 3] = [Self::Zombie, Self::Spider, Self::Creeper];
+    const HOSTILE: [Self; 4] = [Self::Zombie, Self::Spider, Self::Creeper, Self::Skeleton];
 
     pub fn step_height(self) -> f32 {
         0.6
@@ -54,12 +75,13 @@ impl MobKind {
             Self::Chicken => [0.4, 0.7],
             Self::Spider => [1.4, 0.9],
             Self::Creeper => [0.6, 1.7],
+            Self::Skeleton => [0.6, 1.99],
         };
         [f64::from(width), f64::from(height)]
     }
     pub fn maximum_health(self) -> f32 {
         match self {
-            Self::Zombie | Self::Creeper => 20.0,
+            Self::Zombie | Self::Creeper | Self::Skeleton => 20.0,
             Self::Spider => 16.0,
             Self::Pig | Self::Cow => 10.0,
             Self::Sheep => 8.0,
@@ -75,6 +97,7 @@ impl MobKind {
             Self::Chicken => "minecraft:chicken",
             Self::Spider => "minecraft:spider",
             Self::Creeper => "minecraft:creeper",
+            Self::Skeleton => "minecraft:skeleton",
         }
     }
     pub fn from_name(name: &str) -> Option<Self> {
@@ -99,14 +122,14 @@ impl MobKind {
                     | "minecraft:torchflower_seeds"
                     | "minecraft:pitcher_pod"
             ),
-            Self::Zombie | Self::Spider | Self::Creeper => false,
+            Self::Zombie | Self::Spider | Self::Creeper | Self::Skeleton => false,
         }
     }
     pub fn hostile(self) -> bool {
         Self::HOSTILE.contains(&self)
     }
     pub fn burns_in_daylight(self) -> bool {
-        self == Self::Zombie
+        matches!(self, Self::Zombie | Self::Skeleton)
     }
     pub fn attack_damage(self) -> f32 {
         match self {
@@ -117,12 +140,53 @@ impl MobKind {
     }
     pub fn walk_speed(self) -> f64 {
         match self {
-            Self::Zombie => 0.115,
-            Self::Spider => 0.15,
-            Self::Creeper => 0.1,
-            Self::Chicken => 0.06,
-            _ => 0.075,
+            Self::Zombie | Self::Sheep => 0.23,
+            Self::Spider => 0.3,
+            Self::Cow => 0.2,
+            Self::Pig | Self::Chicken | Self::Creeper | Self::Skeleton => 0.25,
         }
+    }
+    pub fn follow_range(self) -> f64 {
+        if self == Self::Zombie { 35.0 } else { 16.0 }
+    }
+    fn stroll_modifier(self) -> f64 {
+        match self {
+            Self::Creeper | Self::Spider => 0.8,
+            _ => 1.0,
+        }
+    }
+    fn panic_modifier(self) -> f64 {
+        match self {
+            Self::Cow => 2.0,
+            Self::Chicken => 1.4,
+            _ => 1.25,
+        }
+    }
+    fn tempt_modifier(self) -> f64 {
+        match self {
+            Self::Cow => 1.25,
+            Self::Pig => 1.2,
+            Self::Sheep => 1.1,
+            _ => 1.0,
+        }
+    }
+    fn look_distance(self) -> f64 {
+        if self.hostile() { 8.0 } else { 6.0 }
+    }
+    pub fn eye_height(self) -> f64 {
+        match self {
+            Self::Skeleton => 1.74,
+            Self::Zombie => 1.74,
+            Self::Creeper => 1.445,
+            Self::Spider => 0.65,
+            Self::Cow => 1.3,
+            Self::Sheep => 1.235,
+            Self::Pig => 0.765,
+            Self::Chicken => 0.644,
+        }
+    }
+    pub fn has_ambient_sound(self) -> bool {
+        self != Self::Creeper
     }
     /// Items dropped on death: the first count is `AnimalDrop::meat`, the second `leather`.
     pub fn loot(self) -> (&'static str, Option<&'static str>) {
@@ -134,6 +198,7 @@ impl MobKind {
             Self::Zombie => ("minecraft:rotten_flesh", None),
             Self::Spider => ("minecraft:string", None),
             Self::Creeper => ("minecraft:gunpowder", None),
+            Self::Skeleton => ("minecraft:bone", Some("minecraft:arrow")),
         }
     }
 }
@@ -168,6 +233,20 @@ pub struct Mob {
     pub fire_ticks: u8,
     #[serde(default, skip_serializing_if = "zero_fire")]
     pub fuse: u8,
+    #[serde(default, rename = "head_yaw_bits", with = "float_bits")]
+    pub head_yaw: f32,
+    #[serde(default, skip_serializing_if = "zero_fire")]
+    pub hurt_ticks: u8,
+    #[serde(default, rename = "last_damage_bits", with = "float_bits")]
+    pub last_damage: f32,
+    #[serde(default, skip_serializing_if = "zero_fire")]
+    pub death_ticks: u8,
+    #[serde(default, rename = "fall_bits", with = "float_bits")]
+    pub fall_distance: f32,
+    #[serde(default, skip_serializing_if = "zero_fire")]
+    pub draw_ticks: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aggressive: bool,
 }
 fn zero_fire(ticks: &u8) -> bool {
     *ticks == 0
@@ -184,7 +263,40 @@ impl Mob {
         self.kind.dimensions().map(|value| value * self.scale())
     }
     pub fn can_feed(&self) -> bool {
-        !self.kind.hostile() && (self.age < 0 || (self.age == 0 && self.love_ticks == 0))
+        self.alive()
+            && !self.kind.hostile()
+            && (self.age < 0 || (self.age == 0 && self.love_ticks == 0))
+    }
+    pub fn alive(&self) -> bool {
+        self.death_ticks == 0 && self.health > 0.0
+    }
+    fn blank(id: i32, uuid: Uuid, kind: MobKind, position: [f64; 3], yaw: f32) -> Self {
+        Self {
+            id,
+            uuid,
+            kind,
+            position,
+            velocity: [0.0; 3],
+            yaw,
+            pitch: 0.0,
+            health: kind.maximum_health(),
+            on_ground: false,
+            wander_target: [position[0], position[2]],
+            wander_ticks: 0,
+            attack_cooldown: 0,
+            fuse: 0,
+            age: 0,
+            forced_age: 0,
+            love_ticks: 0,
+            fire_ticks: 0,
+            head_yaw: yaw,
+            hurt_ticks: 0,
+            last_damage: 0.0,
+            death_ticks: 0,
+            fall_distance: 0.0,
+            draw_ticks: 0,
+            aggressive: false,
+        }
     }
 }
 
@@ -252,6 +364,7 @@ pub enum RemovalReason {
     Void,
     Explicit,
     Exploded,
+    Despawned,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -299,6 +412,37 @@ pub enum EntityChange {
         attacker: i32,
         player: i32,
         damage: f32,
+    },
+    Hurt {
+        id: i32,
+        cause: DamageCause,
+    },
+    Died {
+        id: i32,
+    },
+    Sound {
+        id: i32,
+        sound: MobSound,
+    },
+    Swing {
+        id: i32,
+    },
+    Swell {
+        id: i32,
+        active: bool,
+    },
+    Aggressive {
+        id: i32,
+        active: bool,
+    },
+    Drawing {
+        id: i32,
+        active: bool,
+    },
+    ShootArrow {
+        shooter: i32,
+        origin: [f64; 3],
+        velocity: [f64; 3],
     },
 }
 
@@ -374,25 +518,9 @@ impl EntityWorld {
         if !self.spawn_space(position, kind, world)? {
             return Err(EntityError::Collision);
         }
-        let mob = Mob {
-            id,
-            uuid,
-            kind,
-            position,
-            velocity: [0.0; 3],
-            yaw: 0.0,
-            pitch: 0.0,
-            health: kind.maximum_health(),
-            on_ground: false,
-            wander_target: [position[0], position[2]],
-            wander_ticks: 0,
-            attack_cooldown: 0,
-            fuse: 0,
-            age: 0,
-            forced_age: 0,
-            love_ticks: 0,
-            fire_ticks: 0,
-        };
+        let yaw = (random(&mut self.random_state) % 360) as f32 - 180.0;
+        let mut mob = Mob::blank(id, uuid, kind, position, yaw);
+        mob.velocity[1] = -0.0784;
         self.insert(mob.clone());
         Ok(EntityChange::Spawned(mob))
     }
@@ -411,15 +539,18 @@ impl EntityWorld {
         let mut changes = Vec::new();
         let mut void = Vec::new();
         let mut exploded = Vec::new();
+        let mut finished = Vec::new();
+        let mut despawned = Vec::new();
+        let mut falls = Vec::new();
         let mut moved_buckets = Vec::new();
-        let mut path_budget = 8usize;
+        let mut path_budget = 16usize;
         let mut neighbors = BTreeMap::<(i32, i32), Vec<(i32, [f64; 3])>>::new();
         let mut mates = BTreeMap::<i32, (i32, [f64; 3])>::new();
         let mut parents = BTreeMap::<i32, [f64; 3]>::new();
         for mob in self
             .entities
             .values()
-            .filter(|mob| mob.is_baby() || (mob.age == 0 && mob.love_ticks > 0))
+            .filter(|mob| mob.alive() && (mob.is_baby() || (mob.age == 0 && mob.love_ticks > 0)))
         {
             let at = bucket(mob.position);
             let mut best: Option<(i32, [f64; 3], f64)> = None;
@@ -431,6 +562,7 @@ impl EntityWorld {
                             if other.id == mob.id
                                 || other.kind != mob.kind
                                 || other.is_baby()
+                                || !other.alive()
                                 || (!mob.is_baby() && (other.age != 0 || other.love_ticks == 0))
                             {
                                 continue;
@@ -453,7 +585,7 @@ impl EntityWorld {
                 }
             }
         }
-        for mob in self.entities.values() {
+        for mob in self.entities.values().filter(|mob| mob.alive()) {
             neighbors
                 .entry(bucket(mob.position))
                 .or_default()
@@ -466,11 +598,41 @@ impl EntityWorld {
             ) {
                 continue;
             }
-            if mob.position[1] < -80.0 {
+            if mob.position[1] < -128.0 {
                 void.push(mob.id);
                 continue;
             }
-            let old = (mob.position, mob.yaw, mob.on_ground);
+            let old = (
+                mob.position,
+                mob.yaw.to_bits(),
+                mob.head_yaw.to_bits(),
+                mob.pitch.to_bits(),
+                mob.on_ground,
+            );
+            mob.hurt_ticks = mob.hurt_ticks.saturating_sub(1);
+            let dying = mob.death_ticks > 0;
+            if dying {
+                mob.death_ticks += 1;
+                if mob.death_ticks >= 20 {
+                    finished.push(mob.id);
+                    continue;
+                }
+            }
+            if !dying && mob.kind.hostile() {
+                let nearest = players
+                    .iter()
+                    .filter(|player| valid_position(player.position))
+                    .map(|player| distance_squared(mob.position, player.position))
+                    .min_by(f64::total_cmp);
+                if let Some(distance) = nearest
+                    && (distance > 128.0 * 128.0
+                        || (distance > 32.0 * 32.0
+                            && random(&mut self.random_state).is_multiple_of(800)))
+                {
+                    despawned.push(mob.id);
+                    continue;
+                }
+            }
             let was_baby = mob.is_baby();
             if mob.age < 0 {
                 mob.age += 1;
@@ -483,7 +645,7 @@ impl EntityWorld {
                     baby: false,
                 });
             }
-            if mob.age != 0 {
+            if mob.age != 0 || dying {
                 mob.love_ticks = 0;
             } else if mob.love_ticks > 0 {
                 mob.love_ticks -= 1;
@@ -495,10 +657,48 @@ impl EntityWorld {
             let random_before = self.random_state;
             let brain_before = self.brains.get(&mob.id).cloned();
             let path_budget_before = path_budget;
+            let changes_before = changes.len();
             let brain = self.brains.entry(mob.id).or_default();
             mob.attack_cooldown = mob.attack_cooldown.saturating_sub(1);
-            let target = if mob.kind.hostile() {
-                nearest_player(mob.position, &targets)
+            let width = mob.dimensions()[0];
+            let eye = [
+                mob.position[0],
+                mob.position[1] + mob.kind.eye_height() * mob.scale(),
+                mob.position[2],
+            ];
+            let target = if mob.kind.hostile() && !dying {
+                let range = mob.kind.follow_range();
+                let mut found = brain.target.and_then(|id| {
+                    players.iter().find(|player| {
+                        player.id == id
+                            && player.attackable
+                            && valid_position(player.position)
+                            && distance_squared(mob.position, player.position) <= range * range
+                    })
+                });
+                if found.is_none()
+                    && (self.tick + mob.id as u64).is_multiple_of(10)
+                    && let Some(player) = nearest_player(mob.position, &targets, range)
+                    && physics::line_clear(eye, player_eye(player), world)
+                {
+                    found = Some(player);
+                }
+                brain.target = found.map(|player| player.id);
+                found
+            } else {
+                brain.target = None;
+                None
+            };
+            let aggressive = target.is_some();
+            if aggressive != mob.aggressive {
+                mob.aggressive = aggressive;
+                changes.push(EntityChange::Aggressive {
+                    id: mob.id,
+                    active: aggressive,
+                });
+            }
+            let tempter = if mob.kind.hostile() || dying {
+                None
             } else {
                 food.iter()
                     .filter(|(kind, player)| {
@@ -510,10 +710,10 @@ impl EntityWorld {
                     })
                     .map(|(_, player)| player)
             };
-            let panic = self.tick < brain.panic_until;
+            let panic = !dying && self.tick < brain.panic_until;
             let mate = mates
                 .get(&mob.id)
-                .filter(|_| mob.age == 0 && mob.love_ticks > 0 && !panic);
+                .filter(|_| mob.age == 0 && mob.love_ticks > 0 && !panic && !dying);
             if let Some(&(partner, _)) = mate {
                 if brain.partner == Some(partner) {
                     brain.courtship = brain.courtship.saturating_add(1).min(60);
@@ -526,104 +726,373 @@ impl EntityWorld {
                 brain.courtship = 0;
             }
             let animal_goal = mate.map(|(_, position)| *position).or_else(|| {
-                if target.is_none() {
+                if tempter.is_none() && !dying {
                     parents.get(&mob.id).copied()
                 } else {
                     None
                 }
             });
-            let goal = if panic {
-                let dx = mob.position[0] - brain.flee_from[0];
-                let dz = mob.position[2] - brain.flee_from[2];
-                let length = dx.hypot(dz).max(0.1);
-                [
-                    mob.position[0] + dx / length * 6.0,
-                    mob.position[1],
-                    mob.position[2] + dz / length * 6.0,
-                ]
-            } else if let Some(position) = animal_goal {
-                position
-            } else if let Some(player) = target {
-                player.position
-            } else {
-                if mob.wander_ticks == 0 || distance_xz(mob.position, mob.wander_target) < 0.2 {
-                    let direction = (random(&mut self.random_state) % 8) as usize;
-                    let distance = 2.0 + (random(&mut self.random_state) % 7) as f64;
-                    let [x, z] = DIRECTIONS[direction];
+            let mut goal: Option<([f64; 3], f64, f64)> = None;
+            let mut look: Option<([f64; 3], f32, f32)> = None;
+            let mut swelling = false;
+            if dying {
+            } else if panic {
+                if mob.wander_ticks == 0 || distance_xz(mob.position, mob.wander_target) < 1.0 {
+                    let dx = mob.position[0] - brain.flee_from[0];
+                    let dz = mob.position[2] - brain.flee_from[2];
+                    let spread = (random(&mut self.random_state) % 90) as f64 - 45.0;
+                    let angle = dz.atan2(dx) + spread.to_radians();
+                    let reach = 5.0 + (random(&mut self.random_state) % 4) as f64;
                     mob.wander_target = [
-                        (mob.position[0] + x * distance).clamp(-BORDER, BORDER),
-                        (mob.position[2] + z * distance).clamp(-BORDER, BORDER),
+                        (mob.position[0] + angle.cos() * reach).clamp(-BORDER, BORDER),
+                        (mob.position[2] + angle.sin() * reach).clamp(-BORDER, BORDER),
                     ];
-                    mob.wander_ticks = 60 + (random(&mut self.random_state) % 60) as u16;
-                    if random(&mut self.random_state).is_multiple_of(3) {
-                        brain.rest_until = self.tick + 20 + (random(&mut self.random_state) % 40);
-                    }
+                    mob.wander_ticks = 100;
                 }
                 mob.wander_ticks = mob.wander_ticks.saturating_sub(1);
-                [mob.wander_target[0], mob.position[1], mob.wander_target[1]]
-            };
-            let goal_cell = [
-                goal[0].floor() as i32,
-                goal[1].floor() as i32,
-                goal[2].floor() as i32,
-            ];
-            if path_budget > 0
-                && self.tick >= brain.next_path
-                && (brain.goal != Some(goal_cell) || brain.path.is_empty())
-            {
-                brain.path = navigation::route(world, mob.kind, mob.scale(), mob.position, goal);
-                brain.goal = Some(goal_cell);
-                brain.next_path = self.tick + 20 + mob.id as u64 % 10;
-                path_budget -= 1;
+                goal = Some((
+                    [mob.wander_target[0], mob.position[1], mob.wander_target[1]],
+                    mob.kind.panic_modifier(),
+                    0.0,
+                ));
+            } else if let Some(player) = target {
+                let distance = distance_squared(mob.position, player.position);
+                let sees = physics::line_clear(eye, player_eye(player), world);
+                look = Some((player_eye(player), 30.0, 30.0));
+                match mob.kind {
+                    MobKind::Creeper => {
+                        let active = mob.fuse > 0 || distance < 9.0;
+                        swelling = active && distance <= 49.0 && sees;
+                        if !active {
+                            goal = Some((player.position, 1.0, 0.0));
+                        }
+                    }
+                    MobKind::Skeleton => {
+                        if sees {
+                            brain.see_time = brain.see_time.max(0).saturating_add(1).min(200);
+                        } else {
+                            brain.see_time = brain.see_time.min(0).saturating_sub(1).max(-200);
+                        }
+                        if distance > 225.0 || brain.see_time < 20 {
+                            goal = Some((player.position, 1.0, 0.0));
+                        } else if distance < 225.0 * 0.25 {
+                            let dx = mob.position[0] - player.position[0];
+                            let dz = mob.position[2] - player.position[2];
+                            let length = dx.hypot(dz).max(0.1);
+                            goal = Some((
+                                [
+                                    mob.position[0] + dx / length * 4.0,
+                                    mob.position[1],
+                                    mob.position[2] + dz / length * 4.0,
+                                ],
+                                1.0,
+                                0.0,
+                            ));
+                        }
+                        if mob.draw_ticks > 0 {
+                            if !sees && brain.see_time < -60 {
+                                mob.draw_ticks = 0;
+                                changes.push(EntityChange::Drawing {
+                                    id: mob.id,
+                                    active: false,
+                                });
+                            } else if sees && mob.draw_ticks >= 20 {
+                                mob.draw_ticks = 0;
+                                mob.attack_cooldown = 40;
+                                changes.push(EntityChange::Drawing {
+                                    id: mob.id,
+                                    active: false,
+                                });
+                                let origin = [
+                                    mob.position[0],
+                                    mob.position[1] + mob.kind.eye_height() - 0.1,
+                                    mob.position[2],
+                                ];
+                                let aim = [
+                                    player.position[0] - origin[0],
+                                    player.position[1] + 0.6 - origin[1],
+                                    player.position[2] - origin[2],
+                                ];
+                                let horizontal = aim[0].hypot(aim[2]);
+                                let direction = [aim[0], aim[1] + horizontal * 0.2, aim[2]];
+                                let length = direction.iter().map(|v| v * v).sum::<f64>().sqrt();
+                                if length > 0.001 {
+                                    let velocity = direction.map(|v| {
+                                        (v / length
+                                            + gaussian(&mut self.random_state) * 0.0075 * 6.0)
+                                            * 1.6
+                                    });
+                                    changes.push(EntityChange::ShootArrow {
+                                        shooter: mob.id,
+                                        origin,
+                                        velocity,
+                                    });
+                                    changes.push(EntityChange::Sound {
+                                        id: mob.id,
+                                        sound: MobSound::Shoot,
+                                    });
+                                }
+                            } else {
+                                mob.draw_ticks = mob.draw_ticks.saturating_add(1).min(20);
+                            }
+                        } else if mob.attack_cooldown == 0 && sees {
+                            mob.draw_ticks = 1;
+                            changes.push(EntityChange::Drawing {
+                                id: mob.id,
+                                active: true,
+                            });
+                        }
+                    }
+                    _ => {
+                        goal = Some((player.position, 1.0, 1.0));
+                        if mob.kind == MobKind::Spider
+                            && mob.on_ground
+                            && (4.0..=16.0).contains(&distance)
+                            && random(&mut self.random_state).is_multiple_of(10)
+                        {
+                            let dx = player.position[0] - mob.position[0];
+                            let dz = player.position[2] - mob.position[2];
+                            let length = dx.hypot(dz).max(0.0001);
+                            mob.velocity[0] = dx / length * 0.32 + mob.velocity[0] * 0.2;
+                            mob.velocity[2] = dz / length * 0.32 + mob.velocity[2] * 0.2;
+                            mob.velocity[1] = 0.4;
+                        }
+                        if player.attackable
+                            && mob.attack_cooldown == 0
+                            && distance <= reach_squared(mob.kind)
+                            && sees
+                        {
+                            changes.push(EntityChange::Swing { id: mob.id });
+                            changes.push(EntityChange::AttackPlayer {
+                                attacker: mob.id,
+                                player: player.id,
+                                damage: mob.kind.attack_damage(),
+                            });
+                            mob.attack_cooldown = 20;
+                        }
+                    }
+                }
+            } else if let Some(position) = animal_goal {
+                let stop = if mob.is_baby() { 3.0 } else { 1.5 };
+                goal = Some((position, if mob.is_baby() { 1.1 } else { 1.0 }, stop));
+                look = Some(([position[0], position[1] + 0.5, position[2]], 10.0, 40.0));
+            } else if let Some(player) = tempter {
+                goal = Some((player.position, mob.kind.tempt_modifier(), 2.5));
+                look = Some((player_eye(player), 30.0, 40.0));
+            } else if mob.wander_ticks > 0 {
+                mob.wander_ticks -= 1;
+                let arrived = distance_xz(mob.position, mob.wander_target) < 0.6;
+                let stuck =
+                    brain.goal.is_some() && brain.path.is_empty() && self.tick >= brain.next_path;
+                if arrived || stuck {
+                    mob.wander_ticks = 0;
+                } else {
+                    goal = Some((
+                        [mob.wander_target[0], mob.position[1], mob.wander_target[1]],
+                        mob.kind.stroll_modifier(),
+                        0.0,
+                    ));
+                }
+            } else if random(&mut self.random_state).is_multiple_of(120) {
+                let dx = (random(&mut self.random_state) % 21) as i32 - 10;
+                let dz = (random(&mut self.random_state) % 21) as i32 - 10;
+                let x = mob.position[0].floor() as i32 + dx;
+                let z = mob.position[2].floor() as i32 + dz;
+                if let Some(spot) =
+                    navigation::standing(world, mob.kind, mob.scale(), x, z, mob.position[1])
+                    && !world.water_at(x, spot[1].floor() as i32, z)
+                {
+                    mob.wander_target = [
+                        spot[0].clamp(-BORDER, BORDER),
+                        spot[2].clamp(-BORDER, BORDER),
+                    ];
+                    mob.wander_ticks = 120;
+                    brain.next_path = 0;
+                    brain.goal = None;
+                }
             }
-            while brain.path.front().is_some_and(|point| {
-                (point[0] - mob.position[0]).hypot(point[2] - mob.position[2]) < 0.2
-                    && (point[1] - mob.position[1]).abs() < 0.6
-            }) {
-                brain.path.pop_front();
-            }
-            let waypoint = brain.path.front().copied().unwrap_or(mob.position);
-            let dx = waypoint[0] - mob.position[0];
-            let dz = waypoint[2] - mob.position[2];
-            let length = dx.hypot(dz);
-            let speed = if panic { 0.15 } else { mob.kind.walk_speed() };
-            let close = !panic
-                && animal_goal.map_or_else(
-                    || {
-                        target.is_some_and(|player| {
-                            distance_squared(mob.position, player.position) < 2.25
+            if look.is_none() && !dying {
+                let range = mob.kind.look_distance();
+                if self.tick < brain.look_until {
+                    if let Some(id) = brain.look_player {
+                        match players.iter().find(|player| {
+                            player.id == id
+                                && valid_position(player.position)
+                                && distance_squared(mob.position, player.position) <= range * range
+                        }) {
+                            Some(player) => look = Some((player_eye(player), 10.0, 40.0)),
+                            None => {
+                                brain.look_player = None;
+                                brain.look_until = 0;
+                            }
+                        }
+                    } else {
+                        let yaw = f64::from(brain.look_yaw).to_radians();
+                        look = Some(([eye[0] - yaw.sin(), eye[1], eye[2] + yaw.cos()], 10.0, 40.0));
+                    }
+                } else if random(&mut self.random_state).is_multiple_of(50) {
+                    let watched = players
+                        .iter()
+                        .filter(|player| {
+                            valid_position(player.position)
+                                && distance_squared(mob.position, player.position) <= range * range
                         })
-                    },
-                    |position| {
-                        distance_squared(mob.position, position)
-                            < if mob.is_baby() { 9.0 } else { 2.25 }
-                    },
-                );
-            let move_horizontal = length > 0.05
-                && !close
-                && (panic
-                    || target.is_some()
-                    || animal_goal.is_some()
-                    || self.tick >= brain.rest_until);
-            // Preserve a stronger external impulse instead of erasing it with
-            // this simple velocity-driven wander/target controller.
-            let knockback = mob.velocity[0].hypot(mob.velocity[2]) > speed * 1.01;
-            if !knockback {
-                mob.velocity[0] = if move_horizontal {
-                    dx / length * speed
-                } else {
-                    0.0
-                };
-                mob.velocity[2] = if move_horizontal {
-                    dz / length * speed
-                } else {
-                    0.0
-                };
+                        .min_by(|a, b| {
+                            distance_squared(mob.position, a.position)
+                                .total_cmp(&distance_squared(mob.position, b.position))
+                        });
+                    if let Some(player) = watched {
+                        brain.look_player = Some(player.id);
+                        brain.look_until = self.tick + 40 + random(&mut self.random_state) % 40;
+                    }
+                } else if goal.is_none() && random(&mut self.random_state).is_multiple_of(50) {
+                    brain.look_player = None;
+                    brain.look_yaw = (random(&mut self.random_state) % 360) as f32 - 180.0;
+                    brain.look_until = self.tick + 20 + random(&mut self.random_state) % 20;
+                }
             }
-            if move_horizontal {
-                mob.yaw = (-dx).atan2(dz).to_degrees() as f32;
+            if mob.kind == MobKind::Creeper {
+                if swelling && mob.fuse == 0 {
+                    changes.push(EntityChange::Sound {
+                        id: mob.id,
+                        sound: MobSound::Primed,
+                    });
+                }
+                if swelling != brain.swelling {
+                    brain.swelling = swelling;
+                    changes.push(EntityChange::Swell {
+                        id: mob.id,
+                        active: swelling,
+                    });
+                }
+                mob.fuse = if swelling {
+                    mob.fuse.saturating_add(1)
+                } else {
+                    mob.fuse.saturating_sub(1)
+                };
+                if mob.fuse >= CREEPER_FUSE {
+                    exploded.push(mob.id);
+                }
             }
-            if !knockback {
+            let mut waypoint = None;
+            let mut modifier = 0.0;
+            if let Some((point, speed, stop)) = goal {
+                let goal_cell = [
+                    point[0].floor() as i32,
+                    point[1].floor() as i32,
+                    point[2].floor() as i32,
+                ];
+                let interval = if target.is_some() {
+                    4 + random(&mut self.random_state) % 7
+                } else {
+                    20
+                };
+                if path_budget > 0
+                    && self.tick >= brain.next_path
+                    && (brain.goal != Some(goal_cell) || brain.path.is_empty())
+                {
+                    brain.path =
+                        navigation::route(world, mob.kind, mob.scale(), mob.position, point);
+                    brain.goal = Some(goal_cell);
+                    brain.next_path = self.tick + interval;
+                    path_budget -= 1;
+                }
+                let reach = if width > 0.75 {
+                    width / 2.0
+                } else {
+                    0.75 - width / 2.0
+                };
+                while brain.path.front().is_some_and(|node| {
+                    (node[0] - mob.position[0]).hypot(node[2] - mob.position[2]) < reach
+                        && (node[1] - mob.position[1]).abs() < 1.0
+                }) {
+                    brain.path.pop_front();
+                }
+                let close = stop > 0.0 && distance_squared(mob.position, point) < stop * stop;
+                if !close {
+                    waypoint = brain.path.front().copied().or_else(|| {
+                        ((point[1] - mob.position[1]).abs() < 0.6
+                            && distance_xz(mob.position, [point[0], point[2]]) < 2.0)
+                            .then_some(point)
+                    });
+                    modifier = speed;
+                }
+            } else {
+                brain.path.clear();
+                brain.goal = None;
+            }
+            let mut forward = 0.0;
+            let mut jump = false;
+            if let Some(node) = waypoint {
+                let dx = node[0] - mob.position[0];
+                let dz = node[2] - mob.position[2];
+                let horizontal = dx * dx + dz * dz;
+                if horizontal > 2.5e-7 {
+                    let wanted = (-dx).atan2(dz).to_degrees() as f32;
+                    mob.yaw = approach(mob.yaw, wanted, 90.0);
+                    forward = mob.kind.walk_speed() * modifier;
+                    if node[1] - mob.position[1] > f64::from(mob.kind.step_height())
+                        && horizontal < width.powi(2).max(1.0)
+                    {
+                        jump = true;
+                    }
+                }
+            }
+            match look {
+                Some((point, yaw_speed, pitch_limit)) => {
+                    let dx = point[0] - eye[0];
+                    let dy = point[1] - eye[1];
+                    let dz = point[2] - eye[2];
+                    let horizontal = dx.hypot(dz);
+                    if horizontal > 1e-5 || dy.abs() > 1e-5 {
+                        let wanted = (-dx).atan2(dz).to_degrees() as f32;
+                        mob.head_yaw = approach(mob.head_yaw, wanted, yaw_speed);
+                        mob.pitch = (-(dy.atan2(horizontal).to_degrees()) as f32)
+                            .clamp(-pitch_limit, pitch_limit);
+                    }
+                }
+                None => {
+                    mob.head_yaw = approach(mob.head_yaw, mob.yaw, 10.0);
+                    mob.pitch = 0.0;
+                }
+            }
+            let turn = wrap_degrees(mob.head_yaw - mob.yaw);
+            if forward > 0.0 {
+                if turn.abs() > 75.0 {
+                    mob.head_yaw = wrap_degrees(mob.yaw + 75.0 * turn.signum());
+                }
+            } else if turn.abs() > 50.0 {
+                mob.yaw = approach(mob.yaw, mob.head_yaw, 10.0);
+            }
+            let in_water = world.water_at(
+                mob.position[0].floor() as i32,
+                (mob.position[1] + mob.dimensions()[1] * 0.4).floor() as i32,
+                mob.position[2].floor() as i32,
+            );
+            if dying {
+                forward = 0.0;
+                jump = false;
+            }
+            if in_water {
+                if !dying && !random(&mut self.random_state).is_multiple_of(5) {
+                    mob.velocity[1] += 0.04;
+                }
+                jump = false;
+            }
+            if jump && mob.on_ground {
+                mob.velocity[1] = 0.42;
+            }
+            let acceleration = if in_water || !mob.on_ground {
+                forward * 0.02
+            } else {
+                forward * forward
+            };
+            if acceleration > 0.0 {
+                let yaw = f64::from(mob.yaw).to_radians();
+                mob.velocity[0] += -yaw.sin() * acceleration;
+                mob.velocity[2] += yaw.cos() * acceleration;
+            }
+            if !dying {
                 let at = bucket(mob.position);
                 for x in at.0 - 1..=at.0 + 1 {
                     for z in at.1 - 1..=at.1 + 1 {
@@ -635,7 +1104,7 @@ impl EntityWorld {
                                 let dx = mob.position[0] - position[0];
                                 let dz = mob.position[2] - position[2];
                                 let distance = dx.hypot(dz);
-                                if distance < 0.9 {
+                                if distance < width.max(0.6) {
                                     let [x, z] = if distance > 0.01 {
                                         [dx / distance, dz / distance]
                                     } else {
@@ -649,20 +1118,8 @@ impl EntityWorld {
                     }
                 }
             }
-            if mob.on_ground && move_horizontal && waypoint[1] > mob.position[1] + 0.6 {
-                mob.velocity[1] = 0.42;
-            }
-            if world.water_at(
-                mob.position[0].floor() as i32,
-                (mob.position[1] + 0.4).floor() as i32,
-                mob.position[2].floor() as i32,
-            ) {
-                mob.velocity[1] = (mob.velocity[1] + 0.12).min(0.22);
-                mob.velocity[0] *= 0.6;
-                mob.velocity[2] *= 0.6;
-            }
-            mob.velocity[1] = (mob.velocity[1] - 0.08).max(-3.92);
-            match physics::move_scaled_with_scratch(
+            let grounded = mob.on_ground;
+            let failure = match physics::move_scaled_with_scratch(
                 mob.position,
                 mob.kind,
                 mob.scale(),
@@ -674,6 +1131,7 @@ impl EntityWorld {
                 Ok(movement) => {
                     self.blocked.remove(&mob.id);
                     let hit = movement.collided;
+                    let horizontal = movement.displacement[0].hypot(movement.displacement[2]);
                     mob.position = movement.position;
                     mob.on_ground = movement.on_ground;
                     for (axis, collided) in hit.into_iter().enumerate() {
@@ -681,101 +1139,136 @@ impl EntityWorld {
                             mob.velocity[axis] = 0.0;
                         }
                     }
-                    mob.velocity[1] *= 0.98;
-                    if knockback {
-                        mob.velocity[0] *= 0.91;
-                        mob.velocity[2] *= 0.91;
-                    }
-                    if hit[0] || hit[2] {
-                        brain.path.clear();
-                        brain.next_path = self.tick + 5;
-                    }
-                }
-                Err(reason) => {
-                    *mob = before;
-                    self.random_state = random_before;
-                    path_budget = path_budget_before;
-                    match brain_before {
-                        Some(previous) => *brain = previous,
-                        None => {
-                            self.brains.remove(&mob.id);
+                    if in_water {
+                        mob.velocity[0] *= 0.8;
+                        mob.velocity[2] *= 0.8;
+                        mob.velocity[1] = mob.velocity[1] * 0.8 - 0.02;
+                        mob.fall_distance = 0.0;
+                    } else {
+                        let friction = if grounded { 0.6 * 0.91 } else { 0.91 };
+                        mob.velocity[0] *= friction;
+                        mob.velocity[2] *= friction;
+                        mob.velocity[1] = (mob.velocity[1] - 0.08) * 0.98;
+                        if mob.kind == MobKind::Chicken && !mob.on_ground && mob.velocity[1] < 0.0 {
+                            mob.velocity[1] *= 0.6;
                         }
                     }
-                    if reason == PhysicsError::Intersecting
-                        && let Some(position) = (1..=4).find_map(|step| {
-                            let p = [
-                                mob.position[0],
-                                mob.position[1] + f64::from(step) * 0.5,
-                                mob.position[2],
-                            ];
-                            physics::move_scaled_with_scratch(
-                                p,
-                                mob.kind,
-                                mob.scale(),
-                                [0.0, 0.0, 0.0],
-                                false,
-                                world,
-                                &mut self.physics,
-                            )
-                            .ok()
-                            .map(|_| p)
-                        })
-                    {
-                        mob.position = position;
-                        mob.velocity = [0.0; 3];
-                        changes.push(EntityChange::Moved {
-                            id: mob.id,
-                            position,
-                            yaw: mob.yaw,
-                            pitch: mob.pitch,
-                            on_ground: false,
-                        });
+                    mob.velocity[1] = mob.velocity[1].max(-3.92);
+                    for value in &mut mob.velocity {
+                        if value.abs() < 0.003 {
+                            *value = 0.0;
+                        }
                     }
-                    if self.blocked.insert(mob.id, reason) != Some(reason) {
-                        changes.push(EntityChange::PhysicsBlocked { id: mob.id, reason });
+                    if mob.kind == MobKind::Spider && (hit[0] || hit[2]) && !dying {
+                        mob.velocity[1] = 0.2;
+                        mob.fall_distance = 0.0;
                     }
-                    continue;
+                    if mob.on_ground {
+                        if mob.fall_distance > 3.0 && mob.kind != MobKind::Chicken && !in_water {
+                            falls.push((mob.id, (mob.fall_distance - 3.0).ceil()));
+                        }
+                        mob.fall_distance = 0.0;
+                    } else if movement.displacement[1] < 0.0 && !in_water {
+                        mob.fall_distance =
+                            (mob.fall_distance - movement.displacement[1] as f32).min(4096.0);
+                    }
+                    if !dying && mob.on_ground && !in_water && horizontal > 0.001 {
+                        brain.walked += horizontal as f32 * 0.6;
+                        if brain.walked >= 1.0 {
+                            brain.walked = brain.walked.fract();
+                            changes.push(EntityChange::Sound {
+                                id: mob.id,
+                                sound: MobSound::Step,
+                            });
+                        }
+                    }
+                    if (hit[0] || hit[2]) && forward > 0.0 {
+                        if mob.on_ground
+                            && waypoint.is_some_and(|node| node[1] > mob.position[1] + 0.5)
+                        {
+                            mob.velocity[1] = 0.42;
+                        } else {
+                            brain.path.clear();
+                            brain.next_path = brain.next_path.min(self.tick + 5);
+                        }
+                    }
+                    None
+                }
+                Err(reason) => Some(reason),
+            };
+            if let Some(reason) = failure {
+                *mob = before;
+                self.random_state = random_before;
+                path_budget = path_budget_before;
+                changes.truncate(changes_before);
+                match brain_before {
+                    Some(previous) => *brain = previous,
+                    None => {
+                        self.brains.remove(&mob.id);
+                    }
+                }
+                exploded.retain(|id| *id != mob.id);
+                if reason == PhysicsError::Intersecting
+                    && let Some(position) = (1..=4).find_map(|step| {
+                        let p = [
+                            mob.position[0],
+                            mob.position[1] + f64::from(step) * 0.5,
+                            mob.position[2],
+                        ];
+                        physics::move_scaled_with_scratch(
+                            p,
+                            mob.kind,
+                            mob.scale(),
+                            [0.0, 0.0, 0.0],
+                            false,
+                            world,
+                            &mut self.physics,
+                        )
+                        .ok()
+                        .map(|_| p)
+                    })
+                {
+                    mob.position = position;
+                    mob.velocity = [0.0; 3];
+                    changes.push(EntityChange::Moved {
+                        id: mob.id,
+                        position,
+                        yaw: mob.yaw,
+                        pitch: mob.pitch,
+                        on_ground: false,
+                    });
+                }
+                if self.blocked.insert(mob.id, reason) != Some(reason) {
+                    changes.push(EntityChange::PhysicsBlocked { id: mob.id, reason });
+                }
+                continue;
+            }
+            if !dying && mob.kind.has_ambient_sound() {
+                brain.ambient = brain.ambient.saturating_add(1).min(1000);
+                if (random(&mut self.random_state) % 1000) < brain.ambient.max(0) as u64 {
+                    brain.ambient = -80;
+                    changes.push(EntityChange::Sound {
+                        id: mob.id,
+                        sound: MobSound::Ambient,
+                    });
                 }
             }
             if bucket(old.0) != bucket(mob.position) {
                 moved_buckets.push((mob.id, bucket(old.0), bucket(mob.position)));
             }
-            if !valid_position(mob.position) || mob.position[1] < -80.0 {
+            if !valid_position(mob.position) || mob.position[1] < -128.0 {
                 void.push(mob.id);
                 continue;
             }
-            let mut swelling = false;
-            if let Some(player) = target.filter(|player| mob.kind.hostile() && player.attackable) {
-                let mut eye = mob.position;
-                eye[1] += mob.dimensions()[1] * 0.85;
-                let mut target_eye = player.position;
-                target_eye[1] += 1.62;
-                let distance = distance_squared(mob.position, player.position);
-                if mob.kind == MobKind::Creeper {
-                    swelling = distance <= 9.0 && physics::line_clear(eye, target_eye, world);
-                } else if mob.attack_cooldown == 0
-                    && distance <= reach_squared(mob.kind)
-                    && physics::line_clear(eye, target_eye, world)
-                {
-                    changes.push(EntityChange::AttackPlayer {
-                        attacker: mob.id,
-                        player: player.id,
-                        damage: mob.kind.attack_damage(),
-                    });
-                    mob.attack_cooldown = 20;
-                }
-            }
-            if mob.kind == MobKind::Creeper {
-                mob.fuse = if swelling {
-                    mob.fuse.saturating_add(1)
-                } else {
-                    mob.fuse.saturating_sub(1)
-                };
-                if mob.fuse >= CREEPER_FUSE {
-                    exploded.push(mob.id);
-                }
-            }
-            if old != (mob.position, mob.yaw, mob.on_ground) {
+            if old
+                != (
+                    mob.position,
+                    mob.yaw.to_bits(),
+                    mob.head_yaw.to_bits(),
+                    mob.pitch.to_bits(),
+                    mob.on_ground,
+                )
+            {
                 changes.push(EntityChange::Moved {
                     id: mob.id,
                     position: mob.position,
@@ -789,8 +1282,23 @@ impl EntityWorld {
             self.unindex(id, old);
             self.buckets.entry(new).or_default().insert(id);
         }
+        for (id, amount) in falls {
+            if let Ok((delta, _)) = self.hurt(id, amount, DamageCause::Fall) {
+                changes.extend(delta);
+            }
+        }
         for id in void {
             if let Ok(change) = self.remove_with_reason(id, RemovalReason::Void) {
+                changes.push(change);
+            }
+        }
+        for id in finished {
+            if let Ok(change) = self.remove_with_reason(id, RemovalReason::Killed) {
+                changes.push(change);
+            }
+        }
+        for id in despawned {
+            if let Ok(change) = self.remove_with_reason(id, RemovalReason::Despawned) {
                 changes.push(change);
             }
         }
@@ -806,11 +1314,35 @@ impl EntityWorld {
         changes
     }
     pub fn damage(&mut self, id: i32, amount: f32) -> Result<Vec<EntityChange>, EntityError> {
+        self.hurt(id, amount, DamageCause::Generic)
+            .map(|(changes, _)| changes)
+    }
+    pub fn hurt(
+        &mut self,
+        id: i32,
+        amount: f32,
+        cause: DamageCause,
+    ) -> Result<(Vec<EntityChange>, bool), EntityError> {
         if !amount.is_finite() || amount <= 0.0 {
             return Err(EntityError::Invalid("damage must be finite and positive"));
         }
         let mob = self.entities.get_mut(&id).ok_or(EntityError::Missing)?;
-        if amount >= mob.health && !mob.is_baby() {
+        if !mob.alive() {
+            return Ok((Vec::new(), false));
+        }
+        let fresh = mob.hurt_ticks <= 10;
+        let applied = if fresh {
+            amount
+        } else if amount > mob.last_damage {
+            amount - mob.last_damage
+        } else {
+            return Ok((Vec::new(), false));
+        };
+        mob.last_damage = amount;
+        if fresh {
+            mob.hurt_ticks = 20;
+        }
+        if applied >= mob.health && !mob.is_baby() {
             if self.pending_loot.len() >= MAX_ENTITIES {
                 return Err(EntityError::Capacity);
             }
@@ -820,6 +1352,7 @@ impl EntityWorld {
                 MobKind::Cow => (1 + roll(3), roll(3)),
                 MobKind::Sheep => (1 + roll(2), 1),
                 MobKind::Chicken => (1, roll(3)),
+                MobKind::Skeleton => (roll(3), roll(3)),
                 MobKind::Zombie | MobKind::Spider | MobKind::Creeper => (roll(3), 0),
             };
             if meat > 0 || leather > 0 {
@@ -834,16 +1367,28 @@ impl EntityWorld {
                 );
             }
         }
-        mob.health = (mob.health - amount).max(0.0);
+        mob.health = (mob.health - applied).max(0.0);
         mob.love_ticks = 0;
         let mut changes = vec![EntityChange::Health {
             id,
             health: mob.health,
         }];
-        if mob.health == 0.0 {
-            changes.push(self.remove_with_reason(id, RemovalReason::Killed)?);
+        if fresh && mob.health > 0.0 {
+            changes.push(EntityChange::Hurt { id, cause });
         }
-        Ok(changes)
+        if mob.health == 0.0 {
+            mob.death_ticks = 1;
+            mob.fuse = 0;
+            mob.draw_ticks = 0;
+            mob.aggressive = false;
+            if let Some(brain) = self.brains.get_mut(&id) {
+                brain.path.clear();
+                brain.target = None;
+                brain.swelling = false;
+            }
+            changes.push(EntityChange::Died { id });
+        }
+        Ok((changes, fresh))
     }
     /// Advance one second of sunlight exposure for a loaded zombie.
     pub fn zombie_sunlight(
@@ -862,11 +1407,11 @@ impl EntityWorld {
         } else if sun && random(&mut self.random_state).is_multiple_of(3) {
             mob.fire_ticks = 160;
         }
-        let damage = mob.fire_ticks > 0;
+        let damage = mob.fire_ticks > 0 && mob.alive();
         mob.fire_ticks = mob.fire_ticks.saturating_sub(20);
         let active = mob.fire_ticks > 0;
         let mut changes = if damage {
-            self.damage(id, 1.0)?
+            self.hurt(id, 1.0, DamageCause::Fire)?.0
         } else {
             Vec::new()
         };
@@ -980,25 +1525,9 @@ impl EntityWorld {
         {
             return Ok(None);
         }
-        let child = Mob {
-            id,
-            uuid,
-            kind: a.kind,
-            position,
-            velocity: [0.0; 3],
-            yaw: 0.0,
-            pitch: 0.0,
-            health: a.kind.maximum_health(),
-            on_ground: a.on_ground,
-            wander_target: [position[0], position[2]],
-            wander_ticks: 0,
-            attack_cooldown: 0,
-            fuse: 0,
-            age: -24000,
-            forced_age: 0,
-            love_ticks: 0,
-            fire_ticks: 0,
-        };
+        let mut child = Mob::blank(id, uuid, a.kind, position, a.yaw);
+        child.on_ground = a.on_ground;
+        child.age = -24000;
         for parent in [first, second] {
             let mob = self.entities.get_mut(&parent).ok_or(EntityError::Missing)?;
             mob.age = 6000;
@@ -1019,14 +1548,29 @@ impl EntityWorld {
         amount: f32,
         attacker: [f64; 3],
     ) -> Result<Vec<EntityChange>, EntityError> {
+        self.attacked(id, amount, attacker, DamageCause::Generic)
+    }
+    pub fn attacked(
+        &mut self,
+        id: i32,
+        amount: f32,
+        attacker: [f64; 3],
+        cause: DamageCause,
+    ) -> Result<Vec<EntityChange>, EntityError> {
         if !valid_position(attacker) {
             return Err(EntityError::Invalid("invalid attacker position"));
         }
-        let changes = self.damage(id, amount)?;
-        if let Some(mob) = self.entities.get_mut(&id) {
+        let (changes, fresh) = self.hurt(id, amount, cause)?;
+        if changes.is_empty() {
+            return Ok(changes);
+        }
+        if let Some(mob) = self.entities.get_mut(&id)
+            && fresh
+        {
             if !mob.kind.hostile() {
                 let brain = self.brains.entry(id).or_default();
-                brain.panic_until = self.tick + 80;
+                brain.panic_until = self.tick + 100;
+                mob.wander_ticks = 0;
                 brain.flee_from = attacker;
                 brain.path.clear();
                 brain.next_path = 0;
@@ -1059,7 +1603,7 @@ impl EntityWorld {
         {
             return Err(EntityError::Invalid("invalid explosion impulse"));
         }
-        let changes = self.damage(id, amount)?;
+        let changes = self.hurt(id, amount, DamageCause::Explosion)?.0;
         if let Some(mob) = self.entities.get_mut(&id) {
             for (velocity, impulse) in mob.velocity.iter_mut().zip(impulse) {
                 *velocity = (*velocity + impulse).clamp(-4.0, 4.0);
@@ -1152,6 +1696,7 @@ impl EntityWorld {
                         MobKind::Cow => drop.meat == 0,
                         MobKind::Sheep => drop.meat == 0 || drop.meat > 2 || drop.leather != 1,
                         MobKind::Chicken => drop.meat != 1,
+                        MobKind::Skeleton => drop.meat > 2 || drop.leather > 2,
                         MobKind::Zombie | MobKind::Spider | MobKind::Creeper => {
                             drop.meat > 2 || drop.leather != 0
                         }
@@ -1177,28 +1722,37 @@ impl EntityWorld {
                 || !mob.yaw.is_finite()
                 || !mob.pitch.is_finite()
                 || !mob.health.is_finite()
-                || mob.health <= 0.0
+                || mob.health < 0.0
+                || (mob.health == 0.0) != (mob.death_ticks > 0)
+                || mob.death_ticks >= 20
                 || mob.health > mob.kind.maximum_health()
+                || !mob.head_yaw.is_finite()
+                || !mob.last_damage.is_finite()
+                || mob.last_damage < 0.0
+                || !(0.0..=4096.0).contains(&mob.fall_distance)
+                || mob.hurt_ticks > 20
+                || mob.draw_ticks > 20
+                || (mob.kind != MobKind::Skeleton && mob.draw_ticks != 0)
                 || !mob
                     .wander_target
                     .iter()
                     .all(|v| v.is_finite() && v.abs() <= BORDER)
                 || mob.wander_ticks > 120
-                || mob.attack_cooldown > 20
+                || mob.attack_cooldown > 40
                 || mob.fire_ticks > 160
-                || (mob.kind != MobKind::Zombie && mob.fire_ticks != 0)
+                || (!mob.kind.burns_in_daylight() && mob.fire_ticks != 0)
                 || !(-24000..=24000).contains(&mob.age)
                 || !(0..=24000).contains(&mob.forced_age)
                 || mob.love_ticks > 600
                 || (mob.age != 0 && mob.love_ticks != 0)
-                || (mob.kind == MobKind::Zombie
+                || (mob.kind.hostile()
                     && (mob.age != 0 || mob.forced_age != 0 || mob.love_ticks != 0))
             {
                 return Err(EntityError::Invalid("invalid entity snapshot state"));
             }
             if world.entities.contains_key(&mob.id)
                 || world.identities.contains(&mob.uuid)
-                || world.pending_loot.contains_key(&mob.uuid)
+                || (mob.alive() && world.pending_loot.contains_key(&mob.uuid))
             {
                 return Err(EntityError::Duplicate);
             }
@@ -1223,9 +1777,16 @@ impl EntityWorld {
                     .partner
                     .is_some_and(|partner| partner <= 0 || partner == id)
                 || brain.courtship > 60
-                || [brain.next_path, brain.panic_until, brain.rest_until]
-                    .into_iter()
-                    .any(|deadline| deadline.saturating_sub(world.tick) > 200)
+                || !brain.look_yaw.is_finite()
+                || !brain.walked.is_finite()
+                || [
+                    brain.next_path,
+                    brain.panic_until,
+                    brain.rest_until,
+                    brain.look_until,
+                ]
+                .into_iter()
+                .any(|deadline| deadline.saturating_sub(world.tick) > 200)
             {
                 return Err(EntityError::Invalid("invalid navigation snapshot state"));
             }
@@ -1276,10 +1837,18 @@ impl EntityWorld {
             {
                 continue;
             }
-            let kind = if hostile_allowed && random(&mut self.random_state).is_multiple_of(3) {
-                MobKind::HOSTILE[(random(&mut self.random_state) % 3) as usize]
-            } else {
+            let hostile = self
+                .entities
+                .values()
+                .filter(|mob| mob.kind.hostile())
+                .count();
+            let passive = self.entities.len() - hostile;
+            let kind = if hostile_allowed && hostile < 30 * players.len() {
+                MobKind::HOSTILE[(random(&mut self.random_state) % 4) as usize]
+            } else if passive < 12 * players.len() {
                 MobKind::PASSIVE[(random(&mut self.random_state) % 4) as usize]
+            } else {
+                return Ok(None);
             };
             match self.spawn_space(position, kind, world) {
                 Ok(true) => {}
@@ -1411,12 +1980,14 @@ fn player_index(players: &[PlayerTarget]) -> BTreeMap<(i32, i32), Vec<&PlayerTar
 fn nearest_player<'a>(
     position: [f64; 3],
     players: &BTreeMap<(i32, i32), Vec<&'a PlayerTarget>>,
+    range: f64,
 ) -> Option<&'a PlayerTarget> {
     let at = bucket(position);
+    let span = (range / 16.0).ceil() as i32;
     let mut nearest = None;
-    let mut best = 16.0 * 16.0;
-    for x in at.0 - 1..=at.0 + 1 {
-        for z in at.1 - 1..=at.1 + 1 {
+    let mut best = range * range;
+    for x in at.0 - span..=at.0 + span {
+        for z in at.1 - span..=at.1 + span {
             if let Some(candidates) = players.get(&(x, z)) {
                 for &player in candidates {
                     let distance = distance_squared(position, player.position);
@@ -1433,6 +2004,33 @@ fn nearest_player<'a>(
         }
     }
     nearest
+}
+fn player_eye(player: &PlayerTarget) -> [f64; 3] {
+    [
+        player.position[0],
+        player.position[1] + 1.62,
+        player.position[2],
+    ]
+}
+fn wrap_degrees(value: f32) -> f32 {
+    let mut angle = value % 360.0;
+    if angle >= 180.0 {
+        angle -= 360.0;
+    }
+    if angle < -180.0 {
+        angle += 360.0;
+    }
+    angle
+}
+fn approach(current: f32, target: f32, limit: f32) -> f32 {
+    let delta = wrap_degrees(target - current).clamp(-limit, limit);
+    wrap_degrees(current + delta)
+}
+fn gaussian(state: &mut u64) -> f64 {
+    (0..4)
+        .map(|_| (random(state) >> 11) as f64 / (1u64 << 53) as f64)
+        .sum::<f64>()
+        - 2.0
 }
 #[cfg(test)]
 fn line_clear(first: [f64; 3], second: [f64; 3], world: &impl WorldQuery) -> bool {
