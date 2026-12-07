@@ -331,6 +331,7 @@ mod tests {
         let (shutdown, _) = watch::channel(false);
         let world_path = temporary.path().join("world");
         let world = World::new(
+            0,
             &world_path,
             &settings,
             data,

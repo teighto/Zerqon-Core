@@ -197,7 +197,10 @@ impl State {
             "say" => self.say_command(source, &args, false),
             "tp" | "teleport" => self.teleport_command(source, &args),
             "kill" => self.kill_command(source, &args).await,
-            "seed" => Ok(vec![format!("Seed: [{}]", self.properties.level_seed)]),
+            "seed" => Ok(vec![format!(
+                "Seed: [{}]",
+                self.world.as_ref().map_or(0, |world| world.seed as i64)
+            )]),
             "kick" => self.kick_command(&args),
             "ban" => self.ban_command(source, &args).await,
             "ban-ip" => self.ban_ip_command(source, &args),

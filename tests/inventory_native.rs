@@ -3027,7 +3027,7 @@ async fn survival_eating_after_sprinting_survives_restart() {
 #[ignore = "requires prepared official Minecraft 26.3 data"]
 async fn world_clock_beds_weather_and_respawn() {
     timeout(Duration::from_secs(75), async {
-        async fn until(client: &mut Client, ready: impl Fn(&Client) -> bool) {
+        async fn until(client: &mut Client, label: &str, ready: impl Fn(&Client) -> bool) {
             timeout(Duration::from_secs(12), async {
                 while !ready(client) {
                     let (id, body) = client.read().await;
@@ -3035,7 +3035,7 @@ async fn world_clock_beds_weather_and_respawn() {
                 }
             })
             .await
-            .expect("world state did not reach the expected value");
+            .unwrap_or_else(|_| panic!("world state did not reach {label}"));
         }
         let dir = tempfile::tempdir().unwrap();
         let mut server = Server::start_in_mode(dir.path(), "survival");
@@ -3064,7 +3064,7 @@ async fn world_clock_beds_weather_and_respawn() {
         first.use_block(foot, 33).await;
         assert!(first.sleeping.is_none());
         server.command("time set night");
-        until(&mut first, |c| {
+        until(&mut first, "step 1", |c| {
             c.sun.is_some_and(|s| (13000..14000).contains(&s))
         })
         .await;
@@ -3076,7 +3076,10 @@ async fn world_clock_beds_weather_and_respawn() {
         put_varint(first.entity, &mut leave);
         leave.extend_from_slice(&[0, 0]);
         first.send(42, &leave).await;
-        until(&mut first, |c| c.sleeping.is_none() && c.position != start).await;
+        until(&mut first, "step 2", |c| {
+            c.sleeping.is_none() && c.position != start
+        })
+        .await;
         first.ordered_snapshot().await;
         first.use_block(head, 36).await;
         assert_eq!(first.sleeping, Some(head));
@@ -3085,21 +3088,21 @@ async fn world_clock_beds_weather_and_respawn() {
         assert_eq!(first.sleeping, Some(head));
         assert!(first.sun.unwrap() < 24000);
         second.use_block(straw_foot, 37).await;
-        until(&mut second, |c| {
+        until(&mut second, "step 3", |c| {
             c.sun.is_some_and(|s| (24000..24500).contains(&s)) && c.sleeping.is_none()
         })
         .await;
-        until(&mut first, |c| {
+        until(&mut first, "step 4", |c| {
             c.block_updates.get(&straw_head) == Some(&0) && c.sleeping.is_none()
         })
         .await;
         assert_eq!(first.block_updates[&straw_foot], 0);
         server.command("weather thunder 60s");
-        until(&mut first, |c| c.raining).await;
+        until(&mut first, "step 5", |c| c.raining).await;
         first.use_block(head, 38).await;
         assert_eq!(first.sleeping, Some(head));
         first.send(42, &leave).await;
-        until(&mut first, |c| c.sleeping.is_none()).await;
+        until(&mut first, "step 6", |c| c.sleeping.is_none()).await;
         let uuid = first.uuid;
         drop(first);
         server.player_left("Sleeper").await;
@@ -3133,13 +3136,13 @@ async fn world_clock_beds_weather_and_respawn() {
         assert!(first.raining && first.sun.unwrap() >= 24000);
         assert_eq!(first.health, Some(0.0));
         first.send(12, &[0]).await;
-        until(&mut first, |c| {
+        until(&mut first, "step 7", |c| {
             c.health == Some(20.0) && c.position != start
         })
         .await;
         assert_eq!(first.position, [3.5, 64.0, 1.5]);
         server.command("weather clear");
-        until(&mut first, |c| !c.raining).await;
+        until(&mut first, "step 8", |c| !c.raining).await;
         drop(first);
         server.player_left("Sleeper").await;
         server.stop().await;

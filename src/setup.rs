@@ -156,32 +156,61 @@ pub fn windows_install(
         .trim_matches('"'),
     );
     fs::create_dir_all(&target)?;
-    let target = fs::canonicalize(&target)?;
+    let target = plain_path(&std::path::absolute(&target)?);
     let executable = std::env::current_exe()?;
     let installed = target.join("zerqon.exe");
     if fs::canonicalize(&executable).ok() != fs::canonicalize(&installed).ok() {
         fs::copy(&executable, &installed)?;
     }
-    shortcut(&installed, &target);
+    if shortcut(&installed, &target) {
+        println!("Desktop shortcut / Ярлык на рабочем столе: Zerqon Server");
+    }
     println!("Installed to / Установлено в {}", target.display());
     Ok(Some(target))
 }
 
-fn shortcut(executable: &Path, directory: &Path) {
+pub fn plain_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn shortcut(executable: &Path, directory: &Path) -> bool {
     let quote = |path: &Path| path.to_string_lossy().replace('\'', "''");
     let script = format!(
         "$d=[Environment]::GetFolderPath('Desktop');$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'Zerqon Server.lnk'));$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Save()",
         quote(executable),
         quote(directory)
     );
-    let _ = std::process::Command::new("powershell")
+    std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .status();
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_prefixes_are_removed() {
+        assert_eq!(
+            plain_path(Path::new(r"\\?\C:\Users\a b\srv")),
+            PathBuf::from(r"C:\Users\a b\srv")
+        );
+        assert_eq!(
+            plain_path(Path::new(r"\\?\UNC\host\share\srv")),
+            PathBuf::from(r"\\host\share\srv")
+        );
+        assert_eq!(plain_path(Path::new("srv")), PathBuf::from("srv"));
+    }
 
     #[test]
     fn answers_accept_english_and_russian() {

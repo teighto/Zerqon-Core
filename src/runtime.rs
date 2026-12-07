@@ -449,18 +449,18 @@ impl State {
         );
         let world = if let Some(data) = &data {
             let path = settings.world_path(directory, &properties.level_name);
-            tracing::info!(level = %properties.level_name, generator = properties.level_type.as_str(), seed = properties.level_seed, "Opening world");
             let normal = properties.level_type == crate::config::LevelType::Normal;
-            let seed = properties.level_seed;
-            let generator = if normal {
-                Some(NormalGenerator::new(
-                    seed,
+            let configured = properties.level_seed;
+            let palette = if normal {
+                Some(
                     data.normal
                         .ok_or("normal world requires the complete block and biome registries")?,
-                ))
+                )
             } else {
                 None
             };
+            let level_name = properties.level_name.clone();
+            let level_type = properties.level_type.as_str();
             let settings = settings.clone();
             let data = Arc::clone(data);
             let gameplay = Arc::clone(&gameplay);
@@ -469,8 +469,11 @@ impl State {
             let world_lifecycle = lifecycle.clone();
             Some(Arc::new(
                 startup_work(lifecycle, stop, "open world", move || {
-                    crate::world_generation::prepare(&path, normal, seed)?;
+                    let seed = crate::world_generation::prepare(&path, normal, configured)?;
+                    tracing::info!(level = %level_name, generator = level_type, seed = seed as i64, "Opening world");
+                    let generator = palette.map(|palette| NormalGenerator::new(seed, palette));
                     World::new(
+                        seed,
                         &path,
                         &settings,
                         data,
@@ -1293,6 +1296,7 @@ impl Drop for PreparedChunkCompletion {
 }
 
 pub struct World {
+    pub(crate) seed: u64,
     daylight: Mutex<daylight::Daylight>,
     cooking_epoch: u64,
     generator: Option<NormalGenerator>,
@@ -1430,6 +1434,7 @@ impl World {
     }
     #[expect(clippy::too_many_arguments)]
     fn new(
+        seed: u64,
         path: &Path,
         settings: &Settings,
         data: Arc<GameData>,
@@ -1463,6 +1468,7 @@ impl World {
             validate_chunk(&spawn, &data)?;
         }
         Ok(Self {
+            seed,
             cooking_epoch: Uuid::new_v4().as_u128() as u64,
             daylight,
             generator,

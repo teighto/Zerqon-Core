@@ -47,7 +47,7 @@ Before running managed Java, Zerqon checks the JRE files against the sizes and S
 | `network-compression-threshold` | `256` | Compression threshold in bytes; `-1` disables it |
 | `level-name` | `world` | Main world directory inside `worlds/`; player data is stored in this world |
 | `level-type` | `normal` in newly created files | `normal` or `flat`; older files without this key retain `flat` |
-| `level-seed` | `0` | Unsigned 64-bit seed, 0–18,446,744,073,709,551,615 |
+| `level-seed` | empty | Empty picks a random seed; numbers and text work like vanilla. An existing world keeps the seed it was created with |
 | `white-list` | `false` | Allow only players from `whitelist.json` (operators always join); `/whitelist on|off` updates this key |
 | `enforce-whitelist` | `false` | Disconnect players who are not whitelisted when the list changes |
 | `op-permission-level` | `4` | Level 1–4 granted by `/op` |
@@ -154,7 +154,7 @@ Creative is the default for new players. In Creative, ordinary blocks, logs, dry
 |---|---|---|
 | `level-name` | `world` | Папка основного мира внутри `worlds/`; в нём же хранятся данные игроков |
 | `level-type` | `normal` в новых файлах | `normal` или `flat`; отсутствие ключа в старом конфиге сохраняет `flat` |
-| `level-seed` | `0` | Целое число без знака от 0 до 18 446 744 073 709 551 615 |
+| `level-seed` | пусто | Пусто — случайный сид; числа и текст как в ванилле. Существующий мир сохраняет свой сид |
 
 `normal` включает нативный Rust-генератор холмов, гор, океанов, рек, климатических биомов, пещер, руд и деревьев. Это первоначальный собственный генератор: совпадение seed не воспроизводит мир vanilla Minecraft. Тип генератора и seed уже созданного обычного мира менять нельзя. Для перехода с существующего плоского или импортированного мира выберите новый свободный `level-name`; прежний мир сохраняется без преобразования. Вместе с резервной копией мира сохраняйте `normal-generator.json` и `IMPORT_INCOMPLETE`: последний также защищает мир от генерации плоских чанков старой сборкой.
 

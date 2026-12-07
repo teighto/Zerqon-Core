@@ -19,7 +19,7 @@ struct Binding {
     seed: u64,
 }
 
-pub fn prepare(path: &Path, normal: bool, seed: u64) -> Result<()> {
+pub fn prepare(path: &Path, normal: bool, configured: Option<u64>) -> Result<u64> {
     let exists = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => true,
         Ok(_) => return Err("world path must be a regular directory".into()),
@@ -32,11 +32,9 @@ pub fn prepare(path: &Path, normal: bool, seed: u64) -> Result<()> {
         let guard = read_optional(&path.join(GUARD))?;
         if !normal {
             if binding.is_some() || guard.as_deref() == Some(NORMAL_GENERATION_GUARD) {
-                return Err(
-                    "this world requires level-type=normal and its original level-seed".into(),
-                );
+                return Err("this world requires level-type=normal".into());
             }
-            return Ok(());
+            return Ok(configured.unwrap_or(0));
         }
         let Some(binding) = binding else {
             return Err(
@@ -44,20 +42,23 @@ pub fn prepare(path: &Path, normal: bool, seed: u64) -> Result<()> {
             );
         };
         let binding: Binding = serde_json::from_slice(&binding)?;
-        if binding.version != 1
-            || binding.minecraft != "26.3"
-            || binding.protocol != 777
-            || binding.seed != seed
-        {
-            return Err("normal generator version or level-seed differs from this world".into());
+        if binding.version != 1 || binding.minecraft != "26.3" || binding.protocol != 777 {
+            return Err("normal generator version differs from this world".into());
         }
         if guard.as_deref() != Some(NORMAL_GENERATION_GUARD) {
             return Err("normal world downgrade guard is missing or invalid".into());
         }
-        return Ok(());
+        if configured.is_some_and(|seed| seed != binding.seed) {
+            tracing::warn!(
+                seed = binding.seed as i64,
+                "level-seed differs from the existing world; keeping the world's own seed"
+            );
+        }
+        return Ok(binding.seed);
     }
+    let seed = configured.unwrap_or_else(|| uuid::Uuid::new_v4().as_u64_pair().0);
     if !normal {
-        return Ok(());
+        return Ok(seed);
     }
     let parent = path
         .parent()
@@ -82,7 +83,7 @@ pub fn prepare(path: &Path, normal: bool, seed: u64) -> Result<()> {
     publish(stage.path(), path)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
-    Ok(())
+    Ok(seed)
 }
 
 fn publish(stage: &Path, destination: &Path) -> Result<()> {
@@ -125,14 +126,15 @@ mod tests {
     fn normal_world_pins_seed_type_and_guard_across_reopen() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("world");
-        prepare(&path, true, 73).unwrap();
+        assert_eq!(prepare(&path, true, Some(73)).unwrap(), 73);
         let store = WorldStore::open(&path).unwrap();
         let id = store.uuid().unwrap();
         drop(store);
-        prepare(&path, true, 73).unwrap();
+        assert_eq!(prepare(&path, true, Some(73)).unwrap(), 73);
         assert_eq!(WorldStore::open(&path).unwrap().uuid().unwrap(), id);
-        assert!(prepare(&path, true, 74).is_err());
-        assert!(prepare(&path, false, 73).is_err());
+        assert_eq!(prepare(&path, true, Some(74)).unwrap(), 73);
+        assert_eq!(prepare(&path, true, None).unwrap(), 73);
+        assert!(prepare(&path, false, Some(73)).is_err());
         assert_eq!(fs::read(path.join(GUARD)).unwrap(), NORMAL_GENERATION_GUARD);
         fs::remove_file(path.join("chunks.redb")).unwrap();
         assert!(WorldStore::open(&path).is_err());
@@ -155,12 +157,12 @@ mod tests {
         let store = WorldStore::open(&flat).unwrap();
         let id = store.uuid().unwrap();
         drop(store);
-        assert!(prepare(&flat, true, 73).is_err());
-        prepare(&flat, false, 0).unwrap();
+        assert!(prepare(&flat, true, Some(73)).is_err());
+        prepare(&flat, false, Some(0)).unwrap();
         assert_eq!(WorldStore::open(&flat).unwrap().uuid().unwrap(), id);
         let normal = root.path().join("normal");
-        prepare(&normal, true, 73).unwrap();
+        prepare(&normal, true, Some(73)).unwrap();
         fs::remove_file(normal.join(GUARD)).unwrap();
-        assert!(prepare(&normal, true, 73).is_err());
+        assert!(prepare(&normal, true, Some(73)).is_err());
     }
 }

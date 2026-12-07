@@ -269,7 +269,7 @@ async fn run_program(
         )
         .await?;
         stop.check()?;
-        tracing::info!(directory=%prepared.directory.display(), reused=prepared.reused, "Game data ready");
+        tracing::info!(directory=%setup::plain_path(&prepared.directory).display(), reused=prepared.reused, "Game data ready");
     }
     if let Some(source) = args.import_blocks {
         let destination = settings.world_path(&args.directory, &properties.level_name);

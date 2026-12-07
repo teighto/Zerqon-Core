@@ -467,9 +467,12 @@ pub(crate) async fn wake(state: &State, uuid: Uuid, id: i32) -> Result<()> {
             .remove_straw_bed([(bed.head, bed.head_state), (bed.foot, bed.foot_state)])
             .await
         {
-            Err(error) if error.downcast_ref::<super::BulkEditConflict>().is_some() => {}
+            Err(error) if error.downcast_ref::<super::BulkEditConflict>().is_some() => {
+                tracing::debug!(head = ?bed.head, "Straw bed changed before it could be removed");
+            }
             other => {
-                other?;
+                let removed = other?;
+                tracing::debug!(head = ?bed.head, removed, "Removed straw bed");
             }
         }
     }
@@ -640,6 +643,7 @@ pub(crate) async fn tick(state: &State, tick: u64) -> Result<()> {
                 }
                 let day = world.day()?;
                 if !valid || !day.dark() {
+                    tracing::debug!(%uuid, valid, dark = day.dark(), "Waking sleeper");
                     wake_list.push(key);
                 } else if day.clock.game - s.start >= 100
                     && day
@@ -650,6 +654,7 @@ pub(crate) async fn tick(state: &State, tick: u64) -> Result<()> {
                     ready += 1;
                 }
             }
+            tracing::trace!(living, ready, "Sleep check");
             if living > 0 && ready == living {
                 let mut day = world.day()?;
                 day.clock.solar = ((day.clock.solar / DAY + 1) * DAY).min(MAX_TIME);

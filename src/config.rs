@@ -7,7 +7,24 @@ use std::{
     path::Path,
 };
 
-pub const DEFAULT_PROPERTIES: &str = "server-ip=127.0.0.1\nserver-port=25565\nmotd=Zerqon 26.3\nmax-players=20\nonline-mode=true\ngamemode=creative\nview-distance=4\nnetwork-compression-threshold=256\nlevel-name=world\nlevel-type=normal\nlevel-seed=0\nwhite-list=false\nenforce-whitelist=false\nop-permission-level=4\nallow-flight=false\nplayer-idle-timeout=0\n";
+pub fn parse_seed(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(value) = text.parse::<i64>() {
+        return Some(value as u64);
+    }
+    if let Ok(value) = text.parse::<u64>() {
+        return Some(value);
+    }
+    let hash = text.encode_utf16().fold(0_i32, |hash, unit| {
+        hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+    });
+    Some(i64::from(hash) as u64)
+}
+
+pub const DEFAULT_PROPERTIES: &str = "server-ip=127.0.0.1\nserver-port=25565\nmotd=Zerqon 26.3\nmax-players=20\nonline-mode=true\ngamemode=creative\nview-distance=4\nnetwork-compression-threshold=256\nlevel-name=world\nlevel-type=normal\nlevel-seed=\nwhite-list=false\nenforce-whitelist=false\nop-permission-level=4\nallow-flight=false\nplayer-idle-timeout=0\n";
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const PROPERTY_KEYS: &[&str] = &[
     "server-ip",
@@ -236,7 +253,7 @@ pub struct Properties {
     pub compression_threshold: Option<usize>,
     pub level_name: String,
     pub level_type: LevelType,
-    pub level_seed: u64,
+    pub level_seed: Option<u64>,
     pub white_list: bool,
     pub enforce_whitelist: bool,
     pub op_permission_level: u8,
@@ -295,9 +312,7 @@ impl Properties {
                 ));
             }
         };
-        let level_seed = get("level-seed", "0").parse::<u64>().map_err(|_| {
-            ConfigError::Invalid("level-seed must be an unsigned 64-bit integer".into())
-        })?;
+        let level_seed = parse_seed(get("level-seed", ""));
         if !valid_directory_name(&level_name) {
             return Err(ConfigError::Invalid(
                 "level-name must be a portable directory name, not a Windows device name".into(),
@@ -771,20 +786,27 @@ mod tests {
     #[test]
     fn normal_generation_defaults_preserve_legacy_properties_and_validate_seed() {
         let legacy = Properties::parse("").unwrap();
-        assert_eq!((legacy.level_type, legacy.level_seed), (LevelType::Flat, 0));
+        assert_eq!(
+            (legacy.level_type, legacy.level_seed),
+            (LevelType::Flat, None)
+        );
         let fresh = Properties::parse(DEFAULT_PROPERTIES).unwrap();
-        assert_eq!((fresh.level_type, fresh.level_seed), (LevelType::Normal, 0));
+        assert_eq!(
+            (fresh.level_type, fresh.level_seed),
+            (LevelType::Normal, None)
+        );
         let explicit =
             Properties::parse("level-type=normal\nlevel-seed=18446744073709551615").unwrap();
-        assert_eq!(explicit.level_seed, u64::MAX);
+        assert_eq!(explicit.level_seed, Some(u64::MAX));
         assert_eq!(explicit.level_type.as_str(), "normal");
-        for invalid in [
-            "level-type=amplified",
-            "level-type=",
-            "level-seed=-1",
-            "level-seed=18446744073709551616",
-            "level-seed=seed",
-        ] {
+        assert_eq!(parse_seed("-1"), Some(u64::MAX));
+        assert_eq!(parse_seed(" 42 "), Some(42));
+        assert_eq!(parse_seed("seed"), Some(3_526_257));
+        assert_eq!(
+            parse_seed("Minecraft"),
+            Some(i64::from(-1_595_926_131_i32) as u64)
+        );
+        for invalid in ["level-type=amplified", "level-type="] {
             assert!(Properties::parse(invalid).is_err(), "{invalid}");
         }
     }

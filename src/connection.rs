@@ -1956,6 +1956,7 @@ fn block_response(
     }
     let mut batch: Vec<bytes::Bytes> = Vec::new();
     if let Err(error) = result {
+        tracing::debug!(%uuid, sequence, "Block interaction rejected: {error}");
         batch.push(packets::system_chat(&format!("Block interaction rejected: {error}")).into());
     }
     let mut acknowledgement = vec![4];
