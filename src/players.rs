@@ -3,7 +3,7 @@ use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicI32, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -193,6 +193,8 @@ pub struct Players {
     radius: f64,
     player_type: i32,
     ids: Arc<EntityIds>,
+    difficulty: std::sync::atomic::AtomicU8,
+    ticks: AtomicU64,
 }
 pub struct PlayerHandle {
     players: Arc<Players>,
@@ -303,14 +305,28 @@ impl Players {
             .is_some_and(|p| p.sneaking))
     }
     pub fn hunger_tick(&self) -> Result<(), PlayerError> {
+        let difficulty = self.difficulty();
+        let tick = self.ticks.fetch_add(1, Ordering::Relaxed) + 1;
         let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         let mut changed = Vec::new();
+        let mut starved = Vec::new();
         for player in inner
             .values_mut()
             .filter(|p| p.active && p.health > 0.0 && p.game_mode == GameMode::Survival)
         {
             let before = (player.health, player.hunger.level, player.hunger.saturation);
-            player.hunger.tick(&mut player.health);
+            if difficulty == crate::config::Difficulty::Peaceful {
+                player.hunger.peaceful_tick(&mut player.health, tick);
+            }
+            player.hunger.tick(&mut player.health, difficulty);
+            if player.health == 0.0 {
+                let message = format!("{} starved to death", player.identity.name);
+                enqueue(
+                    player,
+                    vec![crate::blast_packets::combat_kill(player.id, &message).into()],
+                );
+                starved.push(message);
+            }
             if before != (player.health, player.hunger.level, player.hunger.saturation) {
                 enqueue(player, vec![player.health_packet()]);
             }
@@ -332,6 +348,11 @@ impl Players {
             {
                 enqueue(observer, batch.clone());
             }
+        }
+        drop(inner);
+        for message in starved {
+            tracing::info!("[Chat] {message}");
+            self.broadcast(crate::packets::system_chat(&message).into())?;
         }
         Ok(())
     }
@@ -411,6 +432,10 @@ impl Players {
         attacker: (i32, &str, bool),
     ) -> Result<(), PlayerError> {
         let (attacker_id, killer, ranged) = attacker;
+        let damage = self.difficulty().scale_mob_damage(damage);
+        if damage <= 0.0 {
+            return Ok(());
+        }
         let damage_type = if ranged {
             "minecraft:arrow"
         } else {
@@ -444,13 +469,15 @@ impl Players {
                 .map_err(|_| PlayerError::Invalid)?
                 .into(),
         ];
-        if player.health == 0.0 {
-            let message = format!(
+        let death = (player.health == 0.0).then(|| {
+            format!(
                 "{} was {} by {killer}",
                 player.identity.name,
                 if ranged { "shot" } else { "slain" }
-            );
-            packets.push(crate::blast_packets::combat_kill(id, &message).into());
+            )
+        });
+        if let Some(message) = &death {
+            packets.push(crate::blast_packets::combat_kill(id, message).into());
         }
         enqueue(player, packets);
         let (position, health) = (player.position, player.health);
@@ -468,6 +495,11 @@ impl Players {
                         .into(),
                 ],
             );
+        }
+        drop(inner);
+        if let Some(message) = death {
+            tracing::info!("[Chat] {message}");
+            self.broadcast(crate::packets::system_chat(&message).into())?;
         }
         Ok(())
     }
@@ -888,7 +920,16 @@ impl Players {
             radius,
             player_type,
             ids,
+            difficulty: std::sync::atomic::AtomicU8::new(crate::config::Difficulty::Normal.id()),
+            ticks: AtomicU64::new(0),
         })
+    }
+    pub fn difficulty(&self) -> crate::config::Difficulty {
+        crate::config::Difficulty::from_id(self.difficulty.load(Ordering::Relaxed))
+    }
+    pub fn set_difficulty(&self, difficulty: crate::config::Difficulty) -> Result<(), PlayerError> {
+        self.difficulty.store(difficulty.id(), Ordering::Relaxed);
+        self.broadcast(crate::packets::change_difficulty(difficulty.id()).into())
     }
     pub fn reserve(
         self: &Arc<Self>,

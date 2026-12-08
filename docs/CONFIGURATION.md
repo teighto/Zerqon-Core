@@ -54,6 +54,7 @@ Before running managed Java, Zerqon checks the JRE files against the sizes and S
 | `op-permission-level` | `4` | Level 1–4 granted by `/op` |
 | `allow-flight` | `false` | Allow flying in survival; otherwise hovering in the air for 4 seconds disconnects the player |
 | `player-idle-timeout` | `0` | Disconnect players idle for this many minutes; `0` disables it |
+| `difficulty` | `easy` | `peaceful`, `easy`, `normal` or `hard`: hostile mobs, mob damage and starvation; change it in game with `/difficulty` |
 
 Bans, IP bans and the whitelist use the vanilla files `banned-players.json`, `banned-ips.json` and `whitelist.json`; `usercache.json` remembers names of players who joined. Set `online-mode=false` for offline (non-licensed) accounts: names are not verified and UUIDs are derived from the name, as in vanilla.
 
@@ -158,6 +159,7 @@ Creative is the default for new players. In Creative, ordinary blocks, logs, dry
 | `level-type` | `normal` в новых файлах | `normal` или `flat`; отсутствие ключа в старом конфиге сохраняет `flat` |
 | `level-seed` | пусто | Пусто — случайный сид; числа и текст как в ванилле. Существующий мир сохраняет свой сид |
 | `allow-nether` | `true` | Открывать `worlds/<level-name>_nether` и разрешать порталы в Незер |
+| `difficulty` | `easy` | `peaceful`, `easy`, `normal` или `hard`: враждебные мобы, урон от мобов и голод; в игре меняется командой `/difficulty` |
 
 `normal` включает нативный Rust-генератор холмов, гор, океанов, рек, климатических биомов, пещер, руд и деревьев. Это первоначальный собственный генератор: совпадение seed не воспроизводит мир vanilla Minecraft. Тип генератора и seed уже созданного обычного мира менять нельзя. Для перехода с существующего плоского или импортированного мира выберите новый свободный `level-name`; прежний мир сохраняется без преобразования. Вместе с резервной копией мира сохраняйте `normal-generator.json` и `IMPORT_INCOMPLETE`: последний также защищает мир от генерации плоских чанков старой сборкой.
 

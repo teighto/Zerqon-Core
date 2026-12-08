@@ -413,9 +413,7 @@ async fn prepare(
                 .then_some(bounds)
         })
         .collect();
-    if dimension == zerqon_world::Dimension::Overworld
-        && let Some(mobs) = &state.mobs
-    {
+    if let Some(mobs) = state.mobs_in(dimension) {
         blockers.extend(mobs.blockers_near(near)?);
     }
     if blockers.len() > 1024 {

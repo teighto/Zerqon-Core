@@ -27,13 +27,10 @@ pub const BUILTINS: &[Builtin] = &[
     builtin("time", 0, "/time [set|add <value>]"),
     builtin("spark", 0, "/spark ..."),
     builtin("weather", 2, "/weather clear|rain|thunder [duration]"),
+    builtin("difficulty", 2, "/difficulty [peaceful|easy|normal|hard]"),
     builtin("gamemode", 2, "/gamemode creative|survival [player]"),
     builtin("give", 2, "/give <player> <item> [count 1..4096]"),
-    builtin(
-        "summon",
-        2,
-        "/summon pig|cow|sheep|chicken|zombie|spider|creeper|tnt [x y z]",
-    ),
+    builtin("summon", 2, "/summon <entity> [x y z]"),
     builtin("setblock", 2, "/setblock <x> <y> <z> <block>"),
     builtin("fill", 2, "/fill <x1> <y1> <z1> <x2> <y2> <z2> <block>"),
     builtin("msg", 0, "/msg <player> <message>"),
@@ -187,6 +184,7 @@ impl State {
             "plugins" => self.plugins_report().await,
             "time" => daylight::command(self, &args, level).await,
             "weather" => daylight::weather_command(self, &args, level).await,
+            "difficulty" => self.difficulty_command(&args),
             "spark" => Ok(self.profiler.execute(&args, level >= 4).await?),
             "gamemode" => self.gamemode_command(source, command, &args).await,
             "give" => self.give_command(command, &args).await,
@@ -217,6 +215,31 @@ impl State {
                 Ok(vec!["Stopping Zerqon".into()])
             }
             _ => Ok(vec!["Unknown command; use /help".into()]),
+        }
+    }
+
+    fn difficulty_command(&self, args: &[String]) -> Result<Vec<String>> {
+        let current = self.players.difficulty();
+        match args {
+            [] => Ok(vec![format!("The difficulty is {}", current.title())]),
+            [name] => {
+                let Some(wanted) = crate::config::Difficulty::parse(name) else {
+                    return usage(find("difficulty").ok_or("missing difficulty command")?);
+                };
+                if wanted == current {
+                    return Ok(vec![format!(
+                        "The difficulty did not change; it is already set to {}",
+                        wanted.title()
+                    )]);
+                }
+                self.players.set_difficulty(wanted)?;
+                tracing::info!(difficulty = wanted.key(), "Difficulty changed");
+                Ok(vec![format!(
+                    "The difficulty has been set to {}",
+                    wanted.title()
+                )])
+            }
+            _ => usage(find("difficulty").ok_or("missing difficulty command")?),
         }
     }
 
@@ -359,11 +382,13 @@ impl State {
             let id = tnt.summon(position, 80).await?;
             return Ok(vec![format!("Summoned minecraft:tnt (entity {id})")]);
         };
-        if matches!(source, CommandSource::Player { uuid, .. } if self.dimension_of(uuid) != Dimension::Overworld)
-        {
-            return Ok(vec!["Mobs can only be summoned in the overworld".into()]);
-        }
-        let mobs = self.mobs.as_ref().ok_or("mob simulation unavailable")?;
+        let dimension = match source {
+            CommandSource::Console => Dimension::Overworld,
+            CommandSource::Player { uuid, .. } => self.dimension_of(uuid),
+        };
+        let mobs = self
+            .mobs_in(dimension)
+            .ok_or("mob simulation unavailable")?;
         let id = mobs.summon(kind, position).await?;
         Ok(vec![format!(
             "Summoned {} (entity {id})",

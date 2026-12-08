@@ -24,7 +24,7 @@ pub fn parse_seed(text: &str) -> Option<u64> {
     Some(i64::from(hash) as u64)
 }
 
-pub const DEFAULT_PROPERTIES: &str = "server-ip=127.0.0.1\nserver-port=25565\nmotd=Zerqon 26.3\nmax-players=20\nonline-mode=true\ngamemode=creative\nview-distance=4\nnetwork-compression-threshold=256\nlevel-name=world\nlevel-type=normal\nlevel-seed=\nwhite-list=false\nenforce-whitelist=false\nop-permission-level=4\nallow-flight=false\nallow-nether=true\nplayer-idle-timeout=0\n";
+pub const DEFAULT_PROPERTIES: &str = "server-ip=127.0.0.1\nserver-port=25565\nmotd=Zerqon 26.3\nmax-players=20\nonline-mode=true\ngamemode=creative\nview-distance=4\nnetwork-compression-threshold=256\nlevel-name=world\nlevel-type=normal\nlevel-seed=\nwhite-list=false\nenforce-whitelist=false\nop-permission-level=4\nallow-flight=false\nallow-nether=true\nplayer-idle-timeout=0\ndifficulty=easy\n";
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const PROPERTY_KEYS: &[&str] = &[
     "server-ip",
@@ -44,6 +44,7 @@ const PROPERTY_KEYS: &[&str] = &[
     "allow-flight",
     "allow-nether",
     "player-idle-timeout",
+    "difficulty",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,7 +264,60 @@ pub struct Properties {
     pub allow_flight: bool,
     pub allow_nether: bool,
     pub player_idle_timeout_minutes: u32,
+    pub difficulty: Difficulty,
     pub unknown_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Difficulty {
+    Peaceful,
+    #[default]
+    Easy,
+    Normal,
+    Hard,
+}
+
+impl Difficulty {
+    pub const ALL: [Self; 4] = [Self::Peaceful, Self::Easy, Self::Normal, Self::Hard];
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "peaceful" | "0" => Some(Self::Peaceful),
+            "easy" | "1" => Some(Self::Easy),
+            "normal" | "2" => Some(Self::Normal),
+            "hard" | "3" => Some(Self::Hard),
+            _ => None,
+        }
+    }
+    pub const fn id(self) -> u8 {
+        self as u8
+    }
+    pub fn from_id(id: u8) -> Self {
+        Self::ALL[usize::from(id.min(3))]
+    }
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Peaceful => "peaceful",
+            Self::Easy => "easy",
+            Self::Normal => "normal",
+            Self::Hard => "hard",
+        }
+    }
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Peaceful => "Peaceful",
+            Self::Easy => "Easy",
+            Self::Normal => "Normal",
+            Self::Hard => "Hard",
+        }
+    }
+    pub fn scale_mob_damage(self, damage: f32) -> f32 {
+        match self {
+            Self::Peaceful => 0.0,
+            Self::Easy => (damage / 2.0 + 1.0).min(damage),
+            Self::Normal => damage,
+            Self::Hard => damage * 1.5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +403,9 @@ impl Properties {
                 ));
             }
         };
+        let difficulty = Difficulty::parse(get("difficulty", "easy")).ok_or_else(|| {
+            ConfigError::Invalid("difficulty must be peaceful, easy, normal or hard".into())
+        })?;
         let motd = get("motd", "Zerqon 26.3").to_owned();
         if motd.len() > 4096 {
             return Err(ConfigError::Invalid("motd exceeds 4096 bytes".into()));
@@ -377,6 +434,7 @@ impl Properties {
             allow_flight: flag("allow-flight", "false")?,
             allow_nether: flag("allow-nether", "true")?,
             player_idle_timeout_minutes: number("player-idle-timeout", "0", 0, 1_000_000)? as u32,
+            difficulty,
             unknown_keys,
         })
     }
@@ -888,7 +946,15 @@ mod tests {
         }
         let parsed =
             Properties::parse("online-mode=true\nunknown=value\ndifficulty=hard\n").unwrap();
-        assert_eq!(parsed.unknown_keys, ["unknown", "difficulty"]);
+        assert_eq!(parsed.unknown_keys, ["unknown"]);
+        assert_eq!(parsed.difficulty, Difficulty::Hard);
+        assert_eq!(Properties::parse("").unwrap().difficulty, Difficulty::Easy);
+        assert_eq!(Difficulty::parse("2"), Some(Difficulty::Normal));
+        assert!(Properties::parse("difficulty=impossible\n").is_err());
+        assert_eq!(Difficulty::Easy.scale_mob_damage(3.0), 2.5);
+        assert_eq!(Difficulty::Easy.scale_mob_damage(1.0), 1.0);
+        assert_eq!(Difficulty::Hard.scale_mob_damage(3.0), 4.5);
+        assert_eq!(Difficulty::Peaceful.scale_mob_damage(3.0), 0.0);
         assert!(Properties::parse("").unwrap().unknown_keys.is_empty());
     }
 

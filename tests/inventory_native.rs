@@ -3282,6 +3282,67 @@ async fn nether_portal_lights_links_both_ways_and_restores_dimension_after_resta
         .await;
         until(&mut client, "nether position", |c| c.position[1] > 30.0).await;
         let arrival = client.position;
+        let registry: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(data_path.join("generated/reports/registries.json")).unwrap(),
+        )
+        .unwrap();
+        let piglin_kind = registry["minecraft:entity_type"]["entries"]["minecraft:zombified_piglin"]
+            ["protocol_id"]
+            .as_i64()
+            .unwrap() as i32;
+        server.command("op Traveler");
+        client.command("tps").await;
+        client.chat_containing("TPS").await;
+        client
+            .command(&format!(
+                "summon zombified_piglin {} {} {}",
+                arrival[0],
+                arrival[1],
+                arrival[2] + 2.0
+            ))
+            .await;
+        let (mut piglin, mut sword) = (None, false);
+        timeout(Duration::from_secs(10), async {
+            while piglin.is_none() || !sword {
+                let (id, body) = client.read().await;
+                client.inspect(id, &body).await;
+                let mut data = body.as_slice();
+                match id {
+                    1 => {
+                        let entity = get_varint(&mut data).unwrap();
+                        take(&mut data, 16).unwrap();
+                        if get_varint(&mut data).unwrap() == piglin_kind {
+                            piglin = Some(entity);
+                        }
+                    }
+                    104 => sword |= Some(get_varint(&mut data).unwrap()) == piglin,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("zombified piglin was not shown in the nether");
+        let piglin = piglin.unwrap();
+        let mut attack = Vec::new();
+        put_varint(piglin, &mut attack);
+        client.send(1, &attack).await;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let (id, body) = client.read().await;
+                client.inspect(id, &body).await;
+                let mut data = body.as_slice();
+                if id == 101
+                    && get_varint(&mut data).unwrap() == piglin
+                    && data.starts_with(&[9, 3])
+                    && f32::from_be_bytes(data[2..6].try_into().unwrap()) < 20.0
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("nether attack did not reach the zombified piglin");
+        client.command("kill @e[type=zombified_piglin]").await;
         let nether_block = arrival.map(|value| value.floor() as i32);
         until(&mut client, "nether portal visible", |c| {
             c.block_updates
@@ -3457,4 +3518,70 @@ async fn skeleton_draws_bow_and_its_arrows_hurt_survival_player() {
     })
     .await
     .expect("skeleton scenario timed out");
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft26.3 data"]
+async fn peaceful_difficulty_removes_hostile_mobs_and_updates_clients() {
+    timeout(Duration::from_secs(40), async {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = Server::start_in_mode(directory.path(), "survival");
+        let mut client = Client::join(&server.address, "Calm").await;
+        let registry: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join(".cache/vanilla/26.3/generated/reports/registries.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let zombie_kind =
+            registry["minecraft:entity_type"]["entries"]["minecraft:zombie"]["protocol_id"]
+                .as_i64()
+                .unwrap() as i32;
+        server.command("summon zombie 12.5 64 0.5");
+        let zombie = loop {
+            let (id, body) = client.read().await;
+            client.inspect(id, &body).await;
+            let mut data = body.as_slice();
+            if id == 1 {
+                let entity = get_varint(&mut data).unwrap();
+                take(&mut data, 16).unwrap();
+                if get_varint(&mut data).unwrap() == zombie_kind {
+                    break entity;
+                }
+            }
+        };
+        server.command("difficulty peaceful");
+        let (mut announced, mut removed) = (false, false);
+        while !announced || !removed {
+            let (id, body) = client.read().await;
+            client.inspect(id, &body).await;
+            let mut data = body.as_slice();
+            match id {
+                10 => announced |= body == [0, 0],
+                78 => {
+                    let count = get_varint(&mut data).unwrap();
+                    for _ in 0..count {
+                        removed |= get_varint(&mut data).unwrap() == zombie;
+                    }
+                }
+                _ => {}
+            }
+        }
+        server.command("summon zombie 12.5 64 0.5");
+        server.command("difficulty hard");
+        loop {
+            let (id, body) = client.read().await;
+            client.inspect(id, &body).await;
+            if id == 10 {
+                assert_eq!(body, [3, 0]);
+                break;
+            }
+        }
+        drop(client);
+        server.stop().await;
+    })
+    .await
+    .expect("peaceful difficulty scenario timed out");
 }

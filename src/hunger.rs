@@ -28,6 +28,15 @@ impl Hunger {
             && self.timer < 80
     }
 
+    pub fn peaceful_tick(&mut self, health: &mut f32, tick: u64) {
+        if *health < 20.0 && tick.is_multiple_of(20) {
+            *health = (*health + 1.0).min(20.0);
+        }
+        if self.level < 20 && tick.is_multiple_of(10) {
+            self.level += 1;
+        }
+    }
+
     pub fn exhaust(&mut self, amount: f32) {
         self.exhaustion = (self.exhaustion + amount).min(40.0);
     }
@@ -37,12 +46,13 @@ impl Hunger {
         self.saturation = (self.saturation + food.saturation).min(f32::from(self.level));
     }
 
-    pub fn tick(&mut self, health: &mut f32) {
+    pub fn tick(&mut self, health: &mut f32, difficulty: crate::config::Difficulty) {
+        use crate::config::Difficulty;
         if self.exhaustion > 4.0 {
             self.exhaustion -= 4.0;
             if self.saturation > 0.0 {
                 self.saturation = (self.saturation - 1.0).max(0.0)
-            } else {
+            } else if difficulty != Difficulty::Peaceful {
                 self.level = self.level.saturating_sub(1);
             }
         }
@@ -58,7 +68,12 @@ impl Hunger {
         } else if self.level == 0 {
             self.timer += 1;
             if self.timer >= 80 {
-                if *health > 1.0 {
+                let starves = match difficulty {
+                    Difficulty::Hard => true,
+                    Difficulty::Normal => *health > 1.0,
+                    _ => *health > 10.0,
+                };
+                if starves {
                     *health = (*health - 1.0).max(0.0);
                 }
                 self.timer = 0;

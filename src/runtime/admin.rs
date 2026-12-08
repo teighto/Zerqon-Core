@@ -507,10 +507,14 @@ impl State {
             }
         };
         let mut count = 0;
-        if kind.as_deref().is_none_or(|kind| kind == "tnt")
-            && let Some(tnt) = &self.tnt
-        {
-            count += tnt.remove_all().await?;
+        if kind.as_deref().is_none_or(|kind| kind == "tnt") {
+            for tnt in self
+                .tnt
+                .iter()
+                .chain(self.realms.iter().filter_map(|realm| realm.tnt.as_ref()))
+            {
+                count += tnt.remove_all().await?;
+            }
         }
         let mob = match kind.as_deref() {
             None => None,
@@ -520,7 +524,7 @@ impl State {
                     .ok_or_else(|| format!("Unknown entity type: {name}"))?,
             ),
         };
-        if let Some(mobs) = &self.mobs {
+        for mobs in self.all_mobs() {
             count += mobs.remove_all(mob).await?;
         }
         Ok(vec![format!("Killed {count} entities")])

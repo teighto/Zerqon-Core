@@ -379,6 +379,13 @@ pub fn mob_flags(id: i32, aggressive: bool) -> Vec<u8> {
     packet
 }
 
+pub fn enderman_creepy(id: i32, active: bool) -> Vec<u8> {
+    let mut packet = vec![101];
+    put_varint(id, &mut packet);
+    packet.extend_from_slice(&[17, 8, u8::from(active), 255]);
+    packet
+}
+
 pub fn swing(id: i32) -> Vec<u8> {
     let mut packet = vec![2];
     put_varint(id, &mut packet);

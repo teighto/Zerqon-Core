@@ -17,6 +17,7 @@ use zerqon_entities::{
     BlockCollision, DamageCause, EntityChange, EntityWorld, Mob, MobKind, MobSound, PlayerTarget,
     RemovalReason, WorldQuery,
 };
+use zerqon_world::Dimension;
 use zerqon_world::{Chunk, MIN_Y, WORLD_HEIGHT};
 
 pub struct MobConfig {
@@ -69,6 +70,8 @@ pub fn display_name(kind: MobKind) -> &'static str {
         MobKind::Spider => "Spider",
         MobKind::Creeper => "Creeper",
         MobKind::Skeleton => "Skeleton",
+        MobKind::ZombifiedPiglin => "Zombified Piglin",
+        MobKind::Enderman => "Enderman",
     }
 }
 
@@ -78,9 +81,20 @@ fn sound_name(kind: MobKind, sound: MobSound) -> Option<String> {
         MobSound::Ambient if kind.has_ambient_sound() => {
             Some(format!("minecraft:entity.{name}.ambient"))
         }
-        MobSound::Step if kind != MobKind::Creeper => Some(format!("minecraft:entity.{name}.step")),
+        MobSound::Step => match kind {
+            MobKind::Creeper | MobKind::Enderman => None,
+            MobKind::ZombifiedPiglin => Some("minecraft:entity.zombie.step".into()),
+            _ => Some(format!("minecraft:entity.{name}.step")),
+        },
         MobSound::Primed => Some("minecraft:entity.creeper.primed".into()),
         MobSound::Shoot => Some("minecraft:entity.skeleton.shoot".into()),
+        MobSound::Teleport => Some("minecraft:entity.enderman.teleport".into()),
+        MobSound::Stare => Some("minecraft:entity.enderman.stare".into()),
+        MobSound::Angry => match kind {
+            MobKind::ZombifiedPiglin => Some("minecraft:entity.zombified_piglin.angry".into()),
+            MobKind::Enderman => Some("minecraft:entity.enderman.scream".into()),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -94,6 +108,7 @@ fn damage_type(cause: DamageCause) -> (&'static str, Option<i32>) {
         DamageCause::Fire => ("minecraft:on_fire", None),
         DamageCause::Explosion => ("minecraft:explosion", None),
         DamageCause::Arrow => ("minecraft:arrow", None),
+        DamageCause::Drown => ("minecraft:drown", None),
     }
 }
 
@@ -314,6 +329,12 @@ impl Mobs {
                 Ok(mob_store::load(&path, capacity)?.unwrap_or(EntityWorld::new(0, capacity)?))
             })
             .await?;
+        let mut engine = engine;
+        engine.set_spawn_rules(match world.dimension {
+            Dimension::Nether => zerqon_entities::SpawnRules::Nether,
+            Dimension::End => zerqon_entities::SpawnRules::End,
+            _ => zerqon_entities::SpawnRules::Overworld,
+        });
         if let Some(id) = engine.entities().map(|mob| mob.id).max() {
             ids.advance_past(id)?;
         }
@@ -386,13 +407,35 @@ impl Mobs {
                 let _gameplay = gameplay;
                 let view = ChunkView::new(world.cached_chunks()?, blocks);
                 let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
+                live.engine
+                    .set_peaceful(players.difficulty() == crate::config::Difficulty::Peaceful);
+                live.engine.set_gazes(
+                    observers
+                        .iter()
+                        .map(|player| {
+                            let [x, y, z] = player.position.xyz;
+                            let yaw = f64::from(player.position.yaw).to_radians();
+                            let pitch = f64::from(player.position.pitch).to_radians();
+                            (
+                                player.id,
+                                [x, y + 1.62, z],
+                                [
+                                    -yaw.sin() * pitch.cos(),
+                                    -pitch.sin(),
+                                    yaw.cos() * pitch.cos(),
+                                ],
+                            )
+                        })
+                        .collect(),
+                );
                 let mut changes = live.engine.tick_with_food(&view, &targets, &food);
-                let dark = world.dark_outside()?;
+                let overworld = world.dimension == Dimension::Overworld;
+                let dark = !overworld || world.dark_outside()?;
                 if tick.is_multiple_of(20) {
                     let zombies: Vec<_> = live
                         .engine
                         .entities()
-                        .filter(|mob| mob.kind.burns_in_daylight())
+                        .filter(|mob| mob.kind.burns_in_daylight() || mob.kind == MobKind::Enderman)
                         .map(|mob| (mob.id, mob.position))
                         .collect();
                     for (id, pos) in zombies {
@@ -408,7 +451,9 @@ impl Mobs {
                         let open = view
                             .surface_height(x, z)
                             .is_some_and(|top| top <= pos[1] + 1.74);
-                        let wet = view.water_at(x, y, z) || (open && world.rain_at(x, z)?);
+                        let wet = view.water_at(x, y, z)
+                            || view.water_at(x, y + 1, z)
+                            || (open && world.rain_at(x, z)?);
                         changes.extend(live.engine.zombie_sunlight(id, open && !dark, wet)?);
                     }
                 }
@@ -521,6 +566,10 @@ impl Mobs {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    pub fn players(&self) -> &WorldPlayers {
+        &self.players
     }
 
     pub async fn synchronize(&self) -> Result<()> {
@@ -928,6 +977,29 @@ impl LiveMobs {
                     && previous.contains(id)
                 {
                     batch.push(entity_packets::mob_flags(*id, *active).into());
+                    if self
+                        .engine
+                        .get(*id)
+                        .is_some_and(|mob| mob.kind == MobKind::Enderman)
+                    {
+                        batch.push(entity_packets::enderman_creepy(*id, *active).into());
+                    }
+                }
+                if let EntityChange::Teleported { id, .. } = change
+                    && previous.contains(id)
+                    && let Some(mob) = self.engine.get(*id)
+                {
+                    batch.push(
+                        entity_packets::position_sync(
+                            *id,
+                            mob.position,
+                            mob.yaw,
+                            mob.pitch,
+                            mob.on_ground,
+                        )
+                        .into(),
+                    );
+                    batch.push(entity_packets::entity_event(*id, 46).into());
                 }
                 if let EntityChange::Drawing { id, active } = change
                     && previous.contains(id)
@@ -943,6 +1015,16 @@ impl LiveMobs {
                         MobSound::Step => (0.15, 1.0),
                         MobSound::Primed => (1.0, 0.5),
                         MobSound::Shoot => (1.0, 1.0 / (noise() * 0.4 + 0.8)),
+                        MobSound::Teleport => (1.0, 1.0),
+                        MobSound::Stare => (2.5, 1.0),
+                        MobSound::Angry => (
+                            if mob.kind == MobKind::Enderman {
+                                2.5
+                            } else {
+                                1.0
+                            },
+                            (noise() - noise()) * 0.2 + 1.0,
+                        ),
                         MobSound::Ambient => (
                             1.0,
                             (noise() - noise()) * 0.2 + if mob.is_baby() { 1.5 } else { 1.0 },
@@ -1239,13 +1321,21 @@ fn spawn_packets(mob: &Mob, data: &GameData) -> Result<PacketBatch> {
         packets.push(entity_packets::on_fire(mob.id, true).into());
     }
     packets.push(entity_packets::head_rotation(mob.id, mob.head_yaw).into());
-    if mob.kind == MobKind::Skeleton
-        && let Some(packet) = entity_packets::main_hand(mob.id, "minecraft:bow")
+    let weapon = match mob.kind {
+        MobKind::Skeleton => Some("minecraft:bow"),
+        MobKind::ZombifiedPiglin => Some("minecraft:golden_sword"),
+        _ => None,
+    };
+    if let Some(weapon) = weapon
+        && let Some(packet) = entity_packets::main_hand(mob.id, weapon)
     {
         packets.push(packet.into());
     }
     if mob.aggressive {
         packets.push(entity_packets::mob_flags(mob.id, true).into());
+        if mob.kind == MobKind::Enderman {
+            packets.push(entity_packets::enderman_creepy(mob.id, true).into());
+        }
     }
     if mob.kind == MobKind::Creeper && mob.fuse > 0 {
         packets.push(entity_packets::creeper_swell(mob.id, true).into());

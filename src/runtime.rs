@@ -171,6 +171,7 @@ pub struct Realm {
     pub world: Arc<World>,
     pub drops: Option<Arc<crate::item_drops::ItemDrops>>,
     pub tnt: Option<Arc<crate::tnt::TntService>>,
+    pub mobs: Option<Arc<Mobs>>,
 }
 
 impl State {
@@ -191,6 +192,20 @@ impl State {
             .iter()
             .find(|realm| realm.world.dimension == dimension)
             .and_then(|realm| realm.drops.as_ref())
+    }
+    pub fn mobs_in(&self, dimension: Dimension) -> Option<&Arc<Mobs>> {
+        if dimension == Dimension::Overworld {
+            return self.mobs.as_ref();
+        }
+        self.realms
+            .iter()
+            .find(|realm| realm.world.dimension == dimension)
+            .and_then(|realm| realm.mobs.as_ref())
+    }
+    pub fn all_mobs(&self) -> impl Iterator<Item = &Arc<Mobs>> {
+        self.mobs
+            .iter()
+            .chain(self.realms.iter().filter_map(|realm| realm.mobs.as_ref()))
     }
     pub fn tnt_in(&self, dimension: Dimension) -> Option<&Arc<crate::tnt::TntService>> {
         if dimension == Dimension::Overworld {
@@ -543,6 +558,7 @@ impl State {
                 .unwrap_or(0),
             Arc::clone(&entity_ids),
         );
+        players.set_difficulty(properties.difficulty)?;
         let world = if let Some(data) = &data {
             let path = settings.world_path(directory, &properties.level_name);
             let normal = properties.level_type == crate::config::LevelType::Normal;
@@ -710,6 +726,7 @@ impl State {
                     &format!("{}{}", properties.level_name, dimension.folder_suffix()),
                 );
                 let seed = overworld.seed;
+                let mob_path = path.join("entities.zqe");
                 let base = Arc::clone(&overworld.store);
                 let world_settings = settings.clone();
                 let world_data = Arc::clone(data);
@@ -754,11 +771,26 @@ impl State {
                 } else {
                     None
                 };
+                let realm_mobs = Mobs::open(
+                    MobConfig {
+                        path: mob_path,
+                        capacity: settings.max_entities,
+                        natural_spawning: settings.spawn_mobs,
+                        visibility_radius: f64::from(properties.view_distance) * 16.0,
+                    },
+                    Arc::clone(&realm_world),
+                    realm_world.players.clone(),
+                    Arc::clone(data),
+                    Arc::clone(blocks),
+                    Arc::clone(&entity_ids),
+                    Arc::clone(&gameplay),
+                )
+                .await?;
                 let tnt = if data.default_block_state("minecraft:tnt").is_some() {
                     let damage = Arc::new(crate::blast_damage::BlastDamage::new(
                         Arc::clone(&realm_world),
                         realm_world.players.clone(),
-                        None,
+                        Some(Arc::clone(&realm_mobs)),
                         Arc::clone(blocks),
                         Arc::clone(&gameplay),
                     ));
@@ -779,6 +811,7 @@ impl State {
                     world: realm_world,
                     drops,
                     tnt,
+                    mobs: Some(realm_mobs),
                 });
             }
         }

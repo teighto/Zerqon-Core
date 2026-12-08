@@ -280,6 +280,12 @@ pub struct Brain {
     pub see_time: i32,
     #[serde(default)]
     pub swelling: bool,
+    #[serde(default)]
+    pub anger_target: Option<i32>,
+    #[serde(default)]
+    pub anger_until: u64,
+    #[serde(default)]
+    pub teleport_time: u8,
 }
 
 mod path_bits {

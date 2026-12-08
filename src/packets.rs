@@ -492,6 +492,10 @@ pub fn world_time(game: i64, solar: i64, clock: Option<i32>) -> Vec<u8> {
     out
 }
 
+pub fn change_difficulty(difficulty: u8) -> Vec<u8> {
+    vec![10, difficulty, 0]
+}
+
 pub fn game_event(event: u8, param: f32) -> Vec<u8> {
     let mut out = vec![39, event];
     out.extend_from_slice(&param.to_be_bytes());

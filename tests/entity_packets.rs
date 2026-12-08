@@ -409,6 +409,14 @@ fn mob_feedback_packets_follow_the_original_layouts() {
     assert_eq!(entity_packets::mob_flags(7, true), [101, 7, 15, 0, 4, 255]);
     assert_eq!(entity_packets::swing(7), [2, 7, 0]);
     assert_eq!(entity_packets::arrow_in_ground(7), [101, 7, 10, 8, 1, 255]);
+    assert_eq!(
+        entity_packets::enderman_creepy(7, true),
+        [101, 7, 17, 8, 1, 255]
+    );
+    assert_eq!(
+        entity_packets::enderman_creepy(7, false),
+        [101, 7, 17, 8, 0, 255]
+    );
     let arrow =
         entity_packets::add_projectile(8, Uuid::nil(), 5, [0.0; 3], [0.0, 0.0, 1.0], 7).unwrap();
     assert_eq!(arrow.last(), Some(&7));

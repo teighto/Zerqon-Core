@@ -26,6 +26,16 @@ pub enum MobKind {
     Spider,
     Creeper,
     Skeleton,
+    ZombifiedPiglin,
+    Enderman,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpawnRules {
+    #[default]
+    Overworld,
+    Nether,
+    End,
 }
 
 pub const CREEPER_FUSE: u8 = 30;
@@ -39,6 +49,7 @@ pub enum DamageCause {
     Fire,
     Explosion,
     Arrow,
+    Drown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,10 +58,13 @@ pub enum MobSound {
     Step,
     Primed,
     Shoot,
+    Teleport,
+    Stare,
+    Angry,
 }
 
 impl MobKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Pig,
         Self::Cow,
         Self::Sheep,
@@ -59,12 +73,14 @@ impl MobKind {
         Self::Spider,
         Self::Creeper,
         Self::Skeleton,
+        Self::ZombifiedPiglin,
+        Self::Enderman,
     ];
     const PASSIVE: [Self; 4] = [Self::Pig, Self::Cow, Self::Sheep, Self::Chicken];
     const HOSTILE: [Self; 4] = [Self::Zombie, Self::Spider, Self::Creeper, Self::Skeleton];
 
     pub fn step_height(self) -> f32 {
-        0.6
+        if self == Self::Enderman { 1.0 } else { 0.6 }
     }
     pub fn dimensions(self) -> [f64; 2] {
         let [width, height] = match self {
@@ -76,12 +92,15 @@ impl MobKind {
             Self::Spider => [1.4, 0.9],
             Self::Creeper => [0.6, 1.7],
             Self::Skeleton => [0.6, 1.99],
+            Self::ZombifiedPiglin => [0.6, 1.95],
+            Self::Enderman => [0.6, 2.9],
         };
         [f64::from(width), f64::from(height)]
     }
     pub fn maximum_health(self) -> f32 {
         match self {
-            Self::Zombie | Self::Creeper | Self::Skeleton => 20.0,
+            Self::Enderman => 40.0,
+            Self::Zombie | Self::Creeper | Self::Skeleton | Self::ZombifiedPiglin => 20.0,
             Self::Spider => 16.0,
             Self::Pig | Self::Cow => 10.0,
             Self::Sheep => 8.0,
@@ -98,6 +117,8 @@ impl MobKind {
             Self::Spider => "minecraft:spider",
             Self::Creeper => "minecraft:creeper",
             Self::Skeleton => "minecraft:skeleton",
+            Self::ZombifiedPiglin => "minecraft:zombified_piglin",
+            Self::Enderman => "minecraft:enderman",
         }
     }
     pub fn from_name(name: &str) -> Option<Self> {
@@ -122,11 +143,14 @@ impl MobKind {
                     | "minecraft:torchflower_seeds"
                     | "minecraft:pitcher_pod"
             ),
-            Self::Zombie | Self::Spider | Self::Creeper | Self::Skeleton => false,
+            _ => false,
         }
     }
     pub fn hostile(self) -> bool {
-        Self::HOSTILE.contains(&self)
+        !Self::PASSIVE.contains(&self)
+    }
+    pub fn neutral(self) -> bool {
+        matches!(self, Self::ZombifiedPiglin | Self::Enderman)
     }
     pub fn burns_in_daylight(self) -> bool {
         matches!(self, Self::Zombie | Self::Skeleton)
@@ -135,19 +159,25 @@ impl MobKind {
         match self {
             Self::Zombie => 3.0,
             Self::Spider => 2.0,
+            Self::ZombifiedPiglin => 5.0,
+            Self::Enderman => 7.0,
             _ => 0.0,
         }
     }
     pub fn walk_speed(self) -> f64 {
         match self {
-            Self::Zombie | Self::Sheep => 0.23,
-            Self::Spider => 0.3,
+            Self::Zombie | Self::Sheep | Self::ZombifiedPiglin => 0.23,
+            Self::Spider | Self::Enderman => 0.3,
             Self::Cow => 0.2,
             Self::Pig | Self::Chicken | Self::Creeper | Self::Skeleton => 0.25,
         }
     }
     pub fn follow_range(self) -> f64 {
-        if self == Self::Zombie { 35.0 } else { 16.0 }
+        match self {
+            Self::Zombie | Self::ZombifiedPiglin => 35.0,
+            Self::Enderman => 64.0,
+            _ => 16.0,
+        }
     }
     fn stroll_modifier(self) -> f64 {
         match self {
@@ -183,6 +213,8 @@ impl MobKind {
             Self::Sheep => 1.235,
             Self::Pig => 0.765,
             Self::Chicken => 0.644,
+            Self::ZombifiedPiglin => 1.79,
+            Self::Enderman => 2.55,
         }
     }
     pub fn has_ambient_sound(self) -> bool {
@@ -199,6 +231,8 @@ impl MobKind {
             Self::Spider => ("minecraft:string", None),
             Self::Creeper => ("minecraft:gunpowder", None),
             Self::Skeleton => ("minecraft:bone", Some("minecraft:arrow")),
+            Self::ZombifiedPiglin => ("minecraft:rotten_flesh", Some("minecraft:gold_nugget")),
+            Self::Enderman => ("minecraft:ender_pearl", None),
         }
     }
 }
@@ -450,6 +484,10 @@ pub enum EntityChange {
         origin: [f64; 3],
         velocity: [f64; 3],
     },
+    Teleported {
+        id: i32,
+        from: [f64; 3],
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -479,8 +517,21 @@ pub struct EntityWorld {
     blocked: BTreeMap<i32, PhysicsError>,
     brains: BTreeMap<i32, navigation::Brain>,
     pending_loot: BTreeMap<Uuid, AnimalDrop>,
+    spawn_rules: SpawnRules,
+    peaceful: bool,
+    gazes: Vec<(i32, [f64; 3], [f64; 3])>,
+    teleports: BTreeMap<i32, Option<[f64; 3]>>,
 }
 impl EntityWorld {
+    pub fn set_spawn_rules(&mut self, rules: SpawnRules) {
+        self.spawn_rules = rules;
+    }
+    pub fn set_peaceful(&mut self, peaceful: bool) {
+        self.peaceful = peaceful;
+    }
+    pub fn set_gazes(&mut self, gazes: Vec<(i32, [f64; 3], [f64; 3])>) {
+        self.gazes = gazes;
+    }
     pub fn pending_loot(&self) -> &BTreeMap<Uuid, AnimalDrop> {
         &self.pending_loot
     }
@@ -502,6 +553,10 @@ impl EntityWorld {
             blocked: BTreeMap::new(),
             brains: BTreeMap::new(),
             pending_loot: BTreeMap::new(),
+            spawn_rules: SpawnRules::Overworld,
+            peaceful: false,
+            gazes: Vec::new(),
+            teleports: BTreeMap::new(),
         })
     }
     pub fn spawn(
@@ -550,6 +605,8 @@ impl EntityWorld {
         let mut falls = Vec::new();
         let mut moved_buckets = Vec::new();
         let mut path_budget = 16usize;
+        let mut teleports: Vec<(i32, Option<[f64; 3]>)> =
+            std::mem::take(&mut self.teleports).into_iter().collect();
         let mut neighbors = BTreeMap::<(i32, i32), Vec<(i32, [f64; 3])>>::new();
         let mut mates = BTreeMap::<i32, (i32, [f64; 3])>::new();
         let mut parents = BTreeMap::<i32, [f64; 3]>::new();
@@ -624,6 +681,10 @@ impl EntityWorld {
                     continue;
                 }
             }
+            if mob.kind.hostile() && self.peaceful {
+                despawned.push(mob.id);
+                continue;
+            }
             if !dying && mob.kind.hostile() {
                 let nearest = players
                     .iter()
@@ -672,7 +733,53 @@ impl EntityWorld {
                 mob.position[1] + mob.kind.eye_height() * mob.scale(),
                 mob.position[2],
             ];
-            let target = if mob.kind.hostile() && !dying {
+            if mob.kind == MobKind::Enderman
+                && !dying
+                && brain.anger_target.is_none()
+                && let Some(&(player, _, _)) = self.gazes.iter().find(|(player, origin, look)| {
+                    let to = [
+                        mob.position[0] - origin[0],
+                        mob.position[1] + mob.kind.eye_height() - origin[1],
+                        mob.position[2] - origin[2],
+                    ];
+                    let length = to.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    length > 0.0
+                        && length <= 64.0
+                        && players
+                            .iter()
+                            .any(|target| target.id == *player && target.attackable)
+                        && (to[0] * look[0] + to[1] * look[1] + to[2] * look[2]) / length
+                            > 1.0 - 0.025 / length
+                        && physics::line_clear(*origin, eye, world)
+                })
+            {
+                brain.anger_target = Some(player);
+                brain.anger_until = self.tick + 400 + random(&mut self.random_state) % 381;
+                changes.push(EntityChange::Sound {
+                    id: mob.id,
+                    sound: MobSound::Stare,
+                });
+            }
+            if brain.anger_until <= self.tick {
+                brain.anger_target = None;
+            }
+            let target = if mob.kind.neutral() && !dying {
+                let range = mob.kind.follow_range();
+                let found = brain.anger_target.and_then(|id| {
+                    players.iter().find(|player| {
+                        player.id == id
+                            && player.attackable
+                            && valid_position(player.position)
+                            && distance_squared(mob.position, player.position) <= range * range
+                    })
+                });
+                if found.is_none() && brain.anger_target.is_some() && brain.target.is_some() {
+                    brain.anger_target = None;
+                    brain.anger_until = 0;
+                }
+                brain.target = found.map(|player| player.id);
+                found
+            } else if mob.kind.hostile() && !dying {
                 let range = mob.kind.follow_range();
                 let mut found = brain.target.and_then(|id| {
                     players.iter().find(|player| {
@@ -851,6 +958,17 @@ impl EntityWorld {
                     }
                     _ => {
                         goal = Some((player.position, 1.0, 1.0));
+                        if mob.kind == MobKind::Enderman {
+                            if distance > 256.0 {
+                                brain.teleport_time = brain.teleport_time.saturating_add(1);
+                                if brain.teleport_time >= 30 {
+                                    brain.teleport_time = 0;
+                                    teleports.push((mob.id, Some(player_eye(player))));
+                                }
+                            } else {
+                                brain.teleport_time = 0;
+                            }
+                        }
                         if mob.kind == MobKind::Spider
                             && mob.on_ground
                             && (4.0..=16.0).contains(&distance)
@@ -1079,6 +1197,9 @@ impl EntityWorld {
                 forward = 0.0;
                 jump = false;
             }
+            if in_water && mob.kind == MobKind::Enderman && !dying {
+                teleports.push((mob.id, None));
+            }
             if in_water {
                 if !dying && !random(&mut self.random_state).is_multiple_of(5) {
                     mob.velocity[1] += 0.04;
@@ -1255,7 +1376,11 @@ impl EntityWorld {
                     brain.ambient = -80;
                     changes.push(EntityChange::Sound {
                         id: mob.id,
-                        sound: MobSound::Ambient,
+                        sound: if mob.kind.neutral() && brain.target.is_some() {
+                            MobSound::Angry
+                        } else {
+                            MobSound::Ambient
+                        },
                     });
                 }
             }
@@ -1291,6 +1416,12 @@ impl EntityWorld {
         for (id, amount) in falls {
             if let Ok((delta, _)) = self.hurt(id, amount, DamageCause::Fall) {
                 changes.extend(delta);
+            }
+        }
+        let mut teleported = BTreeSet::new();
+        for (id, toward) in teleports {
+            if teleported.insert(id) {
+                changes.extend(self.teleport(id, toward, world));
             }
         }
         for id in void {
@@ -1336,6 +1467,20 @@ impl EntityWorld {
         if !mob.alive() {
             return Ok((Vec::new(), false));
         }
+        if mob.kind == MobKind::Enderman {
+            match cause {
+                DamageCause::Arrow => {
+                    self.teleports.insert(id, None);
+                    return Ok((Vec::new(), false));
+                }
+                DamageCause::Player(_) | DamageCause::Mob => {}
+                _ => {
+                    if !random(&mut self.random_state).is_multiple_of(10) {
+                        self.teleports.insert(id, None);
+                    }
+                }
+            }
+        }
         let fresh = mob.hurt_ticks <= 10;
         let applied = if fresh {
             amount
@@ -1359,6 +1504,8 @@ impl EntityWorld {
                 MobKind::Sheep => (1 + roll(2), 1),
                 MobKind::Chicken => (1, roll(3)),
                 MobKind::Skeleton => (roll(3), roll(3)),
+                MobKind::ZombifiedPiglin => (roll(2), roll(2)),
+                MobKind::Enderman => (roll(2), 0),
                 MobKind::Zombie | MobKind::Spider | MobKind::Creeper => (roll(3), 0),
             };
             if meat > 0 || leather > 0 {
@@ -1404,6 +1551,13 @@ impl EntityWorld {
         wet: bool,
     ) -> Result<Vec<EntityChange>, EntityError> {
         let mob = self.entities.get_mut(&id).ok_or(EntityError::Missing)?;
+        if mob.kind == MobKind::Enderman {
+            return if wet && mob.alive() {
+                Ok(self.hurt(id, 1.0, DamageCause::Drown)?.0)
+            } else {
+                Ok(Vec::new())
+            };
+        }
         if !mob.kind.burns_in_daylight() {
             return Ok(Vec::new());
         }
@@ -1570,6 +1724,33 @@ impl EntityWorld {
         if changes.is_empty() {
             return Ok(changes);
         }
+        if let DamageCause::Player(player) = cause
+            && let Some(mob) = self.entities.get(&id)
+            && mob.kind.neutral()
+        {
+            let kind = mob.kind;
+            let origin = mob.position;
+            let mut angered = vec![id];
+            if kind == MobKind::ZombifiedPiglin {
+                angered.extend(self.entities.values().filter_map(|other| {
+                    (other.id != id
+                        && other.kind == kind
+                        && other.alive()
+                        && (other.position[0] - origin[0]).abs() <= 35.0
+                        && (other.position[2] - origin[2]).abs() <= 35.0
+                        && (other.position[1] - origin[1]).abs() <= 10.0)
+                        .then_some(other.id)
+                }));
+            }
+            for other in angered {
+                let until = self.tick + 400 + random(&mut self.random_state) % 381;
+                let brain = self.brains.entry(other).or_default();
+                if brain.anger_target.is_none() || other == id {
+                    brain.anger_target = Some(player);
+                    brain.anger_until = until;
+                }
+            }
+        }
         if let Some(mob) = self.entities.get_mut(&id)
             && fresh
         {
@@ -1616,6 +1797,92 @@ impl EntityWorld {
             }
         }
         Ok(changes)
+    }
+    fn teleport(
+        &mut self,
+        id: i32,
+        toward: Option<[f64; 3]>,
+        world: &impl WorldQuery,
+    ) -> Vec<EntityChange> {
+        let Some(mob) = self.entities.get(&id).filter(|mob| mob.alive()) else {
+            return Vec::new();
+        };
+        let (kind, from) = (mob.kind, mob.position);
+        for _ in 0..16 {
+            let unit = |state: &mut u64| (random(state) % 10_000) as f64 / 10_000.0;
+            let [x, y, z] = match toward {
+                Some(target) => {
+                    let to = [
+                        from[0] - target[0],
+                        from[1] + kind.dimensions()[1] * 0.5 - target[1],
+                        from[2] - target[2],
+                    ];
+                    let length = to.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-4);
+                    [
+                        from[0] + (unit(&mut self.random_state) - 0.5) * 8.0
+                            - to[0] / length * 16.0,
+                        from[1] + (random(&mut self.random_state) % 16) as f64
+                            - 8.0
+                            - to[1] / length * 16.0,
+                        from[2] + (unit(&mut self.random_state) - 0.5) * 8.0
+                            - to[2] / length * 16.0,
+                    ]
+                }
+                None => [
+                    from[0] + (unit(&mut self.random_state) - 0.5) * 64.0,
+                    from[1] + (random(&mut self.random_state) % 64) as f64 - 32.0,
+                    from[2] + (unit(&mut self.random_state) - 0.5) * 64.0,
+                ],
+            };
+            let (bx, bz) = (x.floor() as i32, z.floor() as i32);
+            if !world.loaded_at(bx, bz) {
+                continue;
+            }
+            let Some(floor) = world.floor_below(bx, y.floor() as i32, bz, 48) else {
+                continue;
+            };
+            let position = [f64::from(bx) + 0.5, floor, f64::from(bz) + 0.5];
+            if !valid_position(position)
+                || world.water_at(bx, floor.floor() as i32, bz)
+                || world.water_at(bx, floor.floor() as i32 + 1, bz)
+                || !matches!(self.spawn_space_except(position, kind, world, id), Ok(true))
+            {
+                continue;
+            }
+            let old = bucket(from);
+            let Some(mob) = self.entities.get_mut(&id) else {
+                return Vec::new();
+            };
+            mob.position = position;
+            mob.velocity = [0.0; 3];
+            mob.fall_distance = 0.0;
+            mob.on_ground = true;
+            let moved = EntityChange::Moved {
+                id,
+                position,
+                yaw: mob.yaw,
+                pitch: mob.pitch,
+                on_ground: true,
+            };
+            if let Some(brain) = self.brains.get_mut(&id) {
+                brain.path.clear();
+                brain.next_path = 0;
+                brain.goal = None;
+            }
+            if old != bucket(position) {
+                self.unindex(id, old);
+                self.buckets.entry(bucket(position)).or_default().insert(id);
+            }
+            return vec![
+                moved,
+                EntityChange::Teleported { id, from },
+                EntityChange::Sound {
+                    id,
+                    sound: MobSound::Teleport,
+                },
+            ];
+        }
+        Vec::new()
     }
     pub fn reachable_from(&self, id: i32, position: [f64; 3], world: &impl WorldQuery) -> bool {
         let Some(mob) = self.get(id) else {
@@ -1703,6 +1970,8 @@ impl EntityWorld {
                         MobKind::Sheep => drop.meat == 0 || drop.meat > 2 || drop.leather != 1,
                         MobKind::Chicken => drop.meat != 1,
                         MobKind::Skeleton => drop.meat > 2 || drop.leather > 2,
+                        MobKind::ZombifiedPiglin => drop.meat > 1 || drop.leather > 1,
+                        MobKind::Enderman => drop.meat > 1 || drop.leather != 0,
                         MobKind::Zombie | MobKind::Spider | MobKind::Creeper => {
                             drop.meat > 2 || drop.leather != 0
                         }
@@ -1783,6 +2052,9 @@ impl EntityWorld {
                     .partner
                     .is_some_and(|partner| partner <= 0 || partner == id)
                 || brain.courtship > 60
+                || brain.teleport_time > 30
+                || brain.anger_target.is_some_and(|player| player <= 0)
+                || brain.anger_until.saturating_sub(world.tick) > 800
                 || !brain.look_yaw.is_finite()
                 || !brain.walked.is_finite()
                 || [
@@ -1824,8 +2096,13 @@ impl EntityWorld {
             .filter(|mob| mob.kind.hostile())
             .count();
         let passive = self.entities.len() - hostile;
-        let hostile_room = hostile < 30 * players.len();
-        let passive_room = passive < 12 * players.len() && (self.tick / 20).is_multiple_of(20);
+        let hostile_room = !self.peaceful && hostile < 30 * players.len();
+        let passive_room = self.spawn_rules == SpawnRules::Overworld
+            && passive < 12 * players.len()
+            && (self.tick / 20).is_multiple_of(20);
+        if self.spawn_rules != SpawnRules::Overworld && !hostile_room {
+            return Ok(None);
+        }
         for _ in 0..8 {
             let player = players[(random(&mut self.random_state) % players.len() as u64) as usize];
             let x = player.position[0].floor() as i32
@@ -1837,12 +2114,18 @@ impl EntityWorld {
             let Some(surface) = world.surface_height(x, z) else {
                 continue;
             };
-            let cave = hostile_room && random(&mut self.random_state).is_multiple_of(2);
+            let cave = match self.spawn_rules {
+                SpawnRules::Overworld => {
+                    hostile_room && random(&mut self.random_state).is_multiple_of(2)
+                }
+                SpawnRules::Nether => true,
+                SpawnRules::End => false,
+            };
             let y = if cave {
                 let start = player.position[1].floor() as i32 - 40
                     + (random(&mut self.random_state) % 56) as i32;
                 match world.floor_below(x, start, z, 24) {
-                    Some(y) if y + 2.0 < surface => y,
+                    Some(y) if self.spawn_rules != SpawnRules::Overworld || y + 2.0 < surface => y,
                     _ => continue,
                 }
             } else {
@@ -1862,11 +2145,23 @@ impl EntityWorld {
             {
                 continue;
             }
-            let kind = if cave || (hostile_allowed && hostile_room) {
+            let kind = if self.spawn_rules == SpawnRules::Nether {
+                if random(&mut self.random_state).is_multiple_of(20) {
+                    MobKind::Enderman
+                } else {
+                    MobKind::ZombifiedPiglin
+                }
+            } else if self.spawn_rules == SpawnRules::End {
+                MobKind::Enderman
+            } else if cave || (hostile_allowed && hostile_room) {
                 if world.block_light_near(x, y.floor() as i32, z) > 0 {
                     continue;
                 }
-                MobKind::HOSTILE[(random(&mut self.random_state) % 4) as usize]
+                if random(&mut self.random_state).is_multiple_of(20) {
+                    MobKind::Enderman
+                } else {
+                    MobKind::HOSTILE[(random(&mut self.random_state) % 4) as usize]
+                }
             } else if passive_room || (!hostile_allowed && passive < 12 * players.len()) {
                 MobKind::PASSIVE[(random(&mut self.random_state) % 4) as usize]
             } else {
@@ -1900,13 +2195,22 @@ impl EntityWorld {
         kind: MobKind,
         world: &impl WorldQuery,
     ) -> Result<bool, EntityError> {
+        self.spawn_space_except(position, kind, world, 0)
+    }
+    fn spawn_space_except(
+        &self,
+        position: [f64; 3],
+        kind: MobKind,
+        world: &impl WorldQuery,
+        except: i32,
+    ) -> Result<bool, EntityError> {
         if physics::try_overlaps(position, kind, world)? {
             return Ok(false);
         }
-        Ok(self
-            .nearby(position, 4.0)?
-            .into_iter()
-            .all(|other| !physics::bodies_overlap(position, kind, other.position, other.kind)))
+        Ok(self.nearby(position, 4.0)?.into_iter().all(|other| {
+            other.id == except
+                || !physics::bodies_overlap(position, kind, other.position, other.kind)
+        }))
     }
     fn insert(&mut self, mob: Mob) {
         self.buckets
@@ -1932,6 +2236,7 @@ impl EntityWorld {
         let mob = self.entities.remove(&id).ok_or(EntityError::Missing)?;
         self.blocked.remove(&id);
         self.brains.remove(&id);
+        self.teleports.remove(&id);
         self.identities.remove(&mob.uuid);
         self.unindex(id, bucket(mob.position));
         Ok(EntityChange::Removed {

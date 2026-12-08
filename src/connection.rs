@@ -871,7 +871,7 @@ async fn play(
             .close_inventory(profile.uuid, registration.id(), inventory)
             .await?;
     }
-    if let Some(mobs) = &state.mobs {
+    if let Some(mobs) = state.mobs_in(dimension) {
         mobs.synchronize().await?;
     }
     let commands = state.command_names(state.player_level(profile.uuid));
@@ -881,6 +881,9 @@ async fn play(
         ))
         .await?;
     writer.send(&overworld.time_packet()?).await?;
+    writer
+        .send(&packets::change_difficulty(state.players.difficulty().id()))
+        .await?;
     if dimension == Dimension::Overworld {
         for packet in overworld.weather_packets()? {
             writer.send(&packet).await?;
@@ -1235,7 +1238,7 @@ async fn play(
                     return Err("invalid entity interaction".into());
                 }
                 if can_interact
-                    && let Some(mobs) = &state.mobs
+                    && let Some(mobs) = state.mobs_in(state.dimension_of(profile.uuid))
                     && let Err(error) = mobs
                         .interact(profile.uuid, registration.id(), target, hand, inventory)
                         .await
@@ -1479,7 +1482,8 @@ async fn play(
                 if target <= 0 || !view.is_empty() {
                     return Err("invalid attack packet".into());
                 }
-                if can_interact && let Some(mobs) = &state.mobs {
+                if can_interact && let Some(mobs) = state.mobs_in(state.dimension_of(profile.uuid))
+                {
                     let held = match inventory.held_stack(zerqon_inventory::Hand::Main)? {
                         Some(stack) => Some(inventory.item_key(&stack)?),
                         None => None,
@@ -2107,6 +2111,9 @@ async fn arrive(
     writer.send(&packets::game_event(13, 0.0)).await?;
     if dimension == Dimension::Overworld {
         writer.send(&overworld.time_packet()?).await?;
+        writer
+            .send(&packets::change_difficulty(state.players.difficulty().id()))
+            .await?;
         for packet in overworld.weather_packets()? {
             writer.send(&packet).await?;
         }

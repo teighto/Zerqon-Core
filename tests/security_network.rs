@@ -356,19 +356,36 @@ async fn console_grants_connected_uuid_and_revokes_by_metadata_or_uuid() {
         let mut server = Server::start(false, false, 4, 10);
         let path = server._directory.path().join("ops.json");
         writeln!(server.child.stdin.as_mut().unwrap(), "op UnknownOffline").unwrap();
-        timeout(Duration::from_secs(3), async {
+        timeout(Duration::from_secs(10), async {
             loop {
-                let log = std::fs::read_to_string(server._directory.path().join("logs/latest.log"))
-                    .unwrap();
-                if log.contains("must be connected") {
+                if let Ok(bytes) = std::fs::read(&path)
+                    && let Ok(stored) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    && stored.as_array().is_some_and(|entries| {
+                        entries
+                            .iter()
+                            .any(|entry| entry["name"] == "UnknownOffline")
+                    })
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .unwrap();
-        assert!(!path.exists());
+        .expect("offline operator was not granted by name");
+        writeln!(server.child.stdin.as_mut().unwrap(), "deop UnknownOffline").unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let stored: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                if stored == serde_json::json!([]) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("offline operator was not revoked");
         let mut player = server.connect().await;
         let actual =
             offline_join_claimed(&mut player, "GuestAudit", uuid::Uuid::from_u128(1)).await;

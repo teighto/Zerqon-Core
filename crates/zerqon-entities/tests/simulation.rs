@@ -518,3 +518,153 @@ fn hostile_mobs_spawn_in_dark_caves_during_the_day_but_not_near_light() {
         assert!(!matches!(spawned, Some(EntityChange::Spawned(mob)) if mob.kind.hostile()));
     }
 }
+
+struct Ground;
+impl WorldQuery for Ground {
+    fn block_solid(&self, _x: i32, y: i32, _z: i32) -> bool {
+        y < 64
+    }
+    fn surface_y(&self, _x: i32, _z: i32) -> Option<i32> {
+        Some(64)
+    }
+    fn floor_below(&self, _x: i32, y: i32, _z: i32, depth: i32) -> Option<f64> {
+        (y >= 64 && y - depth <= 63).then_some(64.0)
+    }
+}
+
+fn target(id: i32, position: [f64; 3]) -> PlayerTarget {
+    PlayerTarget {
+        id,
+        position,
+        attackable: true,
+    }
+}
+
+#[test]
+fn zombified_piglins_ignore_players_until_one_is_hit_then_the_group_attacks() {
+    let mut world = EntityWorld::new(3, 16).unwrap();
+    spawn(&mut world, 1, MobKind::ZombifiedPiglin, [0.5, 64.0, 0.5]);
+    spawn(&mut world, 2, MobKind::ZombifiedPiglin, [8.5, 64.0, 0.5]);
+    spawn(&mut world, 3, MobKind::ZombifiedPiglin, [60.5, 64.0, 0.5]);
+    let players = [target(90, [3.5, 64.0, 0.5])];
+    for _ in 0..200 {
+        let changes = world.tick(&Floor, &players);
+        assert!(
+            !changes
+                .iter()
+                .any(|change| matches!(change, EntityChange::AttackPlayer { .. })),
+            "neutral piglins attacked without provocation"
+        );
+    }
+    world
+        .attacked(
+            1,
+            1.0,
+            [3.5, 64.0, 0.5],
+            zerqon_entities::DamageCause::Player(90),
+        )
+        .unwrap();
+    let mut attackers = std::collections::BTreeSet::new();
+    let mut aggressive = std::collections::BTreeSet::new();
+    for _ in 0..300 {
+        let player = [target(90, [3.5, 64.0, 0.5])];
+        for change in world.tick(&Floor, &player) {
+            match change {
+                EntityChange::AttackPlayer {
+                    attacker, damage, ..
+                } => {
+                    assert_eq!(damage, 5.0);
+                    attackers.insert(attacker);
+                }
+                EntityChange::Aggressive { id, active: true } => {
+                    aggressive.insert(id);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(attackers.contains(&1) && attackers.contains(&2));
+    assert!(
+        !aggressive.contains(&3),
+        "a distant piglin joined the fight"
+    );
+}
+
+#[test]
+fn enderman_is_provoked_by_a_stare_and_dodges_arrows_by_teleporting() {
+    let mut world = EntityWorld::new(11, 8).unwrap();
+    spawn(&mut world, 1, MobKind::Enderman, [0.5, 64.0, 10.5]);
+    let players = [target(90, [0.5, 64.0, 0.5])];
+    for _ in 0..100 {
+        world.tick(&Ground, &players);
+    }
+    assert!(!world.get(1).unwrap().aggressive);
+    let eye = [0.5, 65.62, 0.5];
+    let enderman = world.get(1).unwrap().position;
+    let to = [
+        enderman[0] - eye[0],
+        enderman[1] + 2.55 - eye[1],
+        enderman[2] - eye[2],
+    ];
+    let length = to.iter().map(|v| v * v).sum::<f64>().sqrt();
+    world.set_gazes(vec![(90, eye, to.map(|v| v / length))]);
+    let changes = world.tick(&Ground, &players);
+    assert!(changes.iter().any(|change| matches!(
+        change,
+        EntityChange::Sound {
+            sound: zerqon_entities::MobSound::Stare,
+            ..
+        }
+    )));
+    world.set_gazes(Vec::new());
+    world.tick(&Ground, &players);
+    assert!(world.get(1).unwrap().aggressive);
+    let before = world.get(1).unwrap().clone();
+    let (changes, _) = world
+        .hurt(1, 6.0, zerqon_entities::DamageCause::Arrow)
+        .unwrap();
+    assert!(changes.is_empty());
+    let changes = world.tick(&Ground, &players);
+    assert!(
+        changes
+            .iter()
+            .any(|change| matches!(change, EntityChange::Teleported { id: 1, .. }))
+    );
+    let after = world.get(1).unwrap();
+    assert_eq!(after.health, before.health);
+    assert_ne!(after.position, before.position);
+    assert_eq!(after.position[1], 64.0);
+}
+
+#[test]
+fn nether_and_end_spawn_their_own_mobs_on_floors() {
+    let players = [target(90, [0.5, 70.0, 0.5])];
+    for (rules, allowed) in [
+        (
+            zerqon_entities::SpawnRules::Nether,
+            &[MobKind::ZombifiedPiglin, MobKind::Enderman][..],
+        ),
+        (zerqon_entities::SpawnRules::End, &[MobKind::Enderman][..]),
+    ] {
+        let mut world = EntityWorld::new(17, 64).unwrap();
+        world.set_spawn_rules(rules);
+        let mut spawned = 0;
+        for id in 1..=60 {
+            if let Some(EntityChange::Spawned(mob)) = world
+                .try_natural_spawn(&Ground, &players, false, || {
+                    (id, Uuid::from_u128(id as u128))
+                })
+                .unwrap()
+            {
+                assert!(
+                    allowed.contains(&mob.kind),
+                    "{rules:?} spawned {:?}",
+                    mob.kind
+                );
+                assert_eq!(mob.position[1], 64.0);
+                spawned += 1;
+            }
+        }
+        assert!(spawned > 0, "{rules:?} spawned nothing");
+    }
+}

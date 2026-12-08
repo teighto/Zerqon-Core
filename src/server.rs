@@ -330,7 +330,7 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         && let Some(mobs) = &state.mobs
         && let Err(error) = async {
             let food = if let Some(inventories) = &state.inventories {
-                inventories.food_targets(&state.players.snapshots()?)?
+                inventories.food_targets(&mobs.players().snapshots()?)?
             } else {
                 Vec::new()
             };
@@ -397,6 +397,32 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         if *state.shutdown.borrow() {
             break;
         }
+        if let Some(mobs) = &realm.mobs {
+            if let Err(error) = async {
+                let food = if let Some(inventories) = &state.inventories {
+                    inventories.food_targets(&mobs.players().snapshots()?)?
+                } else {
+                    Vec::new()
+                };
+                mobs.tick_with_food(tick, food).await
+            }
+            .await
+            {
+                failures.push(format!("{} mob tick: {error}", realm.world.dimension.key()));
+            }
+            if let Some(tnt) = &realm.tnt {
+                match mobs.take_explosions() {
+                    Ok(explosions) => {
+                        for position in explosions {
+                            if let Err(error) = tnt.summon(position, 0).await {
+                                tracing::warn!(%error, "Creeper explosion failed");
+                            }
+                        }
+                    }
+                    Err(error) => failures.push(format!("creeper explosions: {error}")),
+                }
+            }
+        }
         if let Some(tnt) = &realm.tnt
             && let Err(error) = tnt.tick(tick).await
         {
@@ -404,6 +430,9 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         }
         if let Some(drops) = &realm.drops
             && let Err(error) = async {
+                if let Some(mobs) = &realm.mobs {
+                    mobs.deliver_loot(drops).await?;
+                }
                 for (uuid, id, key) in drops.tick(tick).await? {
                     state.pickup_item(uuid, id, key).await?;
                 }
@@ -650,6 +679,14 @@ async fn shutdown_components(state: &State) -> Result<()> {
     for realm in &state.realms {
         if let Err(error) = realm.world.check_health() {
             failures.push(format!("{}: {error}", realm.world.dimension.key()));
+        }
+        if let Some(mobs) = &realm.mobs
+            && let Err(error) = mobs.flush().await
+        {
+            failures.push(format!(
+                "{} mob snapshot: {error}",
+                realm.world.dimension.key()
+            ));
         }
         if let Some(drops) = &realm.drops
             && let Err(error) = drops.flush().await
