@@ -78,6 +78,8 @@ def allowlist(version, platform, paper_files):
         "docs/benchmarks/spread-final.json", "docs/benchmarks/spread-final-verification.json",
         "docs/CONSOLE.md", "docs/INSTALL_SIZE.md", "docs/PROTOCOL.md", "docs/benchmarks/world-generation.md",
         "docs/PUBLIC_BETA.md", "docs/PROXY_PROTOCOL.md",
+        "docs/images/beta-players.svg",
+        "docs/benchmarks/public-beta.md", "docs/benchmarks/public-beta.json",
         "scripts/load-test.py", "scripts/test-public-beta.py", "scripts/test-proxy-protocol.py",
         "docs/benchmarks/world-generation.json", "docs/benchmarks/v8-admission.json",
         "docs/benchmarks/v8-roster5000.json", "docs/benchmarks/v8-roster5000-verification.json",

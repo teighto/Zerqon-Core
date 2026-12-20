@@ -199,6 +199,7 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
             clock.monotonic.return_value = 109.5
             await leader.handle_play(115, struct.pack('>qB', first + 300, 0))
         self.assertIsNone(follower.game_clock_report())
+        self.assertEqual(leader.clock_trace, [(0.25, first), (1.0, first + 20), (3.25, first + 50)])
         self.assertEqual(leader.game_clock_report(), {
             'samples': 3, 'first_elapsed_seconds': 0.25, 'last_elapsed_seconds': 3.25,
             'first_game_tick': first, 'last_game_tick': first + 50, 'tick_delta': 50,
@@ -381,6 +382,10 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(report['spread']['loaded_clients'], 33)
                 clock = report['spread']['game_clock']
                 self.assertGreaterEqual(clock['samples'], 2)
+                trace = report['spread']['clock_trace']
+                self.assertEqual(len(trace), clock['samples'])
+                self.assertEqual(trace[0], [clock['first_elapsed_seconds'], clock['first_game_tick']])
+                self.assertEqual(trace[-1], [clock['last_elapsed_seconds'], clock['last_game_tick']])
                 self.assertEqual(clock['first_game_tick'], 20)
                 self.assertEqual(clock['tick_delta'], 20 * (clock['samples'] - 1))
                 self.assertAlmostEqual(clock['tps'], clock['tick_delta'] / clock['elapsed_seconds'])

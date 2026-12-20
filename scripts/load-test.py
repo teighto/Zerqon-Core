@@ -384,6 +384,7 @@ class Client:
         self.tps = []
         self.clock_first = self.clock_last = None
         self.clock_samples = 0
+        self.clock_trace = []
         self.clock_regressed = False
         self.terrain_ready = False
         self.visible_mobs = {}
@@ -561,6 +562,10 @@ class Client:
         if self.clock_last is not None and tick < self.clock_last[1]:
             self.clock_regressed = True
         self.clock_last = elapsed, tick
+        # Retain the leader's world clock packets for time-series plots.
+        # These are observed times, independent of the rolling /tps window.
+        if len(self.clock_trace) < MAX_SAMPLES:
+            self.clock_trace.append(self.clock_last)
         if self.clock_first is None:
             self.clock_first = self.clock_last
         self.clock_samples += 1
@@ -1123,6 +1128,7 @@ async def run_group(args, indices, barrier=None, cancel=None, mob_counts=None):
         await asyncio.gather(*(client.close() for client in clients))
         if args.scenario == 'spread' and clients and clients[0].index == 0:
             status['game_clock'] = clients[0].game_clock_report()
+            status['clock_trace'] = clients[0].clock_trace
         results = [client.report() for client in clients]
         incomplete = [c.name for c in clients if c.joined and (
             (c.index == 0 and not c.tps)
@@ -1178,6 +1184,7 @@ def save_report(args, groups, started):
             'cache_probe_text': status.get('cache_probe_text'),
             'movement_start_utc': status.get('movement_start_utc'),
             'game_clock': status.get('game_clock'),
+            'clock_trace': status.get('clock_trace', []),
             'warmup_seconds': args.warmup_seconds,
             'unexpected_chunk_packets': sum(c['unexpected_chunk_packets'] for c in results),
             'movement_packets': sum(c['movement_packets'] for c in results),

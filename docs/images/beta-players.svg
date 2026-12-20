@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="442" viewBox="0 0 1040 442" role="img" aria-labelledby="title desc">
+  <title id="title">TPS</title>
+  <desc id="desc">1 чанк — 19,52 TPS. 8 чанков — 9,84 TPS.</desc>
+  <style>
+    text {font-family:Arial,Helvetica,sans-serif; font-size:19px; fill:#273441}
+    .bg {fill:#fff} .axis {stroke:#81919f} .grid {stroke:#dbe1e6}
+    .title {font-size:26px; font-weight:bold} .blue {stroke:#0969da} .red {stroke:#ca5214}
+    .value {paint-order:stroke;stroke:#fff;stroke-width:5px;stroke-linejoin:round}
+    .b {fill:#0969da} .r {fill:#b6440d}
+    @media (prefers-color-scheme:dark) {
+      .value {stroke:#0d1117}
+      text {fill:#e6edf3} .bg {fill:#0d1117} .axis {stroke:#768390} .grid {stroke:#2d3641}
+      .blue {stroke:#58a6ff} .red {stroke:#ffa657} .b {fill:#58a6ff} .r {fill:#ffa657}
+    }
+  </style>
+  <rect class="bg" width="1040" height="442"/>
+  <text x="47" y="43" text-anchor="start" class="title">TPS</text>
+  <line class="blue" x1="190" y1="36" x2="234" y2="36" stroke-width="3"/>
+  <circle class="b" cx="212" cy="36" r="5"/>
+  <text x="245" y="43" text-anchor="start">1 чанк, без мобов — 19,52 TPS</text>
+  <line class="red" x1="603" y1="36" x2="647" y2="36" stroke-width="3"/>
+  <rect class="r" x="620" y="31" width="10" height="10"/>
+  <text x="658" y="43" text-anchor="start">8 чанков, 128 мобов — 9,84 TPS</text>
+  <line class="grid" x1="85" y1="370" x2="990" y2="370" stroke-width="1"/>
+  <text x="68" y="376" text-anchor="end">0</text>
+  <line class="grid" x1="85" y1="308.64" x2="990" y2="308.64" stroke-width="1"/>
+  <text x="68" y="314.64" text-anchor="end">5</text>
+  <line class="grid" x1="85" y1="247.27" x2="990" y2="247.27" stroke-width="1"/>
+  <text x="68" y="253.27" text-anchor="end">10</text>
+  <line class="grid" x1="85" y1="185.91" x2="990" y2="185.91" stroke-width="1"/>
+  <text x="68" y="191.91" text-anchor="end">15</text>
+  <line class="grid" x1="85" y1="124.55" x2="990" y2="124.55" stroke-width="1"/>
+  <text x="68" y="130.55" text-anchor="end">20</text>
+  <line class="grid" x1="85" y1="100" x2="85" y2="370" stroke-width="1"/>
+  <text x="85" y="397" text-anchor="middle">0</text>
+  <line class="grid" x1="235.83" y1="100" x2="235.83" y2="370" stroke-width="1"/>
+  <text x="235.83" y="397" text-anchor="middle">10</text>
+  <line class="grid" x1="386.67" y1="100" x2="386.67" y2="370" stroke-width="1"/>
+  <text x="386.67" y="397" text-anchor="middle">20</text>
+  <line class="grid" x1="537.5" y1="100" x2="537.5" y2="370" stroke-width="1"/>
+  <text x="537.5" y="397" text-anchor="middle">30</text>
+  <line class="grid" x1="688.33" y1="100" x2="688.33" y2="370" stroke-width="1"/>
+  <text x="688.33" y="397" text-anchor="middle">40</text>
+  <line class="grid" x1="839.17" y1="100" x2="839.17" y2="370" stroke-width="1"/>
+  <text x="839.17" y="397" text-anchor="middle">50</text>
+  <line class="grid" x1="990" y1="100" x2="990" y2="370" stroke-width="1"/>
+  <text x="990" y="397" text-anchor="middle">60</text>
+  <line class="axis" x1="85" y1="100" x2="85" y2="370" stroke-width="1"/>
+  <line class="axis" x1="85" y1="370" x2="990" y2="370" stroke-width="1"/>
+  <text x="538" y="428" text-anchor="middle">Время, с</text>
+  <polyline class="blue" fill="none" stroke-width="3" stroke-linejoin="round" points="101.95,137.05 117.43,124.31 132.56,126.11 147.62,122.37 162.99,135.45 178.86,137.99 194.39,124.72 209.87,136.63 225.27,122.07 240.7,137.79 256.2,124.07 271.71,138.03 287.15,121.76 302.15,124.76 317.29,126.08 332.75,134.67 348.25,127.69 363.72,133.56 379.45,135.62 394.93,125.82 410.07,125.14 425.51,135.11 440.99,126.55 456.48,135.05 472.34,138.11 488.14,133.13 503.52,125.36 518.67,125.85 533.77,123.86 548.89,126.31 564.3,133.38 579.71,125.79 595.65,148.63 611.86,134.19 627.24,123.96 642.31,124.9 657.46,126.17 672.91,134.62 688.37,126.21 703.44,122.26 718.91,138.74 735.15,145.04 750.94,125.23 765.97,122.2 781.78,147.95 797.71,126.4 813.17,134.4 828.6,125.37 843.69,124.13 859.15,136.45 874.99,136.22 890.52,126.92 905.96,133.37 921.38,126.17 936.46,123.03 951.54,125.86 967.04,136.14"/>
+  <circle class="b" cx="101.95" cy="137.05" r="3"/>
+  <circle class="b" cx="117.43" cy="124.31" r="3"/>
+  <circle class="b" cx="132.56" cy="126.11" r="3"/>
+  <circle class="b" cx="147.62" cy="122.37" r="3"/>
+  <circle class="b" cx="162.99" cy="135.45" r="3"/>
+  <circle class="b" cx="178.86" cy="137.99" r="3"/>
+  <circle class="b" cx="194.39" cy="124.72" r="3"/>
+  <circle class="b" cx="209.87" cy="136.63" r="3"/>
+  <circle class="b" cx="225.27" cy="122.07" r="3"/>
+  <circle class="b" cx="240.7" cy="137.79" r="3"/>
+  <circle class="b" cx="256.2" cy="124.07" r="3"/>
+  <circle class="b" cx="271.71" cy="138.03" r="3"/>
+  <circle class="b" cx="287.15" cy="121.76" r="3"/>
+  <circle class="b" cx="302.15" cy="124.76" r="3"/>
+  <circle class="b" cx="317.29" cy="126.08" r="3"/>
+  <circle class="b" cx="332.75" cy="134.67" r="3"/>
+  <circle class="b" cx="348.25" cy="127.69" r="3"/>
+  <circle class="b" cx="363.72" cy="133.56" r="3"/>
+  <circle class="b" cx="379.45" cy="135.62" r="3"/>
+  <circle class="b" cx="394.93" cy="125.82" r="3"/>
+  <circle class="b" cx="410.07" cy="125.14" r="3"/>
+  <circle class="b" cx="425.51" cy="135.11" r="3"/>
+  <circle class="b" cx="440.99" cy="126.55" r="3"/>
+  <circle class="b" cx="456.48" cy="135.05" r="3"/>
+  <circle class="b" cx="472.34" cy="138.11" r="3"/>
+  <circle class="b" cx="488.14" cy="133.13" r="3"/>
+  <circle class="b" cx="503.52" cy="125.36" r="3"/>
+  <circle class="b" cx="518.67" cy="125.85" r="3"/>
+  <circle class="b" cx="533.77" cy="123.86" r="3"/>
+  <circle class="b" cx="548.89" cy="126.31" r="3"/>
+  <circle class="b" cx="564.3" cy="133.38" r="3"/>
+  <circle class="b" cx="579.71" cy="125.79" r="3"/>
+  <circle class="b" cx="595.65" cy="148.63" r="3"/>
+  <circle class="b" cx="611.86" cy="134.19" r="3"/>
+  <circle class="b" cx="627.24" cy="123.96" r="3"/>
+  <circle class="b" cx="642.31" cy="124.9" r="3"/>
+  <circle class="b" cx="657.46" cy="126.17" r="3"/>
+  <circle class="b" cx="672.91" cy="134.62" r="3"/>
+  <circle class="b" cx="688.37" cy="126.21" r="3"/>
+  <circle class="b" cx="703.44" cy="122.26" r="3"/>
+  <circle class="b" cx="718.91" cy="138.74" r="3"/>
+  <circle class="b" cx="735.15" cy="145.04" r="3"/>
+  <circle class="b" cx="750.94" cy="125.23" r="3"/>
+  <circle class="b" cx="765.97" cy="122.2" r="3"/>
+  <circle class="b" cx="781.78" cy="147.95" r="3"/>
+  <circle class="b" cx="797.71" cy="126.4" r="3"/>
+  <circle class="b" cx="813.17" cy="134.4" r="3"/>
+  <circle class="b" cx="828.6" cy="125.37" r="3"/>
+  <circle class="b" cx="843.69" cy="124.13" r="3"/>
+  <circle class="b" cx="859.15" cy="136.45" r="3"/>
+  <circle class="b" cx="874.99" cy="136.22" r="3"/>
+  <circle class="b" cx="890.52" cy="126.92" r="3"/>
+  <circle class="b" cx="905.96" cy="133.37" r="3"/>
+  <circle class="b" cx="921.38" cy="126.17" r="3"/>
+  <circle class="b" cx="936.46" cy="123.03" r="3"/>
+  <circle class="b" cx="951.54" cy="125.86" r="3"/>
+  <circle class="b" cx="967.04" cy="136.14" r="3"/>
+  <polyline class="red" fill="none" stroke-width="3" stroke-linejoin="round" points="115.91,253.55 147.24,250.05 177.71,246.94 207.88,247.67 239.18,255.49 270.43,247.29 300.64,247.58 331.21,250.17 361.72,247.1 391.86,247.27 422.08,247.7 452.62,249.83 483.14,247.52 513.31,247.04 544.26,253.51 575.18,246.91 605.3,247.25 635.47,247.27 665.7,247.8 696.28,250.04 726.77,247.07 757.62,252.77 788.86,250.22 819.9,251.26 850.92,249.97 882.08,252.41 912.99,247.95 943.57,249.9 974.08,247.36"/>
+  <rect class="r" x="112.41" y="250.05" width="7" height="7"/>
+  <rect class="r" x="143.74" y="246.55" width="7" height="7"/>
+  <rect class="r" x="174.21" y="243.44" width="7" height="7"/>
+  <rect class="r" x="204.38" y="244.17" width="7" height="7"/>
+  <rect class="r" x="235.68" y="251.99" width="7" height="7"/>
+  <rect class="r" x="266.93" y="243.79" width="7" height="7"/>
+  <rect class="r" x="297.14" y="244.08" width="7" height="7"/>
+  <rect class="r" x="327.71" y="246.67" width="7" height="7"/>
+  <rect class="r" x="358.22" y="243.6" width="7" height="7"/>
+  <rect class="r" x="388.36" y="243.77" width="7" height="7"/>
+  <rect class="r" x="418.58" y="244.2" width="7" height="7"/>
+  <rect class="r" x="449.12" y="246.33" width="7" height="7"/>
+  <rect class="r" x="479.64" y="244.02" width="7" height="7"/>
+  <rect class="r" x="509.81" y="243.54" width="7" height="7"/>
+  <rect class="r" x="540.76" y="250.01" width="7" height="7"/>
+  <rect class="r" x="571.68" y="243.41" width="7" height="7"/>
+  <rect class="r" x="601.8" y="243.75" width="7" height="7"/>
+  <rect class="r" x="631.97" y="243.77" width="7" height="7"/>
+  <rect class="r" x="662.2" y="244.3" width="7" height="7"/>
+  <rect class="r" x="692.78" y="246.54" width="7" height="7"/>
+  <rect class="r" x="723.27" y="243.57" width="7" height="7"/>
+  <rect class="r" x="754.12" y="249.27" width="7" height="7"/>
+  <rect class="r" x="785.36" y="246.72" width="7" height="7"/>
+  <rect class="r" x="816.4" y="247.76" width="7" height="7"/>
+  <rect class="r" x="847.42" y="246.47" width="7" height="7"/>
+  <rect class="r" x="878.58" y="248.91" width="7" height="7"/>
+  <rect class="r" x="909.49" y="244.45" width="7" height="7"/>
+  <rect class="r" x="940.07" y="246.4" width="7" height="7"/>
+  <rect class="r" x="970.58" y="243.86" width="7" height="7"/>
+</svg>
