@@ -47,6 +47,7 @@ pub struct JavaPluginConfig {
     pub startup_timeout: Duration,
     pub queue_capacity: usize,
     pub heap_mib: usize,
+    pub paper_1_21_11_preview: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -57,6 +58,8 @@ pub struct JavaPluginResult {
     pub actions: Vec<Action>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anvil_cost: Option<u32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -113,6 +116,14 @@ pub struct JavaPlugins {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Operation {
+    Anvil {
+        uuid: String,
+        item: String,
+        enchantments: usize,
+        cost: u32,
+        creative: bool,
+        take: bool,
+    },
     Hello {
         min_protocol: u32,
         max_protocol: u32,
@@ -149,6 +160,7 @@ struct Request {
 }
 
 enum RequestKind {
+    Anvil,
     Hello,
     Load,
     Event { plugin: Option<String> },
@@ -159,6 +171,7 @@ enum RequestKind {
 impl RequestKind {
     fn of(operation: &Operation) -> Self {
         match operation {
+            Operation::Anvil { .. } => Self::Anvil,
             Operation::Hello { .. } => Self::Hello,
             Operation::Load { .. } => Self::Load,
             Operation::Event { plugin, .. } => Self::Event {
@@ -249,7 +262,7 @@ impl NativeHost {
                 RequestKind::Load => self.available.contains(plugin),
                 RequestKind::Event { .. } => self.active.contains(plugin),
                 RequestKind::Shutdown => self.active.contains(plugin),
-                RequestKind::Hello | RequestKind::List => false,
+                RequestKind::Hello | RequestKind::List | RequestKind::Anvil => false,
             }
     }
 }
@@ -380,6 +393,10 @@ impl JavaPlugins {
                 "-Xms16M",
             ])
             .arg(format!("-Xmx{}M", config.heap_mib))
+            .arg(format!(
+                "-Dzerqon.paper.experimental-1-21={}",
+                config.paper_1_21_11_preview
+            ))
             .arg("-cp")
             .arg(&classpath.argument)
             .arg("io.github.teighto.zerqon.host.PluginHost")
@@ -547,6 +564,49 @@ impl JavaPlugins {
         )
         .await
     }
+    /// Anvil callbacks cannot acquire native query scopes. The caller waits
+    /// without holding the world or inventory locks and validates its snapshot.
+    pub async fn review_anvil(
+        &self,
+        uuid: uuid::Uuid,
+        item: String,
+        enchantments: usize,
+        cost: u32,
+        creative: bool,
+        take: bool,
+    ) -> Result<Option<u32>, JavaPluginError> {
+        let results = self
+            .request(
+                Operation::Anvil {
+                    uuid: uuid.to_string(),
+                    item,
+                    enchantments,
+                    cost,
+                    creative,
+                    take,
+                },
+                self.request_timeout,
+            )
+            .await?;
+        let mut price = cost;
+        for result in results {
+            if let Some(error) = result.error {
+                tracing::error!(plugin = result.name, %error, "Java anvil callback failed");
+                return Err(JavaPluginError::Rejected);
+            }
+            if !result.enabled || !result.actions.is_empty() {
+                return Err(JavaPluginError::Protocol("invalid anvil listener response"));
+            }
+            price = result
+                .anvil_cost
+                .ok_or(JavaPluginError::Protocol("missing anvil decision"))?;
+            if price == 0 || (take && price != cost) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(price))
+    }
+
     pub async fn list(&self) -> Result<Vec<JavaPluginResult>, JavaPluginError> {
         self.request(Operation::List, self.request_timeout).await
     }

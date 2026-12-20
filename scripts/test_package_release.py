@@ -40,20 +40,46 @@ class PackageTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.notices = self.root / "target/notices.txt"
-        files = [
-            "target/release/zerqon.exe", "target/release/zerqon",
-            "target/x86_64-unknown-linux-musl/release/zerqon",
+        self.common = [
+            "AUDIT.md", "BUG_TRACKER.md", "CHANGELOG.md", "COMPATIBILITY.md",
+            "IMPLEMENTATION_STATUS.md", "PERFORMANCE.md", "ROADMAP.md", "TEST_REPORT.md",
+            "docs/PLUGIN_PROBES.md", "docs/benchmarks/entity-navigation.md", "docs/benchmarks/player-load.md",
+            "docs/benchmarks/crowd-final.json",
+            "docs/benchmarks/spread-initial.json", "docs/benchmarks/spread-initial-verification.json",
+            "docs/benchmarks/spread-final.json", "docs/benchmarks/spread-final-verification.json",
+            "docs/CONSOLE.md", "docs/INSTALL_SIZE.md", "docs/PROTOCOL.md", "docs/benchmarks/world-generation.md",
+            "docs/PUBLIC_BETA.md", "docs/PROXY_PROTOCOL.md",
+            "scripts/load-test.py", "scripts/test-public-beta.py", "scripts/test-proxy-protocol.py",
+            "docs/benchmarks/world-generation.json", "docs/benchmarks/v8-admission.json",
+            "docs/benchmarks/v8-roster5000.json", "docs/benchmarks/v8-roster5000-verification.json",
+            "docs/benchmarks/v8-indexed5000.json", "docs/benchmarks/v8-indexed5000-verification.json",
+            "docs/benchmarks/v8-ship5000.json", "docs/benchmarks/v8-ship5000-verification.json",
+            "docs/benchmarks/view-8.md", "docs/benchmarks/v8-tuned40.json",
+            "docs/benchmarks/v8-tuned40-verification.json", "scripts/installation-size.py",
+            "tools/paper-bridge/README.md", "tools/paper-bridge/tests/releases.lock.json",
             "libraries/zerqon-java-api-0.0.1.jar", "libraries/zerqon-java-host-0.0.1.jar",
-            "libraries/gson-2.13.2.jar", "dist/hello-java-plugin-0.0.1.jar",
-            "target/wasm32-unknown-unknown/release/zerqon_hello_plugin.wasm",
-            "README.md", "LICENSE", "docs/CONFIGURATION.md",
+            "libraries/gson-2.13.2.jar",
+            "README.md", "LICENSE", "docs/CONFIGURATION.md", "docs/GAMEPLAY.md", "docs/ANVIL.md",
+            "docs/PROTOCOL_774.md", "scripts/protocol-774.py", "scripts/test-protocol-774.cjs",
+            "scripts/load-protocol-774.cjs",
+            "scripts/test-client.py", "tools/registry-data/NetworkRegistries.java", "tools/registry-data/LoginOrder.java",
             "docs/RUST_PLUGINS.md", "docs/JAVA_PLUGINS.md", "docs/JAVA_COMPATIBILITY.md", "docs/ROADMAP.md", "docs/images/architecture.png", "docs/images/architecture.svg",
             "docs/images/performance.png", "docs/images/performance.svg", "docs/images/plugins.png", "docs/images/plugins.svg",
             "docs/benchmarks/ordinary-chunks.json",
             "docs/PROFILING.md", "docs/WORLD_IMPORT.md", "docs/WORLD_STORAGE.md", "crates/zerqon-profiler/NOTICE.md", "tools/paper-bridge/licenses.lock.json",
             "libraries/paper/zerqon-paper-bridge-0.0.1.jar", "libraries/paper/paper-api-test.jar", "libraries/paper/adventure-test.jar",
-            "scripts/prepare-data.py", "target/notices.txt", "target/release-notices/PAPER-LICENSES.txt",
+            "scripts/prepare-data.py", "tools/paper-bridge/dependencies.lock.json",
         ]
+        self.renamed = {
+            "examples/java-plugins/hello.jar": "dist/hello-java-plugin-0.0.1.jar",
+            "examples/rust-plugins/hello.wasm": "target/wasm32-unknown-unknown/release/zerqon_hello_plugin.wasm",
+            "THIRD-PARTY-NOTICES.txt": "target/notices.txt",
+            "PAPER-LICENSES.txt": "target/release-notices/PAPER-LICENSES.txt",
+        }
+        self.windows = {"zerqon.exe": "target/release/zerqon.exe", "START.cmd": "scripts/start-server.cmd"}
+        self.linux = {"zerqon": "target/x86_64-unknown-linux-musl/release/zerqon"}
+        files = [*self.common, *self.renamed.values(), *self.windows.values(), *self.linux.values(),
+                 "target/release/zerqon"]
         for name in files:
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -65,35 +91,58 @@ class PackageTests(unittest.TestCase):
         (self.root / "tools/paper-bridge/dependencies.lock.json").write_text(json.dumps(lock), encoding="utf-8")
 
     def test_archive_contains_only_allowlisted_files_and_verified_hashes(self):
-        for name in (".env", ".cache/vanilla/server.jar", "world/player.dat", "plugins/secret.jar", "dist/extra.zip", "libraries/other.jar", "libraries/paper/unlocked.jar", "dist/zerqon.jar"):
+        for name in (".env", ".cache/vanilla/server.jar", "world/player.dat", "plugins/secret.jar",
+                     "dist/extra.zip", "libraries/other.jar", "libraries/paper/unlocked.jar", "dist/zerqon.jar",
+                     "docs/private.md", "scripts/local.py", "worlds/world/players.dat", "server.settings",
+                     "target/release/zerqon.pdb", ".cache/protocol-774/ViaProxy-3.5.1.jar"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("private")
-        archive_path = MODULE.package(self.root, self.root / "output", "windows-x86_64", self.notices)
-        with zipfile.ZipFile(archive_path) as archive:
-            names = set(archive.namelist())
-            self.assertIn("zerqon.exe", names)
-            self.assertIn("libraries/gson-2.13.2.jar", names)
-            self.assertIn("examples/rust-plugins/hello.wasm", names)
-            self.assertIn("THIRD-PARTY-NOTICES.txt", names)
-            self.assertNotIn("zerqon.jar", names)
-            self.assertIn("libraries/paper/zerqon-paper-bridge-0.0.1.jar", names)
-            self.assertIn("libraries/paper/paper-api-test.jar", names)
-            self.assertIn("libraries/paper/adventure-test.jar", names)
-            self.assertIn("tools/paper-bridge/dependencies.lock.json", names)
-            self.assertIn("tools/paper-bridge/licenses.lock.json", names)
-            self.assertIn("PAPER-LICENSES.txt", names)
-            self.assertIn("docs/PROFILING.md", names)
-            self.assertIn("docs/benchmarks/ordinary-chunks.json", names)
-            self.assertNotIn("libraries/paper/unlocked.jar", names)
-            self.assertFalse(any(name.startswith((".cache/", "world/", "plugins/")) or name.endswith("extra.zip") for name in names))
-            manifest = json.loads(archive.read("BUILD-INFO.json"))
-            self.assertEqual(manifest["version"], "0.0.1")
-            self.assertEqual(manifest["release_channel"], "development")
-            for line in archive.read("SHA256SUMS").decode().splitlines():
-                digest, name = line.split("  ", 1)
-                self.assertEqual(hashlib.sha256(archive.read(name)).hexdigest(), digest)
-        self.assertTrue(archive_path.with_suffix(".zip.sha256").is_file())
+        for platform, native in (("windows-x86_64", self.windows), ("linux-x86_64", self.linux)):
+            with self.subTest(platform=platform):
+                archive_path = MODULE.package(self.root, self.root / "output", platform, self.notices)
+                expected = {name: name for name in self.common} | self.renamed | native
+                with zipfile.ZipFile(archive_path) as archive:
+                    self.assertCountEqual(archive.namelist(), [*expected, "BUILD-INFO.json", "SHA256SUMS"])
+                    for name, source in expected.items():
+                        self.assertEqual(archive.read(name), (self.root / source).read_bytes(), name)
+                    manifest = json.loads(archive.read("BUILD-INFO.json"))
+                    self.assertEqual(manifest["version"], "0.0.1")
+                    self.assertEqual(manifest["platform"], platform)
+                    self.assertEqual(manifest["release_channel"], "development")
+                    sums = archive.read("SHA256SUMS").decode().splitlines()
+                    self.assertCountEqual(sums, [
+                        f"{hashlib.sha256(archive.read(name)).hexdigest()}  {name}"
+                        for name in [*expected, "BUILD-INFO.json"]
+                    ])
+                self.assertEqual(
+                    archive_path.with_suffix(".zip.sha256").read_text(encoding="utf-8"),
+                    f"{hashlib.sha256(archive_path.read_bytes()).hexdigest()}  {archive_path.name}\n",
+                )
+
+    def test_beta_channel_includes_standalone_checks(self):
+        destination = MODULE.package(self.root, self.root / "output", "windows-x86_64", self.notices,
+                                     channel="beta")
+        with zipfile.ZipFile(destination) as archive:
+            self.assertEqual(json.loads(archive.read("BUILD-INFO.json"))["release_channel"], "beta")
+            for name in ("PUBLIC_BETA", "PROXY_PROTOCOL"):
+                self.assertIn(f"docs/{name}.md", archive.namelist())
+            for name in ("load-test", "test-public-beta", "test-proxy-protocol"):
+                self.assertIn(f"scripts/{name}.py", archive.namelist())
+        with self.assertRaises(ValueError):
+            MODULE.package(self.root, self.root / "output", "windows-x86_64", self.notices,
+                           channel="invalid")
+
+    def test_missing_packaged_guide_does_not_replace_previous_archive(self):
+        destination = MODULE.package(self.root, self.root / "output", "windows-x86_64", self.notices)
+        previous = destination.read_bytes()
+        checksum = destination.with_suffix(".zip.sha256").read_bytes()
+        (self.root / "docs/ANVIL.md").unlink()
+        with self.assertRaises(FileNotFoundError) as error:
+            MODULE.package(self.root, self.root / "output", "windows-x86_64", self.notices)
+        self.assertEqual(Path(error.exception.filename).name, "ANVIL.md")
+        self.assertEqual(destination.read_bytes(), previous)
+        self.assertEqual(destination.with_suffix(".zip.sha256").read_bytes(), checksum)
 
     def test_linux_native_file_is_executable_in_archive(self):
         archive_path = MODULE.package(self.root, self.root / "output", "linux-x86_64", self.notices)

@@ -80,6 +80,9 @@ struct Arguments {
     directory: PathBuf,
     #[arg(long)]
     init: bool,
+    /// Create an online Survival beta in a NEW --directory, listening on all IPv4 interfaces on next start.
+    #[arg(long, conflicts_with_all = ["init", "check_config", "status_only", "import_blocks"])]
+    init_public_beta: bool,
     #[arg(long)]
     check_config: bool,
     #[arg(long)]
@@ -108,8 +111,11 @@ fn main() -> ExitCode {
 }
 
 fn start(mut args: Arguments) -> Result<()> {
-    let plain =
-        !args.init && !args.check_config && !args.status_only && args.import_blocks.is_none();
+    let plain = !args.init
+        && !args.init_public_beta
+        && !args.check_config
+        && !args.status_only
+        && args.import_blocks.is_none();
     if plain
         && args.directory == Path::new(".")
         && let Some(target) = setup::windows_install(&args.directory)?
@@ -118,7 +124,11 @@ fn start(mut args: Arguments) -> Result<()> {
         args.directory = target;
     }
     let fresh = !args.directory.join("server.properties").exists();
-    config::initialize(&args.directory)?;
+    if args.init_public_beta {
+        config::initialize_public_beta(&args.directory)?;
+    } else {
+        config::initialize(&args.directory)?;
+    }
     let unpacked = setup::extract(&args.directory)?;
     if unpacked > 0 {
         println!("Unpacked {unpacked} bundled files");
@@ -126,11 +136,16 @@ fn start(mut args: Arguments) -> Result<()> {
     if fresh && plain && !args.no_console && setup::interactive() {
         setup::first_run(&args.directory)?;
     }
-    if args.init {
+    if args.init || args.init_public_beta {
         println!(
             "Created Zerqon configuration in {}",
             args.directory.display()
         );
+        if args.init_public_beta {
+            println!(
+                "Public beta: online-mode=true, white-list=false, Survival, 10 slots. Review server.properties and the EULA before starting on 0.0.0.0:25565."
+            );
+        }
         return Ok(());
     }
     let properties = config::Properties::load(&args.directory.join("server.properties"))?;
@@ -188,7 +203,7 @@ fn start(mut args: Arguments) -> Result<()> {
         .thread_name("zerqon-net")
         .build()?;
     runtime.block_on(async move {
-        let lifecycle = lifecycle::Lifecycle::new();
+        let lifecycle = lifecycle::Lifecycle::with_connection_limit(settings.max_connections);
         let marker = std::env::var_os("ZERQON_SHUTDOWN_FILE").map(PathBuf::from);
         let signals = shutdown_signals::ShutdownSignals::install(lifecycle.clone(), marker)?;
         let directory = args.directory.clone();

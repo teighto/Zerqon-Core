@@ -1,0 +1,56 @@
+{
+  "version": "26.3",
+  "protocol": 777,
+  "fixtures": [
+    {
+      "name": "anvil_lore",
+      "kind": "server_stack",
+      "body_hex": "019a0801000b02080016416e76696c20636f73743a20313030206c6576656c7308000cd09ad0bbd0b8d0bdd0bed0ba",
+      "expected": {
+        "item": "minecraft:diamond_sword",
+        "count": 1,
+        "added": {"minecraft:lore":["Anvil cost: 100 levels","Клинок"]},
+        "removed": []
+      }
+    },
+    {
+      "name": "creative_lore",
+      "kind": "creative_slot",
+      "body_hex": "0024019a0801000b2902080016416e76696c20636f73743a20313030206c6576656c7308000cd09ad0bbd0b8d0bdd0bed0ba",
+      "expected": {
+        "slot": 36,
+        "stack": {
+          "item": "minecraft:diamond_sword",
+          "count": 1,
+          "added": {"minecraft:lore":["Anvil cost: 100 levels","Клинок"]},
+          "removed": []
+        }
+      }
+    },
+    {
+      "name": "enchanted_sword",
+      "kind": "server_stack",
+      "body_hex": "019a080200000a0300017800000007000d0221052803",
+      "expected": {
+        "item": "minecraft:diamond_sword",
+        "count": 1,
+        "added": {"minecraft:custom_data":{"x":7}, "minecraft:enchantments":{"minecraft:sharpness":5,"minecraft:unbreaking":3}},
+        "removed": []
+      }
+    },
+    {
+      "name": "creative_enchanted_book",
+      "kind": "creative_slot",
+      "body_hex": "002401f30a01002d03012104",
+      "expected": {
+        "slot": 36,
+        "stack": {
+          "item": "minecraft:enchanted_book",
+          "count": 1,
+          "added": {"minecraft:stored_enchantments":{"minecraft:sharpness":4}},
+          "removed": []
+        }
+      }
+    }
+  ]
+}

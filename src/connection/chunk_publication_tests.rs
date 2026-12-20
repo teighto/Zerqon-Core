@@ -134,6 +134,287 @@ fn play_state(epoch: u64) -> PlayState {
 
 #[tokio::test]
 #[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn dimension_transition_keeps_later_updates_after_the_respawn_boundary() {
+    let mut fixture = Fixture::new().await;
+    let update = |state| crate::runtime::block_update(1, 69, 3, state);
+    let mut pending = Some(PendingChunk::new(
+        fixture.state.world.as_ref().unwrap(),
+        0,
+        0,
+        1,
+        Instant::now() + Duration::from_secs(5),
+        fixture.state.lifecycle.token(),
+        fixture.writer.compression,
+    ));
+    let mut held = Some(PacketBatch::from(vec![bytes::Bytes::from(update(1))]));
+    let players = &fixture.state.players;
+    players
+        .broadcast_in(Dimension::Overworld, update(2).into())
+        .unwrap();
+    let before_change = players
+        .change_dimension(
+            Uuid::from_u128(1),
+            fixture.player.id(),
+            Dimension::Nether,
+            Position::default(),
+            &fixture.outbound,
+        )
+        .unwrap();
+    assert_eq!(before_change, 1);
+    players
+        .broadcast_in(Dimension::Nether, update(3).into())
+        .unwrap();
+    GameplayOutput {
+        writer: &mut fixture.writer,
+        inventory: &fixture.inventory,
+        outbound: &mut fixture.outbound,
+        pending: &mut pending,
+        held: &mut held,
+    }
+    .finish_previous_dimension(before_change)
+    .await
+    .unwrap();
+    assert!(pending.is_none() && held.is_none());
+    assert_eq!(
+        read_frames(&mut fixture.client, Vec::new(), 2).await,
+        [update(1), update(2)]
+    );
+    assert!(ready_frame(&mut fixture.client).await.is_none());
+    assert_eq!(fixture.outbound.try_recv().unwrap()[0], update(3));
+    assert!(fixture.outbound.is_empty());
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn portal_probe_checks_head_and_keeps_writing_during_a_contended_read() {
+    let mut fixture = Fixture::new().await;
+    let world = fixture.state.world.as_ref().unwrap();
+    let blocks = fixture.state.blocks.as_ref().unwrap();
+    let portal = blocks
+        .resolve("minecraft:nether_portal", &Default::default())
+        .unwrap()
+        .0;
+    world.set_block(0, 65, 0, portal).await.unwrap();
+    while fixture.outbound.try_recv().is_ok() {}
+    let mut play = play_state(1);
+    let mut pending = None;
+    let mut held = None;
+    let mut output = GameplayOutput {
+        writer: &mut fixture.writer,
+        inventory: &fixture.inventory,
+        outbound: &mut fixture.outbound,
+        pending: &mut pending,
+        held: &mut held,
+    };
+    // The initial portal cooldown prevents an actual dimension transfer.
+    assert!(
+        portal_check(
+            &fixture.state,
+            world,
+            Dimension::Overworld,
+            &mut play,
+            &mut output
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(play.portal.here, Some(PortalKind::Nether));
+    let writer = fixture.state.gameplay.write().await;
+    let packet = crate::runtime::block_update(-1, 64, -17, 0);
+    fixture
+        .state
+        .players
+        .broadcast(packet.clone().into())
+        .unwrap();
+    play.position = (-0.5, 64., -16.5);
+    let (result, ()) = tokio::join!(
+        portal_check(
+            &fixture.state,
+            world,
+            Dimension::Overworld,
+            &mut play,
+            &mut output
+        ),
+        async {
+            assert_eq!(
+                read_frames(&mut fixture.client, Vec::new(), 1).await,
+                [packet]
+            );
+            drop(writer);
+        }
+    );
+    assert!(result.unwrap().is_none());
+    assert_eq!(play.portal.block, Some([-1, 64, -17]));
+    assert_eq!(play.portal.here, None);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn unavailable_portal_read_never_caches_an_empty_result() {
+    let mut fixture = Fixture::new().await;
+    let world = fixture.state.world.as_ref().unwrap();
+    let mut play = play_state(1);
+    fixture.state.shutdown.send_replace(true);
+    let result = portal_check(
+        &fixture.state,
+        world,
+        Dimension::Overworld,
+        &mut play,
+        &mut GameplayOutput {
+            writer: &mut fixture.writer,
+            inventory: &fixture.inventory,
+            outbound: &mut fixture.outbound,
+            pending: &mut None,
+            held: &mut None,
+        },
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "world shutdown was treated as empty terrain"
+    );
+    assert_eq!(play.portal.block, None);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn joining_sessions_drain_a_bounded_burst_only_outside_the_snapshot_fence() {
+    let mut fixture = Fixture::new().await;
+    let updates: Vec<_> = (0..32)
+        .map(|i| crate::runtime::block_update(i, 70, 0, 1))
+        .collect();
+    for update in &updates {
+        fixture
+            .state
+            .players
+            .broadcast(update.clone().into())
+            .unwrap();
+    }
+    let pending = PendingChunk::new(
+        fixture.state.world.as_ref().unwrap(),
+        0,
+        0,
+        1,
+        Instant::now() + Duration::from_secs(5),
+        fixture.state.lifecycle.token(),
+        fixture.writer.compression,
+    );
+    relieve_backlog(
+        &mut fixture.writer,
+        &fixture.inventory,
+        &mut fixture.outbound,
+        Some(&pending.snapshot),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.outbound.len(), 32);
+    drop(pending);
+    relieve_backlog(
+        &mut fixture.writer,
+        &fixture.inventory,
+        &mut fixture.outbound,
+        None,
+        Some(&PacketBatch::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.outbound.len(), 32);
+    relieve_backlog(
+        &mut fixture.writer,
+        &fixture.inventory,
+        &mut fixture.outbound,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.outbound.len(), 24);
+    assert_eq!(
+        read_frames(&mut fixture.client, Vec::new(), 8).await,
+        updates[..8]
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn ordered_world_work_drains_more_than_one_queue_of_block_updates_in_order() {
+    let mut fixture = Fixture::new().await;
+    let updates: Vec<_> = (0..64)
+        .map(|i| crate::runtime::block_update(i, 70, 0, 1))
+        .collect();
+    let players = &fixture.state.players;
+    let work = async {
+        for update in &updates {
+            players.broadcast(update.clone().into()).unwrap();
+            tokio::task::yield_now().await;
+        }
+    };
+    let mut play = play_state(1);
+    let mut pending = None;
+    let mut held = None;
+    let mut output = GameplayOutput {
+        writer: &mut fixture.writer,
+        inventory: &fixture.inventory,
+        outbound: &mut fixture.outbound,
+        pending: &mut pending,
+        held: &mut held,
+    };
+    output.wait(&mut play, work).await.unwrap();
+    // Send any tail queued in the same poll as completion, as play() does.
+    // A one-shot poll of read_frame can yield on Tokio's cooperative budget.
+    while let Ok(batch) = fixture.outbound.try_recv() {
+        send_outbound_batch(&mut fixture.writer, &fixture.inventory, batch)
+            .await
+            .unwrap();
+    }
+    let frames = read_frames(&mut fixture.client, Vec::new(), updates.len()).await;
+    assert!(ready_frame(&mut fixture.client).await.is_none());
+    fixture.cleanup().await;
+    assert_eq!(frames, updates);
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn transport_failure_still_finishes_the_admitted_operation() {
+    let mut fixture = Fixture::new().await;
+    let (writer, peer) = tokio::io::duplex(16);
+    drop(peer);
+    fixture.writer.io = Box::new(writer);
+    let mut play = play_state(1);
+    let mut pending = None;
+    let mut held = None;
+    let mut output = GameplayOutput {
+        writer: &mut fixture.writer,
+        inventory: &fixture.inventory,
+        outbound: &mut fixture.outbound,
+        pending: &mut pending,
+        held: &mut held,
+    };
+    let mut completed = false;
+    let result = output
+        .wait(&mut play, async {
+            fixture
+                .state
+                .players
+                .broadcast(crate::runtime::block_update(1, 70, 0, 1).into())
+                .unwrap();
+            tokio::task::yield_now().await;
+            completed = true;
+        })
+        .await;
+    fixture.cleanup().await;
+    assert!(result.is_err());
+    assert!(completed);
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
 async fn terminal_inventory_failure_preserves_its_cause_without_sending_a_stale_snapshot() {
     let mut fixture = Fixture::new().await;
     let result = inventory_response(
@@ -195,6 +476,7 @@ async fn prepared_old_chunk_is_written_before_a_newer_block_update_received_afte
         1,
         Instant::now() + Duration::from_secs(5),
         fixture.state.lifecycle.token(),
+        fixture.writer.compression,
     );
     let allowed_before_prepare = !preparing.snapshot.started();
     let mut receiving = Box::pin(fixture.outbound.recv());
@@ -272,6 +554,7 @@ async fn outbound_written_before_snapshot_start_is_followed_by_the_latest_chunk(
         1,
         Instant::now() + Duration::from_secs(5),
         fixture.state.lifecycle.token(),
+        fixture.writer.compression,
     );
     let block = fixture.state.data.as_ref().unwrap().flat.bedrock;
     world.set_block(0, 70, 0, block).await.unwrap();
@@ -327,6 +610,7 @@ async fn stale_epoch_or_no_longer_desired_preparation_writes_and_counts_nothing(
             1,
             Instant::now() + Duration::from_secs(5),
             fixture.state.lifecycle.token(),
+            fixture.writer.compression,
         );
         let packet = preparing.completion.as_mut().await.unwrap();
         let mut play = play_state(if removed_from_view { 1 } else { 2 });
@@ -367,6 +651,7 @@ async fn held_inventory_batch_is_revalidated_at_actual_send_after_chunk_publicat
         1,
         Instant::now() + Duration::from_secs(5),
         fixture.state.lifecycle.token(),
+        fixture.writer.compression,
     );
     let packet = preparing.completion.as_mut().await.unwrap();
     let chunk = packet.bytes().to_vec();

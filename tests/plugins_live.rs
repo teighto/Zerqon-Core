@@ -313,6 +313,54 @@ impl Client {
         put_varint(id, &mut packet);
         self.send(&packet).await;
     }
+
+    async fn game_time(&mut self) -> u64 {
+        let response = self.response("time query gametime").await;
+        response
+            .strip_prefix("gametime: ")
+            .unwrap_or_else(|| panic!("unexpected game time response: {response}"))
+            .parse()
+            .unwrap()
+    }
+
+    async fn wait_for_damage_window(&mut self) {
+        // The entity snapshot preserves hurt_ticks. A hit of equal strength
+        // needs ten simulation ticks plus one for the clock/mob phase boundary.
+        timeout(Duration::from_secs(8), async {
+            let ready = self.game_time().await + 11;
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if self.game_time().await >= ready {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("server did not advance through the damage cooldown");
+    }
+
+    async fn approach_mob(&mut self, mob: &MobWire) {
+        let latest = self
+            .observed
+            .iter()
+            .rev()
+            .find_map(|packet| {
+                if packet_entity(packet, 35) != Some(mob.id) {
+                    return None;
+                }
+                let mut body = &packet[1..];
+                get_varint(&mut body).unwrap();
+                assert_eq!(get_varint(&mut body).unwrap(), 0);
+                Some(std::array::from_fn::<_, 3, _>(|_| {
+                    f64::from_be_bytes(take(&mut body, 8).unwrap().try_into().unwrap())
+                }))
+            })
+            .unwrap_or(mob.position);
+        self.move_to([latest[0] - 1.0, latest[1], latest[2]], 0.0, 0.0)
+            .await;
+        self.reply("version", "Zerqon").await;
+    }
+
     async fn mob(&mut self, kind: i32) -> MobWire {
         if let Some(mob) = self
             .observed
@@ -1339,20 +1387,18 @@ async fn summoned_mob_has_real_motion_damage_and_persisted_lifecycle() {
     assert_eq!(first.mob(zombie_kind).await.uuid, zombie.uuid);
     assert_eq!((restored.id, restored.uuid), (pig.id, pig.uuid));
     assert_ne!(restored.id, first.entity_id);
-    first
-        .until(|packet| mob_health(packet) == Some((pig.id, 9.0)))
-        .await;
-    first
-        .move_to(
-            [
-                restored.position[0] - 1.0,
-                restored.position[1],
-                restored.position[2],
-            ],
-            0.0,
-            0.0,
-        )
-        .await;
+    // The health metadata can precede the cow and zombie spawn packets.
+    if !first
+        .observed
+        .iter()
+        .any(|packet| mob_health(packet) == Some((pig.id, 9.0)))
+    {
+        first
+            .until(|packet| mob_health(packet) == Some((pig.id, 9.0)))
+            .await;
+    }
+    first.wait_for_damage_window().await;
+    first.approach_mob(&restored).await;
     first.attack(pig.id).await;
     first.attack(pig.id).await;
     first
@@ -1368,8 +1414,7 @@ async fn summoned_mob_has_real_motion_damage_and_persisted_lifecycle() {
         "hurt invulnerability failed"
     );
     for _ in 0..30 {
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        first.reply("version", "Zerqon").await;
+        first.wait_for_damage_window().await;
         if first
             .observed
             .iter()
@@ -1377,26 +1422,7 @@ async fn summoned_mob_has_real_motion_damage_and_persisted_lifecycle() {
         {
             break;
         }
-        let latest = first
-            .observed
-            .iter()
-            .rev()
-            .find_map(|packet| {
-                if packet_entity(packet, 35) != Some(pig.id) {
-                    return None;
-                }
-                let mut body = &packet[1..];
-                get_varint(&mut body).unwrap();
-                assert_eq!(get_varint(&mut body).unwrap(), 0);
-                Some(std::array::from_fn::<_, 3, _>(|_| {
-                    f64::from_be_bytes(take(&mut body, 8).unwrap().try_into().unwrap())
-                }))
-            })
-            .unwrap_or(restored.position);
-        first
-            .move_to([latest[0] - 1.0, latest[1], latest[2]], 0.0, 0.0)
-            .await;
-        first.reply("version", "Zerqon").await;
+        first.approach_mob(&restored).await;
         first.attack(pig.id).await;
     }
     let died = [&[34_u8][..], &pig.id.to_be_bytes(), &[3]].concat();

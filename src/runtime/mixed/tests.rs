@@ -203,6 +203,48 @@ async fn cancelled_queued_edit_retains_inventory_session_until_physical_completi
 
 #[tokio::test]
 #[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn committed_block_updates_only_reach_nearby_viewers() {
+    let (_directory, state) = fixture().await;
+    let (player, inventory, mut near) = actor(&state).await;
+    while near.try_recv().is_ok() {}
+    let (sender, mut far) = mpsc::channel(1);
+    let (disconnect, closed) = watch::channel(false);
+    let distant = state
+        .players
+        .reserve(
+            Identity {
+                uuid: Uuid::from_u128(43),
+                name: "Distant".into(),
+                properties: Vec::new(),
+            },
+            sender,
+            disconnect,
+        )
+        .unwrap();
+    distant
+        .move_to(crate::players::Position {
+            xyz: [-4096.5, 64.0, 0.5],
+            ..Default::default()
+        })
+        .unwrap();
+    distant.activate().unwrap();
+    state
+        .edit_block(PLAYER, player.id(), &inventory, placement())
+        .await
+        .unwrap();
+    assert_eq!(
+        near.try_recv().unwrap()[0].as_ref(),
+        block_update(2, 64, 0, state.data.as_ref().unwrap().flat.stone)
+    );
+    assert!(matches!(
+        far.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(!*closed.borrow());
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
 async fn committed_cache_failure_poison_closes_inventory_without_stale_autosave_or_packets() {
     let (_directory, state) = fixture().await;
     let world = state.world.as_ref().unwrap();

@@ -18,16 +18,87 @@ pub struct InventoryRevision {
     pub entity_id: i32,
     pub generation: u64,
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct PacketBatch {
     packets: Vec<Bytes>,
+    shared: Option<Box<SharedPackets>>,
     inventory_revision: Option<InventoryRevision>,
     close: bool,
 }
+
+/// A dense crowd omits the local entity from one shared sequence. Overlapping
+/// views select indices in a common frame table. Observer-specific messages
+/// (including removals) always precede the shared portion.
+#[derive(Clone, Debug)]
+struct SharedPackets {
+    packets: Arc<[Bytes]>,
+    selection: Selection,
+    contiguous: std::sync::OnceLock<Vec<Bytes>>,
+}
+
+#[derive(Clone, Debug)]
+enum Selection {
+    Omit(std::ops::Range<usize>),
+    Include(Vec<u64>),
+}
+
+impl PartialEq for PacketBatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.close == other.close
+            && self.inventory_revision == other.inventory_revision
+            && self.wire_packets().eq(other.wire_packets())
+    }
+}
+impl Eq for PacketBatch {}
+
 impl PacketBatch {
+    fn shared(prefix: Vec<Bytes>, packets: &Arc<[Bytes]>, omit: std::ops::Range<usize>) -> Self {
+        Self::selected(prefix, packets, Selection::Omit(omit))
+    }
+
+    fn selected(prefix: Vec<Bytes>, packets: &Arc<[Bytes]>, selection: Selection) -> Self {
+        Self {
+            packets: prefix,
+            shared: Some(Box::new(SharedPackets {
+                packets: Arc::clone(packets),
+                selection,
+                contiguous: std::sync::OnceLock::new(),
+            })),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn wire_packets(&self) -> impl Iterator<Item = &Bytes> {
+        let (mut before, mut after, mut indices) = (&[][..], &[][..], &[][..]);
+        let packets = self.shared.as_ref().map_or(&[][..], |shared| {
+            match &shared.selection {
+                Selection::Omit(omit) => {
+                    before = &shared.packets[..omit.start];
+                    after = &shared.packets[omit.end..];
+                }
+                Selection::Include(list) => indices = list.as_slice(),
+            }
+            shared.packets.as_ref()
+        });
+        self.packets
+            .iter()
+            .chain(before)
+            .chain(after)
+            .chain(indices.iter().enumerate().flat_map(move |(word, &mask)| {
+                let mut bits = mask;
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let index = word * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(&packets[index])
+                })
+            }))
+    }
     pub fn closing(packet: Bytes) -> Self {
         Self {
             packets: vec![packet],
+            shared: None,
             inventory_revision: None,
             close: true,
         }
@@ -47,6 +118,7 @@ impl From<Vec<Bytes>> for PacketBatch {
     fn from(packets: Vec<Bytes>) -> Self {
         Self {
             packets,
+            shared: None,
             inventory_revision: None,
             close: false,
         }
@@ -55,14 +127,23 @@ impl From<Vec<Bytes>> for PacketBatch {
 impl std::ops::Deref for PacketBatch {
     type Target = Vec<Bytes>;
     fn deref(&self) -> &Self::Target {
-        &self.packets
+        match &self.shared {
+            None => &self.packets,
+            Some(shared) => shared
+                .contiguous
+                .get_or_init(|| self.wire_packets().cloned().collect()),
+        }
     }
 }
 impl IntoIterator for PacketBatch {
     type Item = Bytes;
     type IntoIter = std::vec::IntoIter<Bytes>;
     fn into_iter(self) -> Self::IntoIter {
-        self.packets.into_iter()
+        if self.shared.is_none() {
+            self.packets.into_iter()
+        } else {
+            self.wire_packets().cloned().collect::<Vec<_>>().into_iter()
+        }
     }
 }
 
@@ -89,6 +170,15 @@ pub struct Position {
     pub pitch: f32,
     pub on_ground: bool,
 }
+#[derive(Clone, Copy)]
+pub(crate) struct EnvironmentTarget {
+    pub uuid: Uuid,
+    pub id: i32,
+    pub dimension: Dimension,
+    pub xyz: [f64; 3],
+    pub survival: bool,
+}
+
 impl Default for Position {
     fn default() -> Self {
         Self {
@@ -136,6 +226,8 @@ impl EntityIds {
 
 struct Player {
     dimension: Dimension,
+    // The center in the client's current chunk stream can lag behind movement.
+    chunk_center: (i32, i32),
     travel: Option<Dimension>,
     sleep: Option<[i32; 3]>,
     wake: watch::Sender<Option<Position>>,
@@ -194,13 +286,7 @@ fn shared_flags(player: &Player) -> u8 {
 }
 
 fn flags_packets(player: &Player) -> Vec<Bytes> {
-    let mut flags = vec![101];
-    zerqon_protocol::codec::put_varint(player.id, &mut flags);
-    flags.extend_from_slice(&[0, 0, shared_flags(player), 255]);
-    let mut pose = vec![101];
-    zerqon_protocol::codec::put_varint(player.id, &mut pose);
-    pose.extend_from_slice(&[6, 21, if player.sneaking { 5 } else { 0 }, 255]);
-    vec![flags.into(), pose.into()]
+    player_flag_packets(player.id, shared_flags(player), player.sleep.is_some())
 }
 
 fn environment_death(kind: &str, name: &str) -> String {
@@ -247,6 +333,26 @@ fn wear_armor(player: &mut Player, amount: f32) -> f32 {
     player.armor.absorb(amount)
 }
 
+fn movement_pose(id: i32, flags: u8) -> Bytes {
+    let mut pose = vec![101];
+    zerqon_protocol::codec::put_varint(id, &mut pose);
+    pose.extend_from_slice(&[6, 21, if flags & 0x02 != 0 { 5 } else { 0 }, 255]);
+    pose.into()
+}
+
+fn player_flag_packets(id: i32, flags: u8, sleeping: bool) -> Vec<Bytes> {
+    let mut state = vec![101];
+    zerqon_protocol::codec::put_varint(id, &mut state);
+    state.extend_from_slice(&[0, 0, flags, 255]);
+    let mut packets = Vec::with_capacity(2);
+    packets.push(state.into());
+    // The bed metadata owns the pose until wake-up.
+    if !sleeping {
+        packets.push(movement_pose(id, flags));
+    }
+    packets
+}
+
 #[derive(Clone)]
 struct ReplicatedPlayer {
     dimension: Dimension,
@@ -257,15 +363,24 @@ struct ReplicatedPlayer {
     profile: Bytes,
     latency: i32,
     health: f32,
+    shared_flags: u8,
     use_flags: u8,
     spawn_revision: u64,
 }
-struct TrackingPackets {
-    spawn: std::cell::OnceCell<PacketBatch>,
-    movement: [Bytes; 2],
-    latency: Bytes,
-}
+mod tracking;
+mod vitals;
 impl Player {
+    fn saved_location(&self) -> crate::player_record::SavedLocation {
+        crate::player_record::SavedLocation {
+            xyz: self.position.xyz,
+            yaw: self.position.yaw,
+            pitch: self.position.pitch,
+            health: self.health,
+            hunger: self.hunger,
+            dimension: self.dimension,
+        }
+    }
+
     fn health_packet(&self) -> Bytes {
         entity_packets::health(
             self.health,
@@ -303,6 +418,37 @@ fn player_snapshot(player: &Player) -> PlayerSnapshot {
 }
 
 impl Players {
+    fn mutually_visible(&self, mut positions: impl Iterator<Item = (Dimension, Position)>) -> bool {
+        let Some((dimension, first)) = positions.next() else {
+            return false;
+        };
+        let [mut min_x, _, mut min_z] = first.xyz;
+        let (mut max_x, mut max_z) = (min_x, min_z);
+        positions.all(|(world, position)| {
+            let [x, _, z] = position.xyz;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_z = min_z.min(z);
+            max_z = max_z.max(z);
+            world == dimension && max_x - min_x <= self.radius && max_z - min_z <= self.radius
+        })
+    }
+
+    pub(crate) fn environment_targets(&self) -> Result<Vec<EnvironmentTarget>, PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner
+            .values()
+            .filter(|p| p.active && p.health > 0.0)
+            .map(|p| EnvironmentTarget {
+                uuid: p.identity.uuid,
+                id: p.id,
+                dimension: p.dimension,
+                xyz: p.position.xyz,
+                survival: p.game_mode == GameMode::Survival,
+            })
+            .collect())
+    }
+
     pub fn sleep_pose(
         &self,
         uuid: Uuid,
@@ -318,12 +464,16 @@ impl Players {
         }
         p.sleep = bed;
         let pos = p.position;
-        let packet = Bytes::from(entity_packets::sleep_pose(id, bed));
+        let dimension = p.dimension;
+        let mut packets = vec![Bytes::from(entity_packets::sleep_pose(id, bed))];
+        if bed.is_none() && p.sneaking {
+            packets.push(movement_pose(id, shared_flags(p)));
+        }
         for observer in inner
             .values()
-            .filter(|p| p.active && self.visible(p.position, pos))
+            .filter(|p| p.active && p.dimension == dimension && self.visible(p.position, pos))
         {
-            enqueue(observer, vec![packet.clone()]);
+            enqueue(observer, packets.clone());
         }
         self.tracking_dirty.store(true, Ordering::Relaxed);
         Ok(())
@@ -376,14 +526,20 @@ impl Players {
             .get(&uuid)
             .filter(|player| player.id == id)
             .ok_or(PlayerError::Unavailable)?;
-        Ok(crate::player_record::SavedLocation {
-            xyz: player.position.xyz,
-            yaw: player.position.yaw,
-            pitch: player.position.pitch,
-            health: player.health,
-            hunger: player.hunger,
-            dimension: player.dimension,
-        })
+        Ok(player.saved_location())
+    }
+
+    /// Periodic saves may race a disconnect or a new connection for the same UUID.
+    pub(crate) fn active_saved_location(
+        &self,
+        uuid: Uuid,
+        id: i32,
+    ) -> Result<Option<crate::player_record::SavedLocation>, PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner
+            .get(&uuid)
+            .filter(|player| player.active && player.id == id)
+            .map(Player::saved_location))
     }
     pub(crate) fn is_sneaking(&self, uuid: Uuid, id: i32) -> Result<bool, PlayerError> {
         Ok(self
@@ -398,7 +554,7 @@ impl Players {
         let difficulty = self.difficulty();
         let tick = self.ticks.fetch_add(1, Ordering::Relaxed) + 1;
         let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
-        let mut changed = Vec::new();
+        let mut updates = vitals::Updates::default();
         let mut starved = Vec::new();
         for player in inner
             .values_mut()
@@ -409,40 +565,31 @@ impl Players {
                 player.hunger.peaceful_tick(&mut player.health, tick);
             }
             player.hunger.tick(&mut player.health, difficulty);
+            let mut own = Vec::new();
+            let mut others = Vec::new();
             if player.health == 0.0 {
                 let message = format!("{} starved to death", player.identity.name);
-                enqueue(
-                    player,
-                    vec![crate::blast_packets::combat_kill(player.id, &message).into()],
-                );
+                own.push(crate::blast_packets::combat_kill(player.id, &message).into());
                 starved.push(message);
             }
             if before != (player.health, player.hunger.level, player.hunger.saturation) {
-                enqueue(player, vec![player.health_packet()]);
+                own.push(player.health_packet());
             }
             if before.0 != player.health {
-                let mut packets = vec![entity_packets::mob_health(player.id, player.health).into()];
+                others.push(entity_packets::mob_health(player.id, player.health).into());
                 if before.0 > player.health {
                     let hurt =
                         Bytes::from(entity_packets::hurt(player.id, "minecraft:starve", None));
-                    enqueue(player, vec![hurt.clone()]);
-                    packets.push(hurt);
+                    own.push(hurt.clone());
+                    others.push(hurt);
                 }
-                changed.push((player.id, player.position, PacketBatch::from(packets)));
             }
+            updates.record(player, own, others);
         }
-        for (id, position, batch) in changed {
-            for observer in inner
-                .values()
-                .filter(|p| p.id != id && p.active && self.visible(p.position, position))
-            {
-                enqueue(observer, batch.clone());
-            }
-        }
+        updates.publish(self, &inner, &starved);
         drop(inner);
         for message in starved {
             tracing::info!("[Chat] {message}");
-            self.broadcast(crate::packets::system_chat(&message).into())?;
         }
         Ok(())
     }
@@ -452,7 +599,7 @@ impl Players {
     ) -> Result<(), PlayerError> {
         let now = std::time::Instant::now();
         let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
-        let mut seen = Vec::new();
+        let mut updates = vitals::Updates::default();
         let mut deaths = Vec::new();
         for &(uuid, id, around) in samples {
             let Some(player) = inner
@@ -462,16 +609,16 @@ impl Players {
                 continue;
             };
             let survival = player.game_mode == GameMode::Survival;
-            let mut hurts: Vec<(f32, &str, bool)> = Vec::new();
+            let mut hurt = None;
             if around.below_world {
-                hurts.push((4.0, "out_of_world", false));
+                hurt = Some((4.0, "out_of_world", false));
             }
             if survival {
                 if around.eyes_in_water {
                     player.air -= 1;
                     if player.air <= -20 {
                         player.air = 0;
-                        hurts.push((2.0, "drown", false));
+                        hurt.get_or_insert((2.0, "drown", false));
                     }
                 } else {
                     player.air = (player.air + 4).min(MAX_AIR);
@@ -481,26 +628,26 @@ impl Players {
                 }
                 if around.in_lava {
                     player.fire_ticks = player.fire_ticks.max(300);
-                    hurts.push((4.0, "lava", true));
+                    hurt.get_or_insert((4.0, "lava", true));
                 }
                 if around.fire > 0 && !around.in_water {
                     player.fire_ticks = player.fire_ticks.max(160);
-                    hurts.push((f32::from(around.fire), "in_fire", true));
+                    hurt.get_or_insert((f32::from(around.fire), "in_fire", true));
                 }
                 if player.fire_ticks > 0 {
                     if player.fire_ticks % 20 == 0 {
-                        hurts.push((1.0, "on_fire", false));
+                        hurt.get_or_insert((1.0, "on_fire", false));
                     }
                     player.fire_ticks -= 1;
                 }
                 if around.cactus {
-                    hurts.push((1.0, "cactus", true));
+                    hurt.get_or_insert((1.0, "cactus", true));
                 }
                 if around.hot_floor && player.position.on_ground && !player.sneaking {
-                    hurts.push((1.0, "hot_floor", true));
+                    hurt.get_or_insert((1.0, "hot_floor", true));
                 }
                 if around.in_wall {
-                    hurts.push((1.0, "in_wall", false));
+                    hurt.get_or_insert((1.0, "in_wall", false));
                 }
             } else {
                 player.air = MAX_AIR;
@@ -518,7 +665,7 @@ impl Players {
                 own.push(flags[0].clone());
                 others.extend(flags);
             }
-            if let Some(&(amount, kind, armored)) = hurts.first()
+            if let Some((amount, kind, armored)) = hurt
                 && now >= player.invulnerable_until
             {
                 let amount = if armored {
@@ -544,25 +691,12 @@ impl Players {
                     deaths.push(message);
                 }
             }
-            if !own.is_empty() {
-                enqueue(player, own);
-            }
-            if !others.is_empty() {
-                seen.push((player.id, player.position, PacketBatch::from(others)));
-            }
+            updates.record(player, own, others);
         }
-        for (id, position, batch) in seen {
-            for observer in inner
-                .values()
-                .filter(|p| p.id != id && p.active && self.visible(p.position, position))
-            {
-                enqueue(observer, batch.clone());
-            }
-        }
+        updates.publish(self, &inner, &deaths);
         drop(inner);
         for message in deaths {
             tracing::info!("[Chat] {message}");
-            self.broadcast(crate::packets::system_chat(&message).into())?;
         }
         Ok(())
     }
@@ -608,10 +742,11 @@ impl Players {
         }
         player.use_flags = flags;
         let pos = player.position;
+        let dimension = player.dimension;
         let update = Bytes::from(entity_packets::using_item(id, flags));
         for viewer in inner
             .values()
-            .filter(|p| p.active && self.visible(p.position, pos))
+            .filter(|p| p.active && p.dimension == dimension && self.visible(p.position, pos))
         {
             enqueue(viewer, vec![update.clone()]);
         }
@@ -833,11 +968,10 @@ impl Players {
             packets.push(crate::blast_packets::combat_kill(id, message).into());
         }
         enqueue(player, packets);
-        let (position, health) = (player.position, player.health);
-        for observer in inner
-            .values()
-            .filter(|p| p.active && p.id != id && self.visible(p.position, position))
-        {
+        let (position, health, dimension) = (player.position, player.health, player.dimension);
+        for observer in inner.values().filter(|p| {
+            p.active && p.id != id && p.dimension == dimension && self.visible(p.position, position)
+        }) {
             enqueue(
                 observer,
                 vec![
@@ -915,11 +1049,10 @@ impl Players {
             packets.push(crate::blast_packets::combat_kill(id, death_message).into());
         }
         enqueue(player, packets);
-        let (position, health) = (player.position, player.health);
-        for observer in inner
-            .values()
-            .filter(|p| p.active && p.id != id && self.visible(p.position, position))
-        {
+        let (position, health, dimension) = (player.position, player.health, player.dimension);
+        for observer in inner.values().filter(|p| {
+            p.active && p.id != id && p.dimension == dimension && self.visible(p.position, position)
+        }) {
             enqueue(
                 observer,
                 vec![
@@ -1002,9 +1135,15 @@ impl Players {
                 deaths.push(format!("{} blew up", player.identity.name));
             }
             enqueue(player, packets);
-            notifications.push((player.id, player.position, player.health, effect.impulse));
+            notifications.push((
+                player.id,
+                player.position,
+                player.dimension,
+                player.health,
+                effect.impulse,
+            ));
         }
-        for (id, position, health, impulse) in notifications {
+        for (id, position, dimension, health, impulse) in notifications {
             let packets: Vec<Bytes> = vec![
                 entity_packets::mob_health(id, health).into(),
                 entity_packets::hurt(id, "minecraft:explosion", None).into(),
@@ -1013,7 +1152,10 @@ impl Players {
                     .into(),
             ];
             for observer in inner.values().filter(|observer| {
-                observer.active && observer.id != id && self.visible(observer.position, position)
+                observer.active
+                    && observer.id != id
+                    && observer.dimension == dimension
+                    && self.visible(observer.position, position)
             }) {
                 enqueue(observer, packets.clone());
             }
@@ -1072,10 +1214,12 @@ impl Players {
             .replicated
             .lock()
             .map_err(|_| PlayerError::Unavailable)?;
+        let mut destinations = Vec::with_capacity(inner.len());
         let current: BTreeMap<_, _> = inner
             .values()
             .filter(|player| player.active)
             .map(|player| {
+                destinations.push((player.outbound.clone(), player.disconnect.clone()));
                 (
                     player.identity.uuid,
                     ReplicatedPlayer {
@@ -1087,120 +1231,16 @@ impl Players {
                         profile: player.profile.clone(),
                         latency: player.latency,
                         health: player.health,
+                        shared_flags: shared_flags(player),
                         use_flags: player.use_flags,
                         spawn_revision: player.spawn_revision,
                     },
                 )
             })
             .collect();
-        let destinations: BTreeMap<_, _> = current
-            .keys()
-            .map(|uuid| {
-                let player = &inner[uuid];
-                (*uuid, (player.outbound.clone(), player.disconnect.clone()))
-            })
-            .collect();
         self.tracking_dirty.store(false, Ordering::Relaxed);
         drop(inner);
-        let packets: BTreeMap<_, _> = current
-            .iter()
-            .map(|(&uuid, player)| {
-                let mut latency = vec![71, 0x10, 1];
-                latency.extend_from_slice(uuid.as_bytes());
-                zerqon_protocol::codec::put_varint(player.latency, &mut latency);
-                (
-                    uuid,
-                    TrackingPackets {
-                        spawn: std::cell::OnceCell::new(),
-                        movement: [
-                            entity_packets::position_sync(
-                                player.id,
-                                player.position.xyz,
-                                player.position.yaw,
-                                player.position.pitch,
-                                player.position.on_ground,
-                            )
-                            .into(),
-                            entity_packets::head_rotation(player.id, player.position.yaw).into(),
-                        ],
-                        latency: latency.into(),
-                    },
-                )
-            })
-            .collect();
-        for (&observer_uuid, observer) in &current {
-            let (outbound, disconnect) = &destinations[&observer_uuid];
-            if *disconnect.borrow() {
-                continue;
-            }
-            let old_observer = previous
-                .get(&observer_uuid)
-                .filter(|old| old.id == observer.id);
-            let mut batch = Vec::new();
-            if let Some(old_observer) = old_observer {
-                let mut removed_entities = Vec::new();
-                let mut removed_profiles = Vec::new();
-                for (&uuid, old) in previous.iter() {
-                    let next = current.get(&uuid).filter(|next| next.id == old.id);
-                    let was_visible = uuid != observer_uuid && self.sees(old, old_observer);
-                    if was_visible
-                        && next.is_none_or(|next| {
-                            !self.sees(next, observer) || next.spawn_revision != old.spawn_revision
-                        })
-                    {
-                        removed_entities.push(old.id);
-                    }
-                    if next.is_none() {
-                        removed_profiles.push(uuid);
-                    }
-                }
-                if !removed_entities.is_empty() {
-                    batch.push(entity_packets::remove_entities(&removed_entities).into());
-                }
-                if !removed_profiles.is_empty() {
-                    batch.push(entity_packets::player_info_remove(&removed_profiles).into());
-                }
-            }
-            for (&uuid, player) in &current {
-                let old = old_observer
-                    .and_then(|_| previous.get(&uuid))
-                    .filter(|old| old.id == player.id);
-                let encoded = &packets[&uuid];
-                if old.is_none() {
-                    batch.push(player.profile.clone());
-                }
-                if player.latency != old.map_or(0, |old| old.latency) {
-                    batch.push(encoded.latency.clone());
-                }
-                if uuid == observer_uuid || !self.sees(player, observer) {
-                    continue;
-                }
-                let was_visible = old.zip(old_observer).is_some_and(|(old, observer)| {
-                    old.spawn_revision == player.spawn_revision && self.sees(old, observer)
-                });
-                if !was_visible {
-                    batch.extend(
-                        encoded
-                            .spawn
-                            .get_or_init(|| spawn_packets(uuid, player, self.player_type))
-                            .iter()
-                            .cloned(),
-                    );
-                } else if let Some(old) = old {
-                    if player.position != old.position {
-                        batch.extend(encoded.movement.iter().cloned());
-                    }
-                    if player.equipment != old.equipment
-                        && let Some(equipment) = &player.equipment
-                    {
-                        batch.push(equipment.clone());
-                    }
-                }
-            }
-            if !batch.is_empty() {
-                send_or_disconnect(outbound, disconnect, batch);
-            }
-        }
+        tracking::publish(self, &previous, &current, &destinations);
         // Failed enqueues permanently disconnect their observer. Every remaining
         // observer has the same last-enqueued baseline, in its reliable FIFO.
         *previous = current;
@@ -1275,16 +1315,25 @@ impl Players {
         &self,
         batches: Vec<(Uuid, i32, B)>,
     ) -> Result<(), PlayerError> {
+        self.dispatch_batches_in(None, batches)
+    }
+
+    fn dispatch_batches_in<B: Into<PacketBatch>>(
+        &self,
+        dimension: Option<Dimension>,
+        batches: Vec<(Uuid, i32, B)>,
+    ) -> Result<(), PlayerError> {
         let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         for (uuid, id, packets) in batches {
             let packets = packets.into();
             if packets.is_empty() {
                 continue;
             }
-            if let Some(player) = inner
-                .get(&uuid)
-                .filter(|player| player.active && player.id == id)
-            {
+            if let Some(player) = inner.get(&uuid).filter(|player| {
+                player.active
+                    && player.id == id
+                    && dimension.is_none_or(|world| player.dimension == world)
+            }) {
                 enqueue(player, packets);
             }
         }
@@ -1345,6 +1394,7 @@ impl Players {
             uuid,
             Player {
                 dimension: Dimension::Overworld,
+                chunk_center: (0, 0),
                 travel: None,
                 sleep: None,
                 wake: watch::channel(None).0,
@@ -1446,18 +1496,30 @@ impl Players {
         id: i32,
         dimension: Dimension,
         position: Position,
-    ) -> Result<bool, PlayerError> {
+        outbound: &mpsc::Receiver<PacketBatch>,
+    ) -> Result<usize, PlayerError> {
         let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
-        let Some(player) = inner.get_mut(&uuid).filter(|player| player.id == id) else {
-            return Ok(false);
-        };
+        let player = inner
+            .get_mut(&uuid)
+            .filter(|player| player.active && player.id == id)
+            .ok_or(PlayerError::Unavailable)?;
+        // tracking_tick publishes outside inner but holds replicated until
+        // its last enqueue. Keep its lock order and never wait for socket I/O.
+        let _publication = self
+            .replicated
+            .lock()
+            .map_err(|_| PlayerError::Unavailable)?;
+        // Unlike max_capacity - capacity, len excludes outstanding permits.
+        // The connection is the sole reader until it drains this prefix.
+        let before_change = outbound.len();
         player.dimension = dimension;
         player.travel = None;
         player.position = position;
+        player.chunk_center = crate::world_view::center(position.xyz[0], position.xyz[2]);
         player.sleep = None;
         player.spawn_revision = player.spawn_revision.wrapping_add(1);
         self.tracking_dirty.store(true, Ordering::Relaxed);
-        Ok(true)
+        Ok(before_change)
     }
     pub fn broadcast(&self, packet: Bytes) -> Result<(), PlayerError> {
         let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
@@ -1475,6 +1537,21 @@ impl Players {
     }
 }
 impl PlayerHandle {
+    /// Called after the old stream's unloads and before any new snapshot starts.
+    pub(crate) fn begin_chunk_view(&self, center: (i32, i32)) -> Result<(), PlayerError> {
+        let mut inner = self
+            .players
+            .inner
+            .lock()
+            .map_err(|_| PlayerError::Unavailable)?;
+        let player = inner
+            .get_mut(&self.uuid)
+            .filter(|player| player.id == self.id && player.active)
+            .ok_or(PlayerError::Unavailable)?;
+        player.chunk_center = center;
+        Ok(())
+    }
+
     pub fn wake_events(&self) -> Result<watch::Receiver<Option<Position>>, PlayerError> {
         let inner = self
             .players
@@ -1515,8 +1592,12 @@ impl PlayerHandle {
             player.flags_shown = shared_flags(player);
             let batch = PacketBatch::from(flags_packets(player));
             let position = player.position;
+            let dimension = player.dimension;
             for observer in inner.values().filter(|p| {
-                p.id != self.id && p.active && self.players.visible(p.position, position)
+                p.id != self.id
+                    && p.active
+                    && p.dimension == dimension
+                    && self.players.visible(p.position, position)
             }) {
                 enqueue(observer, batch.clone());
             }
@@ -1563,6 +1644,7 @@ impl PlayerHandle {
         player.fire_ticks = 0;
         player.flags_shown = 0;
         player.position = position;
+        player.chunk_center = crate::world_view::center(position.xyz[0], position.xyz[2]);
         player.invulnerable_until = std::time::Instant::now() + std::time::Duration::from_secs(3);
         self.players.tracking_dirty.store(true, Ordering::Relaxed);
         Ok(true)
@@ -1621,6 +1703,8 @@ impl PlayerHandle {
         if player.active {
             return Ok(());
         }
+        let [x, _, z] = player.position.xyz;
+        player.chunk_center = crate::world_view::center(x, z);
         player.active = true;
         self.players.tracking_dirty.store(true, Ordering::Relaxed);
         Ok(())
@@ -1770,6 +1854,13 @@ fn spawn_packets(uuid: Uuid, player: &ReplicatedPlayer, kind: i32) -> PacketBatc
         .into(),
         entity_packets::player_metadata(player.id, 127).into(),
     ];
+    if player.shared_flags != 0 {
+        packets.extend(player_flag_packets(
+            player.id,
+            player.shared_flags,
+            player.sleep.is_some(),
+        ));
+    }
     if player.use_flags != 0 {
         packets.push(entity_packets::using_item(player.id, player.use_flags).into());
     }
@@ -1787,8 +1878,82 @@ fn spawn_packets(uuid: Uuid, player: &ReplicatedPlayer, kind: i32) -> PacketBatc
 
 #[cfg(test)]
 mod tests {
+    mod chunk_updates;
+    mod metadata;
+
     use super::*;
     use zerqon_protocol::codec::get_varint;
+
+    #[test]
+    fn dimension_transition_rejects_late_source_batches_but_retains_global_traffic() {
+        let players = Players::new(1, 128., 0, Arc::new(EntityIds::default()));
+        let (handle, mut incoming, _) = connect(&players, 9, "Traveler");
+        let uuid = handle.uuid;
+        handle.activate().unwrap();
+        while incoming.try_recv().is_ok() {}
+        let before = WorldPlayers::new(Arc::clone(&players), Dimension::Overworld);
+        let after = WorldPlayers::new(Arc::clone(&players), Dimension::Nether);
+        let delayed = vec![(uuid, handle.id(), vec![Bytes::from_static(&[1])])];
+        players
+            .change_dimension(
+                uuid,
+                handle.id(),
+                Dimension::Nether,
+                Position::default(),
+                &incoming,
+            )
+            .unwrap();
+        before.dispatch_batches(delayed).unwrap();
+        after
+            .dispatch_batches(vec![(uuid, handle.id(), vec![Bytes::from_static(&[2])])])
+            .unwrap();
+        players
+            .dispatch_batches(vec![(uuid, handle.id(), vec![Bytes::from_static(&[3])])])
+            .unwrap();
+        assert_eq!(
+            drain(&mut incoming),
+            [Bytes::from_static(&[2]), Bytes::from_static(&[3])]
+        );
+    }
+
+    #[test]
+    fn dimension_transition_counts_messages_not_reserved_capacity() {
+        let players = Players::new(1, 128., 0, Arc::new(EntityIds::default()));
+        let (sender, mut receiver) = mpsc::channel(32);
+        let (disconnect, _) = watch::channel(false);
+        let uuid = Uuid::from_u128(42);
+        let player = players
+            .reserve(
+                Identity {
+                    uuid,
+                    name: "Traveler".into(),
+                    properties: Vec::new(),
+                },
+                sender.clone(),
+                disconnect,
+            )
+            .unwrap();
+        player.activate().unwrap();
+        while receiver.try_recv().is_ok() {}
+        let pending = sender.try_reserve().unwrap();
+        players
+            .broadcast_in(Dimension::Overworld, Bytes::from_static(&[8]))
+            .unwrap();
+        let count = players
+            .change_dimension(
+                uuid,
+                player.id(),
+                Dimension::Nether,
+                Position::default(),
+                &receiver,
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(receiver.try_recv().unwrap()[0].as_ref(), &[8]);
+        pending.send(vec![Bytes::from_static(&[9])].into());
+        assert_eq!(receiver.try_recv().unwrap()[0].as_ref(), &[9]);
+    }
+
     type Peer = (
         PlayerHandle,
         mpsc::Receiver<PacketBatch>,
@@ -1816,6 +1981,31 @@ mod tests {
             packets.extend(batch);
         }
         packets
+    }
+
+    #[test]
+    fn chunk_updates_are_batched_in_view_and_dimension() {
+        let players = Players::new(3, 16.0, 159, Arc::new(EntityIds::default()));
+        let (one, mut local, _) = connect(&players, 1, "Local");
+        let (two, mut other_world, _) = connect(&players, 2, "Nether");
+        let (_three, mut inactive, _) = connect(&players, 3, "Inactive");
+        one.activate().unwrap();
+        two.set_dimension(Dimension::Nether).unwrap();
+        two.activate().unwrap();
+        let world = WorldPlayers::new(players, Dimension::Overworld);
+        let center = Bytes::from_static(&[49, 0, 0]);
+        let edge = Bytes::from_static(&[49, 1, 1]);
+        world
+            .send_chunk_updates(&[
+                ((0, 0), center.clone()),
+                ((-2, 0), Bytes::from_static(&[49])),
+                ((1, 1), edge.clone()),
+            ])
+            .unwrap();
+        assert_eq!(&local.try_recv().unwrap()[..], &[center, edge]);
+        assert!(
+            local.is_empty() && other_world.try_recv().is_err() && inactive.try_recv().is_err()
+        );
     }
 
     #[test]
@@ -1850,11 +2040,53 @@ mod tests {
     }
 
     #[test]
+    fn movement_only_resends_head_rotation_when_the_wire_angle_changes() {
+        let players = Players::new(2, 64.0, 159, Arc::new(EntityIds::default()));
+        let (one, mut rx, _) = connect(&players, 1, "One");
+        let (two, _rx2, _) = connect(&players, 2, "Two");
+        one.activate().unwrap();
+        two.activate().unwrap();
+        players.tracking_tick().unwrap();
+        drain(&mut rx);
+        for (z, yaw, rotated) in [
+            (1., 0., false),
+            (2., 0.1, false),
+            (3., 90., true),
+            (4., 450., false),
+            (5., -90., true),
+        ] {
+            two.move_to(Position {
+                xyz: [0., 64., z],
+                yaw,
+                ..Default::default()
+            })
+            .unwrap();
+            players.tracking_tick().unwrap();
+            let mut expected = vec![Bytes::from(entity_packets::position_sync(
+                two.id(),
+                [0., 64., z],
+                yaw,
+                0.,
+                true,
+            ))];
+            if rotated {
+                expected.push(Bytes::from(entity_packets::head_rotation(two.id(), yaw)));
+            }
+            assert_eq!(drain(&mut rx), expected);
+        }
+    }
+
+    #[test]
     fn movement_burst_does_not_fill_an_observers_queue() {
         let players = Players::new(2, 64.0, 159, Arc::new(EntityIds::default()));
         let (one, mut rx, closed) = connect(&players, 1, "One");
         let (two, mut rx2, _) = connect(&players, 2, "Two");
         one.activate().unwrap();
+        two.move_to(Position {
+            yaw: 90.,
+            ..Position::default()
+        })
+        .unwrap();
         two.activate().unwrap();
         players.tracking_tick().unwrap();
         drain(&mut rx);
@@ -1923,6 +2155,14 @@ mod tests {
         let players = Players::new(2, 16.0, 159, Arc::new(EntityIds::default()));
         let (one, mut rx, _) = connect(&players, 1, "One");
         let (two, mut rx2, _) = connect(&players, 2, "Two");
+        for player in [&one, &two] {
+            player
+                .move_to(Position {
+                    yaw: 90.,
+                    ..Position::default()
+                })
+                .unwrap();
+        }
         one.activate().unwrap();
         two.activate().unwrap();
         players.tracking_tick().unwrap();
@@ -2139,6 +2379,7 @@ mod tests {
         for index in 0..1000 {
             two.move_to(Position {
                 xyz: [2.0 + f64::from(index) / 1000.0, 64.0, 3.0],
+                yaw: 90.,
                 ..Position::default()
             })
             .unwrap();
@@ -2221,6 +2462,137 @@ mod tests {
     }
 
     #[test]
+    fn separated_groups_receive_local_motion_and_global_latency_including_self() {
+        let players = Players::new(160, 16., 159, Arc::new(EntityIds::default()));
+        let mut group: Vec<_> = (0..160)
+            .map(|i| {
+                let peer = connect(&players, 160 - i, &format!("P{i}"));
+                peer.0
+                    .move_to(Position {
+                        xyz: [64. * (i / 20) as f64 + 8.5, 64., 8.5],
+                        ..Default::default()
+                    })
+                    .unwrap();
+                peer.0.activate().unwrap();
+                peer
+            })
+            .collect();
+        players.tracking_tick().unwrap();
+        for (i, (peer, rx, _)) in group.iter_mut().enumerate() {
+            drain(rx);
+            peer.move_to(Position {
+                xyz: [64. * (i / 20) as f64 + 9.5, 64., 8.5],
+                ..Default::default()
+            })
+            .unwrap();
+            peer.latency(1000 + i as i32).unwrap();
+        }
+        players.tracking_tick().unwrap();
+        let ids: Vec<_> = group.iter().map(|p| p.0.id()).collect();
+        for (i, (_, rx, closed)) in group.iter_mut().enumerate() {
+            assert!(!*closed.borrow());
+            let batch = rx.try_recv().unwrap();
+            assert!(batch.shared.is_some());
+            let mut latency = BTreeMap::new();
+            let mut motion = Vec::new();
+            for packet in batch.wire_packets() {
+                let mut data = &packet[1..];
+                match packet[0] {
+                    71 => {
+                        assert_eq!(data[0], 0x10);
+                        data = &data[1..];
+                        let count = get_varint(&mut data).unwrap();
+                        assert!((1..=11).contains(&count));
+                        for _ in 0..count {
+                            let uuid = Uuid::from_slice(&data[..16]).unwrap();
+                            data = &data[16..];
+                            assert_eq!(latency.insert(uuid, get_varint(&mut data).unwrap()), None);
+                        }
+                        assert!(data.is_empty());
+                    }
+                    35 => motion.push(get_varint(&mut data).unwrap()),
+                    _ => panic!("unexpected tracking packet"),
+                }
+            }
+            assert_eq!(latency.len(), 160);
+            for j in 0..160 {
+                assert_eq!(latency[&Uuid::from_u128(160 - j)], 1000 + j as i32);
+            }
+            let expected: Vec<_> = (0..160)
+                .rev()
+                .filter(|&j| j / 20 == i / 20 && j != i)
+                .map(|j| ids[j])
+                .collect();
+            assert_eq!(motion, expected);
+        }
+        group[0]
+            .0
+            .move_to(Position {
+                xyz: [16., 64., 8.5],
+                ..Default::default()
+            })
+            .unwrap();
+        players.tracking_tick().unwrap();
+        assert_eq!(drain(&mut group[1].1)[0][0], 35);
+        assert!(group[20].1.is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual comparison of player replication workloads"]
+    fn measure_tracking_fanout() {
+        for (size, stride, moving) in [(1000, 0.0, 1), (1000, 192.0, 1000), (250, 0.0, 250)] {
+            let players = Players::new(size, 64.0, 159, Arc::new(EntityIds::default()));
+            let mut peers: Vec<_> = (0..size)
+                .map(|i| {
+                    let peer = connect(&players, i as u128 + 1, &format!("P{i}"));
+                    peer.0
+                        .move_to(Position {
+                            xyz: [i as f64 * stride, 64.0, 0.0],
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    peer.0.activate().unwrap();
+                    peer
+                })
+                .collect();
+            players.tracking_tick().unwrap();
+            for (_, rx, _) in &mut peers {
+                drop(rx.try_recv().unwrap());
+            }
+            let mut times = Vec::new();
+            for tick in 1..=35 {
+                for (i, (peer, _, _)) in peers.iter().take(moving).enumerate() {
+                    peer.move_to(Position {
+                        xyz: [i as f64 * stride, 64.0, f64::from(tick % 2)],
+                        ..Default::default()
+                    })
+                    .unwrap();
+                }
+                let start = std::time::Instant::now();
+                players.tracking_tick().unwrap();
+                if tick > 5 {
+                    times.push(start.elapsed());
+                }
+                for (i, (_, rx, closed)) in peers.iter_mut().enumerate() {
+                    assert!(!*closed.borrow());
+                    let len = rx.try_recv().map_or(0, |batch| batch.len());
+                    let expected = if stride > 64.0 {
+                        0
+                    } else {
+                        moving - usize::from(i < moving)
+                    };
+                    assert_eq!(len, expected, "peer {i}");
+                }
+            }
+            times.sort_unstable();
+            println!(
+                "players={size} stride={stride} moving={moving} p50={:?} p95={:?}",
+                times[14], times[28]
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "manual optimized-profile tracking resource measurement"]
     fn measure_sixty_four_player_tracking_resource_cost() {
         let players = Players::new(64, 64.0, 159, Arc::new(EntityIds::default()));
@@ -2248,6 +2620,7 @@ mod tests {
                             64.0,
                             (index / 8) as f64 * 4.0,
                         ],
+                        yaw: (tick % 2) as f32 * 90.,
                         ..Position::default()
                     })
                     .unwrap();
@@ -2548,6 +2921,104 @@ impl WorldPlayers {
     }
     pub fn broadcast(&self, packet: Bytes) -> Result<(), PlayerError> {
         self.players.broadcast_in(self.dimension, packet)
+    }
+    /// A world worker may finish after a viewer has moved to another world.
+    /// Check membership at enqueue time under the same lock as travel.
+    pub fn dispatch_batches<B: Into<PacketBatch>>(
+        &self,
+        batches: Vec<(Uuid, i32, B)>,
+    ) -> Result<(), PlayerError> {
+        self.players
+            .dispatch_batches_in(Some(self.dimension), batches)
+    }
+    pub(crate) fn view_distance(&self) -> i32 {
+        (self.players.radius / 16.0).ceil() as i32
+    }
+
+    pub(crate) fn living_count(&self) -> Result<usize, PlayerError> {
+        let inner = self
+            .players
+            .inner
+            .lock()
+            .map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner
+            .values()
+            .filter(|p| p.active && p.dimension == self.dimension && p.health > 0.0)
+            .count())
+    }
+
+    /// Simulation follows current positions independently of client chunk delivery.
+    pub(crate) fn simulation_centers(&self) -> Result<Vec<(i32, i32)>, PlayerError> {
+        let inner = self
+            .players
+            .inner
+            .lock()
+            .map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner
+            .values()
+            .filter(|p| p.active && p.dimension == self.dimension)
+            .map(|p| crate::world_view::center(p.position.xyz[0], p.position.xyz[2]))
+            .collect())
+    }
+
+    pub(crate) fn chunk_centers(&self) -> Result<Vec<(i32, i32)>, PlayerError> {
+        let inner = self
+            .players
+            .inner
+            .lock()
+            .map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner
+            .values()
+            .filter(|p| p.active && p.dimension == self.dimension)
+            .map(|p| p.chunk_center)
+            .collect())
+    }
+
+    pub(crate) fn send_chunk_updates(
+        &self,
+        updates: &[crate::edit_packets::ChunkUpdate],
+    ) -> Result<(), PlayerError> {
+        let Some(&((x, z), _)) = updates.first() else {
+            return Ok(());
+        };
+        // Skip the complete batch outside the edited area. A fill may contain
+        // hundreds of section packets, with multiple packets per column.
+        let mut min = (x, z);
+        let mut max = (x, z);
+        for &((x, z), _) in &updates[1..] {
+            min = (min.0.min(x), min.1.min(z));
+            max = (max.0.max(x), max.1.max(z));
+        }
+        let radius = self.view_distance();
+        let x_range = min.0.saturating_sub(radius)..=max.0.saturating_add(radius);
+        let z_range = min.1.saturating_sub(radius)..=max.1.saturating_add(radius);
+        let inner = self
+            .players
+            .inner
+            .lock()
+            .map_err(|_| PlayerError::Unavailable)?;
+        for player in inner
+            .values()
+            .filter(|p| p.active && p.dimension == self.dimension)
+        {
+            let (cx, cz) = player.chunk_center;
+            if !x_range.contains(&cx) || !z_range.contains(&cz) {
+                continue;
+            }
+            if updates.len() == 1 {
+                enqueue(player, vec![updates[0].1.clone()]);
+                continue;
+            }
+            let packets: Vec<_> = updates
+                .iter()
+                .filter(|((x, z), _)| cx.abs_diff(*x).max(cz.abs_diff(*z)) <= radius as u32)
+                .map(|(_, packet)| packet.clone())
+                .collect();
+            if !packets.is_empty() {
+                enqueue(player, packets);
+            }
+        }
+        Ok(())
     }
     pub(crate) fn blast_targets(&self, center: [f64; 3]) -> Result<Vec<(Uuid, i32)>, PlayerError> {
         self.players.blast_targets_in(self.dimension, center)

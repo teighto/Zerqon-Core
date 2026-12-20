@@ -54,6 +54,27 @@ class DataPreparationTests(unittest.TestCase):
             defaults.write_text('{"components":{"minecraft:max_stack_size":64,"minecraft:max_damage":1}}', encoding="utf-8")
             self.assertIsNone(prepare.reusable_report_paths(root, marker))
 
+    def test_anvil_defaults_require_matching_component_registry_entries(self):
+        cases = {
+            "minecraft:lore": ["Клинок"],
+            "minecraft:enchantments": {"minecraft:sharpness": 2},
+            "minecraft:stored_enchantments": {"minecraft:unbreaking": 3},
+            "minecraft:custom_data": {"example": 1},
+        }
+        for key, default in cases.items():
+            with self.subTest(component=key), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                marker = json.loads(self.legacy_cache(root))
+                reports = root / "generated/reports"
+                item = reports / "minecraft/components/item/stone.json"
+                item.write_text(json.dumps({"components": {key: default}}), encoding="utf-8")
+                self.assertIsNone(prepare.reusable_report_paths(root, marker))
+                registry = reports / "registries.json"
+                data = json.loads(registry.read_bytes())
+                data["minecraft:data_component_type"]["entries"][key] = {"protocol_id": 1}
+                registry.write_text(json.dumps(data), encoding="utf-8")
+                self.assertIsNotNone(prepare.reusable_report_paths(root, marker))
+
     def test_invalid_registry_ids_and_supported_defaults_are_not_reused(self):
         cases = [
             ("minecraft:item", "minecraft:stone", {"protocol_id": True}),

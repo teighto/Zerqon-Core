@@ -200,6 +200,11 @@ impl ItemEdit {
                     MenuKind::Crafting {
                         position: *position,
                     }
+                } else if menus::anvil_block(block.key()) {
+                    MenuKind::Anvil {
+                        position: *position,
+                        block: block.key().into(),
+                    }
                 } else if menus::container_block(block.key()) {
                     let positions = storage_positions(*position, block, &chunks, rules)?;
                     MenuKind::Storage {
@@ -253,8 +258,19 @@ impl ItemEdit {
                 id,
                 body,
                 can_interact,
+                anvil,
             } => {
-                if !closed {
+                if let Some(change) = anvil
+                    && !closed
+                {
+                    new_stacks.extend(inventory.apply_anvil_change(&mut next, change)?);
+                    // A preview or rename changes only the transient menu. Do
+                    // not flush a player record on every keystroke.
+                    if *id == 49 {
+                        let revision = player.current().revision;
+                        return Ok(player.prepare_after(next)?.publish(revision).enqueue()?);
+                    }
+                } else if !closed {
                     let before = if *id == 18
                         && let Some(menu) = &mut next.menu
                         && menu.cooking_kind().is_some()
@@ -348,6 +364,7 @@ impl ItemEdit {
         }
         let mut changed = BTreeMap::new();
         let mut block_updates = Vec::new();
+        let mut lighting = crate::runtime::relight::Changes::default();
         if let Some(menu) = &next.menu
             && let MenuKind::Storage { positions, block } = &menu.kind
         {
@@ -386,12 +403,9 @@ impl ItemEdit {
                         )?;
                         chunk.set_block(x, position[1], z, replacement.0)?;
                         if old != replacement.0 {
-                            block_updates.push(super::block_update(
-                                position[0],
-                                position[1],
-                                position[2],
-                                replacement.0,
-                            ));
+                            lighting.record(world.dimension, *position, old, replacement.0);
+                            block_updates
+                                .push(crate::edit_packets::block_change(*position, replacement.0));
                         }
                     }
                 }
@@ -494,9 +508,8 @@ impl ItemEdit {
                 self.bed_danger && !creative,
             )?;
         }
-        for update in block_updates {
-            world.players.broadcast(update.into())?;
-        }
+        world.players.send_chunk_updates(&block_updates)?;
+        world.light_queue.submit(lighting, &world.players)?;
         if let ItemAction::SetGameMode(mode) = self.action {
             world
                 .players
@@ -511,9 +524,11 @@ impl ItemEdit {
                 if let Some(block_type) = world.data.block_type(block) {
                     let count = inventory.storage_viewers(position)?
                         + usize::from(after.iter().any(|(p, _)| *p == position));
-                    world
-                        .players
-                        .broadcast(menus::block_event(position, block_type, count).into())?;
+                    let column = (position[0].div_euclid(16), position[2].div_euclid(16));
+                    world.players.send_chunk_updates(&[(
+                        column,
+                        menus::block_event(position, block_type, count).into(),
+                    )])?;
                 }
             }
         }

@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import io.github.teighto.zerqon.api.Event;
+import io.github.teighto.zerqon.api.AnvilListener;
 import io.github.teighto.zerqon.api.Plugin;
 import java.io.BufferedInputStream;
 import java.io.IOException;
@@ -23,6 +24,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
 
@@ -91,6 +93,7 @@ public final class PluginHost implements AutoCloseable {
                     nativeTransport.context(decoded, request);
                     yield dispatch(target, decoded);
                 }
+                case "anvil" -> reviewAnvil(request);
                 case "list" -> {
                     Wire.fields(request, "id", "op");
                     JsonArray list = new JsonArray();
@@ -194,6 +197,40 @@ public final class PluginHost implements AutoCloseable {
         } finally {
             thread.setContextClassLoader(previous);
         }
+    }
+
+    private JsonArray reviewAnvil(JsonObject request) {
+        Wire.fields(request, "id", "op", "uuid", "item", "cost", "creative", "take", "enchantments");
+        UUID player = UUID.fromString(Wire.string(request, "uuid", 36));
+        String item = Wire.string(request, "item", 256);
+        boolean creative = Wire.bool(request, "creative");
+        boolean take = Wire.bool(request, "take");
+        int count = Wire.signedInteger(request, "enchantments", 0, 65536);
+        long cost = Wire.integer(request, "cost", 1, 0xffff_ffffL);
+        JsonArray results = new JsonArray();
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        for (LoadedPlugin plugin : plugins.values()) {
+            if (!plugin.enabled() || !(plugin.instance instanceof AnvilListener listener)) continue;
+            try {
+                thread.setContextClassLoader(plugin.loader);
+                long decision = listener.reviewAnvil(new AnvilListener.Offer(player, item, count, cost, creative, take));
+                if (decision < 0 || decision > 0xffff_ffffL || (take && decision != cost)) decision = 0;
+                JsonObject result = result(plugin.name, true, new JsonArray(), null);
+                result.addProperty("anvil_cost", decision);
+                results.add(result);
+                if (decision == 0) break;
+                cost = decision;
+            } catch (Exception | LinkageError | AssertionError error) {
+                if (error instanceof InterruptedException) thread.interrupt();
+                // Keep the listener registered. Silently skipping it on retry could bypass a veto.
+                results.add(result(plugin.name, true, new JsonArray(), Wire.error(error)));
+                break;
+            } finally {
+                thread.setContextClassLoader(previous);
+            }
+        }
+        return results;
     }
 
     private JsonArray dispatch(String target, Event event) {

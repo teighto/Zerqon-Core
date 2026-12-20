@@ -67,10 +67,36 @@ def allowlist(version, platform, paper_files):
     for name in paper_files:
         path = "libraries/paper/" + name
         files[path] = path
-    files["docs/GAMEPLAY.md"] = "docs/GAMEPLAY.md"
     if platform == "windows-x86_64":
         files["START.cmd"] = "scripts/start-server.cmd"
-    for path in ("README.md", "LICENSE", "docs/CONFIGURATION.md", "docs/RUST_PLUGINS.md", "docs/JAVA_PLUGINS.md", "docs/JAVA_COMPATIBILITY.md", "docs/PROFILING.md", "docs/WORLD_IMPORT.md", "docs/WORLD_STORAGE.md", "crates/zerqon-profiler/NOTICE.md", "tools/paper-bridge/dependencies.lock.json", "tools/paper-bridge/licenses.lock.json", "docs/ROADMAP.md", "docs/images/architecture.png", "docs/images/architecture.svg", "docs/images/performance.png", "docs/images/performance.svg", "docs/images/plugins.png", "docs/images/plugins.svg", "docs/benchmarks/ordinary-chunks.json", "scripts/prepare-data.py"):
+    for path in (
+        "AUDIT.md", "BUG_TRACKER.md", "CHANGELOG.md", "COMPATIBILITY.md",
+        "IMPLEMENTATION_STATUS.md", "PERFORMANCE.md", "ROADMAP.md", "TEST_REPORT.md",
+        "docs/PLUGIN_PROBES.md", "docs/benchmarks/entity-navigation.md", "docs/benchmarks/player-load.md",
+        "docs/benchmarks/crowd-final.json",
+        "docs/benchmarks/spread-initial.json", "docs/benchmarks/spread-initial-verification.json",
+        "docs/benchmarks/spread-final.json", "docs/benchmarks/spread-final-verification.json",
+        "docs/CONSOLE.md", "docs/INSTALL_SIZE.md", "docs/PROTOCOL.md", "docs/benchmarks/world-generation.md",
+        "docs/PUBLIC_BETA.md", "docs/PROXY_PROTOCOL.md",
+        "scripts/load-test.py", "scripts/test-public-beta.py", "scripts/test-proxy-protocol.py",
+        "docs/benchmarks/world-generation.json", "docs/benchmarks/v8-admission.json",
+        "docs/benchmarks/v8-roster5000.json", "docs/benchmarks/v8-roster5000-verification.json",
+        "docs/benchmarks/v8-indexed5000.json", "docs/benchmarks/v8-indexed5000-verification.json",
+        "docs/benchmarks/v8-ship5000.json", "docs/benchmarks/v8-ship5000-verification.json",
+        "docs/benchmarks/view-8.md", "docs/benchmarks/v8-tuned40.json",
+        "docs/benchmarks/v8-tuned40-verification.json", "scripts/installation-size.py",
+        "tools/paper-bridge/README.md", "tools/paper-bridge/tests/releases.lock.json",
+        "README.md", "LICENSE", "docs/CONFIGURATION.md", "docs/GAMEPLAY.md", "docs/ANVIL.md",
+        "docs/RUST_PLUGINS.md", "docs/JAVA_PLUGINS.md", "docs/JAVA_COMPATIBILITY.md",
+        "docs/PROFILING.md", "docs/WORLD_IMPORT.md", "docs/WORLD_STORAGE.md", "docs/ROADMAP.md",
+        "crates/zerqon-profiler/NOTICE.md", "tools/paper-bridge/dependencies.lock.json",
+        "tools/paper-bridge/licenses.lock.json", "docs/images/architecture.png", "docs/images/architecture.svg",
+        "docs/images/performance.png", "docs/images/performance.svg", "docs/images/plugins.png",
+        "docs/images/plugins.svg", "docs/benchmarks/ordinary-chunks.json", "scripts/prepare-data.py",
+        "docs/PROTOCOL_774.md", "scripts/protocol-774.py", "scripts/test-protocol-774.cjs",
+        "scripts/load-protocol-774.cjs",
+        "scripts/test-client.py", "tools/registry-data/NetworkRegistries.java", "tools/registry-data/LoginOrder.java",
+    ):
         files[path] = path
     return files
 
@@ -143,7 +169,9 @@ def archive_entry(archive, name, data, executable=False):
     archive.writestr(info, data)
 
 
-def package(root: Path, output: Path, platform: str, notices: Path) -> Path:
+def package(root: Path, output: Path, platform: str, notices: Path, *, channel="development") -> Path:
+    if channel not in ("development", "beta"):
+        raise ValueError("unrecognized release channel")
     root = root.resolve()
     version = release_version(root)
     paper_files = paper_dependencies(root)
@@ -157,7 +185,7 @@ def package(root: Path, output: Path, platform: str, notices: Path) -> Path:
     status = subprocess.run(["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True)
     dirty = bool(status.stdout.strip()) if status.returncode == 0 else None
     build_info = {
-        "project": "Zerqon", "version": version, "release_channel": "development", "minecraft": "26.3",
+        "project": "Zerqon", "version": version, "release_channel": channel, "minecraft": "26.3",
         "protocol": 777, "platform": platform, "author": "teighto", "git_commit": commit, "source_dirty": dirty,
         "source": "https://github.com/teighto/Zerqon-Core",
         "source_at_commit": f"https://github.com/teighto/Zerqon-Core/tree/{commit}" if commit and not dirty else None,
@@ -251,6 +279,8 @@ def verify_distribution(archive_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog="Linux release builds require musl-gcc (musl-tools) and rustup target add x86_64-unknown-linux-musl. Ordinary cargo run --release continues to use the host target.")
     parser.add_argument("--skip-build", action="store_true", help="Package already built and verified artifacts")
+    parser.add_argument("--channel", choices=("development", "beta"), default="development",
+                        help="Channel written to BUILD-INFO.json")
     parser.add_argument("--output", type=Path, default=ROOT / "dist/releases")
     parser.add_argument("--platform", choices=("windows-x86_64", "linux-x86_64"))
     parser.add_argument("--check-linux-binary", type=Path, help="Check a standalone Linux ELF artifact and exit without packaging")
@@ -269,7 +299,7 @@ def main():
     notices = ROOT / "target/release-notices/THIRD-PARTY-NOTICES.txt"
     run(sys.executable, ROOT / "scripts/collect-licenses.py", "--output", notices)
     run(sys.executable, ROOT / "scripts/collect-paper-licenses.py")
-    archive = package(ROOT, args.output.resolve(), current_platform, notices)
+    archive = package(ROOT, args.output.resolve(), current_platform, notices, channel=args.channel)
     verify_distribution(archive)
     print(f"Packaged {archive}")
 

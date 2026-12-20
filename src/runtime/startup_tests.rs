@@ -862,6 +862,7 @@ async fn paired_barrier_state_with_timeout(
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
+            paper_1_21_11_preview: false,
         },
         query_runtime,
         lifecycle,

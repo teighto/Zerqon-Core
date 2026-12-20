@@ -54,6 +54,7 @@ async fn java_quit_context_failure_still_delivers_the_rust_quit_event() {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
+            paper_1_21_11_preview: false,
         },
         state.queries.clone(),
     )
@@ -142,6 +143,150 @@ async fn rust_actions(state: &State, plugin: &str, event: &Event) -> Vec<Action>
 
 async fn state() -> (tempfile::TempDir, Arc<State>) {
     state_in(tempfile::tempdir().unwrap()).await
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn waiting_for_wire_quota_does_not_turn_a_hit_into_a_four_mib_rebuild() {
+    use std::{future::Future, task::Poll};
+    let (_directory, state) = state().await;
+    let world = state.world.as_ref().unwrap();
+    let parent = state.lifecycle.token();
+    let transfer = |fence| {
+        world.prepare_transfer(
+            0,
+            0,
+            &parent,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            fence,
+            Some(256),
+        )
+    };
+    let cached = transfer(ChunkSnapshotFence::default()).await.unwrap();
+    let frame = cached.bytes.clone();
+    drop(cached);
+    let mut budget = world
+        .packet_output
+        .clone()
+        .acquire_many_owned(32 * 1024 * 1024)
+        .await
+        .unwrap();
+    let fence = ChunkSnapshotFence::default();
+    let mut waiting = Box::pin(transfer(fence.clone()));
+    std::future::poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(!fence.started());
+    drop(budget.split(frame.len()).unwrap());
+    let result = tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("a cached transfer needs only its wire bytes")
+        .unwrap();
+    assert!(fence.started());
+    assert_eq!(frame.as_ptr(), result.bytes.as_ptr());
+    drop((result, budget));
+    assert_eq!(world.packet_output.available_permits(), 32 * 1024 * 1024);
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn cached_wire_chunks_follow_neighbor_light_and_exact_compression_threshold() {
+    let (_directory, state) = state().await;
+    let world = state.world.as_ref().unwrap();
+    let parent = state.lifecycle.token();
+    let transfer = |threshold| {
+        world.prepare_transfer(
+            0,
+            0,
+            &parent,
+            tokio::time::Instant::now() + Duration::from_secs(8),
+            ChunkSnapshotFence::default(),
+            Some(threshold),
+        )
+    };
+    let first = transfer(256).await.unwrap();
+    assert!(first.framed);
+    let repeated = transfer(256).await.unwrap();
+    assert_eq!(first.bytes.as_ptr(), repeated.bytes.as_ptr());
+    assert_eq!(
+        zerqon_protocol::codec::read_frame(&mut repeated.bytes(), 2_097_151, Some(256))
+            .await
+            .unwrap(),
+        world.packet(0, 0).await.unwrap()
+    );
+    let different = transfer(2_097_151).await.unwrap();
+    assert_ne!(different.bytes, first.bytes);
+    let torch = state
+        .blocks
+        .as_ref()
+        .unwrap()
+        .resolve("minecraft:torch", &Default::default())
+        .unwrap()
+        .0;
+    world.set_block(-1, 79, 8, torch).await.unwrap();
+    let lit = transfer(2_097_151).await.unwrap();
+    assert_ne!(lit.bytes, different.bytes);
+    assert_eq!(
+        zerqon_protocol::codec::read_frame(&mut lit.bytes(), 2_097_151, Some(2_097_151))
+            .await
+            .unwrap(),
+        world.packet(0, 0).await.unwrap()
+    );
+    world
+        .set_block(-1, 79, 8, world.data.flat.air)
+        .await
+        .unwrap();
+    let cleared = transfer(256).await.unwrap();
+    assert_eq!(cleared.bytes, first.bytes);
+    world
+        .set_block(1, 70, 1, world.data.flat.stone)
+        .await
+        .unwrap();
+    let center = transfer(256).await.unwrap();
+    assert_ne!(center.bytes, first.bytes);
+    drop((first, repeated, different, lit, cleared, center));
+    assert_eq!(world.packet_output.available_permits(), 32 * 1024 * 1024);
+    assert!(state.lifecycle.pending().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn evicted_player_column_is_reloaded_without_treating_water_as_air() {
+    let (_directory, state) = state().await;
+    let world = state.world.as_ref().unwrap();
+    let blocks = state.blocks.as_ref().unwrap();
+    let water = blocks
+        .resolve("minecraft:water", &Default::default())
+        .unwrap()
+        .0;
+    world.set_block(0, 65, 0, water).await.unwrap();
+    *world.cache.lock().unwrap() = ChunkCache::new(1).unwrap();
+    world.chunk(1, 1).await.unwrap();
+    let target = crate::players::EnvironmentTarget {
+        uuid: Uuid::from_u128(77),
+        id: 1,
+        xyz: [0.5, 64., 0.5],
+        dimension: Dimension::Overworld,
+        survival: true,
+    };
+    assert!(world.environment_view(&[target], 1).unwrap().is_empty());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while world.environment_loading.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let view = world.environment_view(&[target], 2).unwrap();
+    assert_eq!(view.len(), 1);
+    assert!(state.tick_report().contains("overworld cache 1 chunks "));
+    {
+        let _busy = world.cache.lock().unwrap();
+        assert!(state.tick_report().contains("overworld cache busy"));
+    }
+    assert!(crate::environment::sample(&view, blocks, target.xyz, -64).eyes_in_water);
 }
 
 async fn state_in(directory: tempfile::TempDir) -> (tempfile::TempDir, Arc<State>) {

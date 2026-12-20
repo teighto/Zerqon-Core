@@ -278,17 +278,12 @@ impl State {
         let reply = match (action.as_str(), args.get(1)) {
             ("on" | "off", None) => {
                 let enabled = action == "on";
-                self.access
-                    .lock()
-                    .map_err(|_| "access lists poisoned")?
-                    .set_whitelist_enabled(enabled);
-                let path = self
-                    .access
-                    .lock()
-                    .map_err(|_| "access lists poisoned")?
-                    .directory()
-                    .join("server.properties");
+                // Serialize concurrent toggles through publication, then release
+                // this guard before enforcing the whitelist on connected players.
+                let mut access = self.access.lock().map_err(|_| "access lists poisoned")?;
+                let path = access.directory().join("server.properties");
                 crate::config::set_property(&path, "white-list", &enabled.to_string())?;
+                access.set_whitelist_enabled(enabled);
                 format!("Whitelist is now {}", if enabled { "on" } else { "off" })
             }
             ("list", None) => {
@@ -548,7 +543,67 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::coordinate;
+    use super::{CommandSource, State, coordinate};
+
+    #[tokio::test]
+    async fn failed_whitelist_toggle_preserves_login_policy_and_success_survives_reload() {
+        use crate::config::{Properties, Settings, initialize};
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        initialize(root.path()).unwrap();
+        let path = root.path().join("server.properties");
+        let backup = root.path().join("previous.properties");
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let state = State::new(
+            root.path(),
+            Properties::load(&path).unwrap(),
+            Settings {
+                java_plugins: false,
+                update_check: false,
+                ..Settings::default()
+            },
+            true,
+            shutdown,
+            None,
+        )
+        .await
+        .unwrap();
+        let user = uuid::Uuid::from_u128(42);
+        for (command, enabled) in [("whitelist on", true), ("whitelist off", false)] {
+            fs::rename(&path, &backup).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(
+                state
+                    .command(CommandSource::Console, command)
+                    .await
+                    .is_err()
+            );
+            {
+                let access = state.access.lock().unwrap();
+                assert_eq!(access.whitelist_enabled(), !enabled);
+                assert_eq!(access.check(user, None, false).is_ok(), enabled);
+            }
+            fs::remove_dir(&path).unwrap();
+            fs::rename(&backup, &path).unwrap();
+            assert_eq!(Properties::load(&path).unwrap().white_list, !enabled);
+            state
+                .command(CommandSource::Console, command)
+                .await
+                .unwrap();
+            state
+                .command(CommandSource::Console, "whitelist reload")
+                .await
+                .unwrap();
+            let persisted = Properties::load(&path).unwrap();
+            assert!(persisted.online_mode);
+            assert_eq!(persisted.white_list, enabled);
+            let access = state.access.lock().unwrap();
+            assert_eq!(access.whitelist_enabled(), enabled);
+            assert_eq!(access.check(user, None, false).is_ok(), !enabled);
+            assert!(access.check(user, None, true).is_ok());
+        }
+    }
 
     #[test]
     fn relative_coordinates_follow_vanilla_tilde_syntax() {

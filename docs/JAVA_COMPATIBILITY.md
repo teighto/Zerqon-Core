@@ -1,5 +1,7 @@
 # Java plugins and spark
 
+[Проверка PlaceholderAPI 2.12.3 и условия запуска](PLUGIN_PROBES.md). Для проверенного JAR с декларацией 1.13 требуется явная запись SHA-512 и включённый предварительный режим. Установленный плагин может исполнять произвольный код с правами текущего пользователя.
+
 ## English
 
 Zerqon runs Java plugins with Java 25. Put their JAR files in `plugins/java-plugins/`. Rust plugins go in `plugins/rust-plugins/`. The server itself runs as `zerqon` or `zerqon.exe`.

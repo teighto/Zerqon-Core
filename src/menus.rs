@@ -9,6 +9,10 @@ use zerqon_inventory::{ItemCatalog, MenuLayout, MenuViewState, Slot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuKind {
+    Anvil {
+        position: [i32; 3],
+        block: String,
+    },
     Crafting {
         position: [i32; 3],
     },
@@ -27,16 +31,23 @@ pub struct OpenMenu {
     pub cooking: Option<zerqon_inventory::CookingProgress>,
     pub menu_type: i32,
     pub title: String,
+    // Transient only. The first two persisted player-owned table slots hold
+    // the inputs. A preview is never part of a save or a block entity.
+    pub rename: Option<String>,
+    pub offer: Option<zerqon_inventory::AnvilOffer>,
+    pub offer_host: Option<u64>,
 }
 impl OpenMenu {
     pub fn positions(&self) -> Vec<[i32; 3]> {
         match &self.kind {
-            MenuKind::Crafting { position } => vec![*position],
+            MenuKind::Crafting { position } | MenuKind::Anvil { position, .. } => vec![*position],
             MenuKind::Storage { positions, .. } => positions.clone(),
         }
     }
     pub fn layout(&self) -> MenuLayout {
-        if self.cooking_kind().is_some() {
+        if matches!(self.kind, MenuKind::Anvil { .. }) {
+            MenuLayout::Anvil
+        } else if self.cooking_kind().is_some() {
             MenuLayout::Cooking
         } else if matches!(self.kind, MenuKind::Crafting { .. }) {
             MenuLayout::Crafting
@@ -52,6 +63,7 @@ impl OpenMenu {
     }
     pub fn new(id: i32, kind: MenuKind, contents: Vec<Slot>, data: &GameData) -> Result<Self> {
         let (key, title) = match &kind {
+            MenuKind::Anvil { .. } => ("minecraft:anvil", "Repair & Name"),
             MenuKind::Crafting { .. } => ("minecraft:crafting", "Crafting"),
             MenuKind::Storage { positions, block } => {
                 if let Some(kind) = zerqon_inventory::CookingKind::from_block(block) {
@@ -86,8 +98,18 @@ impl OpenMenu {
                 .menu_type(key)
                 .ok_or("Menu registry entry unavailable")?,
             title: title.into(),
+            rename: None,
+            offer: None,
+            offer_host: None,
         })
     }
+}
+
+pub fn anvil_block(key: &str) -> bool {
+    matches!(
+        key,
+        "minecraft:anvil" | "minecraft:chipped_anvil" | "minecraft:damaged_anvil"
+    )
 }
 
 pub fn container_block(key: &str) -> bool {
@@ -226,18 +248,19 @@ pub fn property_packet(id: i32, index: i16, value: i16) -> Vec<u8> {
     out.extend_from_slice(&value.to_be_bytes());
     out
 }
-pub fn experience_packet(total: u32) -> Vec<u8> {
-    let cost = |value: u64| {
-        let level = value as i64;
-        (if level <= 16 {
-            level * level + 6 * level
-        } else if level <= 31 {
-            (5 * level * level - 81 * level + 720) / 2
-        } else {
-            (9 * level * level - 325 * level + 4440) / 2
-        }) as u64
-    };
-    let (mut low, mut high) = (0u64, 100_000u64);
+fn cost(level: u32) -> u64 {
+    let level = i64::from(level);
+    (if level <= 16 {
+        level * level + 6 * level
+    } else if level <= 31 {
+        (5 * level * level - 81 * level + 720) / 2
+    } else {
+        (9 * level * level - 325 * level + 4440) / 2
+    }) as u64
+}
+
+pub fn experience_level(total: u32) -> u32 {
+    let (mut low, mut high) = (0u32, 100_000u32);
     while low + 1 < high {
         let middle = (low + high) / 2;
         if cost(middle) <= u64::from(total) {
@@ -246,12 +269,62 @@ pub fn experience_packet(total: u32) -> Vec<u8> {
             high = middle;
         }
     }
+    low
+}
+
+/// Persist whole points, keeping the fraction of a level (rounded down).
+pub fn spend_levels(total: u32, amount: u32) -> Option<u32> {
+    let level = experience_level(total);
+    let next = level.checked_sub(amount)?;
+    at_level(total, next)
+}
+
+pub fn at_level(total: u32, next: u32) -> Option<u32> {
+    if next > experience_level(i32::MAX as u32) {
+        return None;
+    }
+    let level = experience_level(total);
+    let partial = u64::from(total) - cost(level);
+    let scaled = partial * (cost(next + 1) - cost(next)) / (cost(level + 1) - cost(level));
+    u32::try_from(cost(next) + scaled)
+        .ok()
+        .filter(|n| *n <= i32::MAX as u32)
+}
+
+pub fn experience_packet(total: u32) -> Vec<u8> {
+    let low = experience_level(total);
     let progress = (u64::from(total) - cost(low)) as f32 / (cost(low + 1) - cost(low)) as f32;
     let mut out = vec![105];
     out.extend_from_slice(&progress.to_be_bytes());
     zerqon_protocol::codec::put_varint(low as i32, &mut out);
     zerqon_protocol::codec::put_varint(total as i32, &mut out);
     out
+}
+
+#[test]
+fn anvil_level_debit_matches_xp_boundaries_without_rounding_up() {
+    for (level, points) in [
+        (0, 0),
+        (1, 7),
+        (16, 352),
+        (17, 394),
+        (31, 1507),
+        (32, 1628),
+        (50, 5345),
+    ] {
+        assert_eq!(experience_level(points), level);
+        assert_eq!(spend_levels(points, level), Some(0));
+        assert_eq!(spend_levels(points, level + 1), None);
+        assert_eq!(at_level(0, level), Some(points));
+    }
+    for points in (0..100_000).chain([i32::MAX as u32]) {
+        let level = experience_level(points);
+        assert_eq!(spend_levels(points, 0), Some(points));
+        let debit = level / 2;
+        let after = spend_levels(points, debit).unwrap();
+        assert_eq!(experience_level(after), level - debit);
+    }
+    assert_eq!(at_level(0, u32::MAX), None);
 }
 
 pub fn advance_cooking(
@@ -391,7 +464,7 @@ pub fn valid_blocks(
 ) -> bool {
     let expected = match &menu.kind {
         MenuKind::Crafting { .. } => "minecraft:crafting_table",
-        MenuKind::Storage { block, .. } => block,
+        MenuKind::Storage { block, .. } | MenuKind::Anvil { block, .. } => block,
     };
     menu.positions().iter().all(|position| {
         chunks

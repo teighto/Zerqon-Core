@@ -6,6 +6,9 @@ Mojang's development data generator; the Rust server runtime is independent of i
 Horizon currently targets the same Java Edition protocol. A protocol match is
 necessary but does not prove complete client compatibility.
 
+For a Java 1.21.11 client (protocol 774), see the [loopback adapter and end-to-end
+test](PROTOCOL_774.md). The backend still uses protocol 777 and its own world data.
+
 ## Reproducible local data
 
 ```sh
@@ -51,6 +54,10 @@ from block-state IDs. `tags-sync.json` contains
 `{"registries":[{"name":"minecraft:block","tags":[{"name":"minecraft:logs","ids":[1]}]}]}`;
 the IDs in this illustration are placeholders.
 
+## Optional TCP proxy header
+
+With `proxy_protocol = true`, the server reads one [PROXY v1/v2 header](PROXY_PROTOCOL.md) from an explicitly trusted TCP peer before parsing any Minecraft frame. Status and login use the same policy. Standard session authentication remains enabled when `online-mode=true`.
+
 ## Framing and state changes
 
 Integers and floats of fixed width use big endian. VarInt is signed 32-bit,
@@ -86,8 +93,9 @@ stream using AES-128-CFB8 after the key response, with the shared secret as IV.
 RegistryData: registry identifier, entry count, then identifier plus bool
 `has_data` and optional unnamed network NBT for each entry. When the client
 confirmed the vanilla core pack, its built-in entries can omit NBT and use the
-client's own data. Sending raw JSON converted to NBT when the client does not
-know the pack requires validation against each registry's network codec.
+client's own data. If the reply omits that pack, Zerqon needs a prepared
+`registries-network.json` with typed network NBT. Both paths append custom
+enchantments with full data. An absent reply is a protocol error.
 Tags are a registry-count followed by registry identifier, tag-count, then tag
 identifier, member-count and member VarInts. Nested tag references must be
 expanded before transmission.
@@ -105,6 +113,7 @@ IDs below are decimal and were checked against the generated 26.3 packet report.
 | Server to client | 99 | Default spawn position |
 | Server to client | 12, 11 | Chunk batch start, finished |
 | Server to client | 46 | Level chunk with light |
+| Server to client | 49 | Light update |
 | Server to client | 39 | Game event |
 | Server to client | 45 | Keep alive (i64) |
 | Server to client | 124 | System chat (network NBT component, overlay bool) |
@@ -156,6 +165,25 @@ block arrays. A bitset uses a VarInt byte count and little-endian packed bits,
 with trailing zero bytes omitted (`BitSet.toByteArray`). Light arrays use a
 VarInt array count; each element has byte length 2048 and 2048 packed nibble bytes.
 The light section range includes one section below and above the world.
+
+Light updates carry chunk X and Z as signed VarInts followed by the same four
+bitsets and two lists of arrays. A section present in an empty mask clears that
+layer. A section absent from both masks keeps its previous data. A torch edit
+can affect adjacent chunks and multiple vertical sections. A change to a
+block's opacity or face coverage can also affect the entire sky column below.
+
+The world queues light changes after committing the block edits. Repeated
+changes merge per chunk. A world worker takes up to eight columns per batch,
+shares immutable neighboring chunks within that batch and checks for newer
+edits before publication. Newly delivered chunks rebuild both layers from
+blocks, including after a restart. No separate persistent light cache is needed.
+
+Run `python scripts/test-light-updates.py` after `cargo build` with prepared
+26.3 data to test compressed TCP delivery and a full restart in a temporary
+flat world. The test checks a torch across two chunks, removal, a roof, a
+stone slab and glass. It measures the server's packets independently of
+client shaders. `python scripts/test-vanilla-codec.py` also validates an
+update containing both nonempty sections and clear masks with the Java codec.
 
 ## Sources and limits
 

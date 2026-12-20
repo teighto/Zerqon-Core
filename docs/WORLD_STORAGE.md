@@ -1,6 +1,6 @@
 # World storage
 
-Zerqon stores current chunks and player inventories in `world/chunks.redb`. Each player record includes the owned inventory, cursor, selected slot and game mode. Crafting output is recalculated from the grid. The chunk payload uses Zerqon's palette format and CRC checks.
+Zerqon stores current chunks and player inventories in `worlds/world/chunks.redb` by default. Each player record includes the owned inventory, cursor, selected slot and game mode. Crafting output is recalculated from the grid. The chunk payload uses Zerqon's palette format and CRC checks.
 
 The Nether and the End live in separate tables of the same `chunks.redb`, so one edit can change a chunk, a player and a dropped item together in any dimension. `worlds/<level-name>_nether` and `worlds/<level-name>_the_end` hold their lock file, clock and `portals.json`, the list of known nether portals used to link travel back to existing portals. Back up all three folders together. A player's dimension is saved with their position.
 
@@ -12,7 +12,9 @@ An interrupted upgrade resumes only when the database, guard and metadata identi
 
 Old `playerdata/UUID.zinv` files are imported when that player first connects. The player row and its permanent creation marker are committed together. The original file remains unchanged. Once a player has a database row, the server uses it even if an old file has since changed. A missing or corrupt active row never triggers a fresh import of an older inventory. New players need no `.zinv` file.
 
-The database uses immediate durability and two-phase commit, with a 16 MiB page-cache budget. This budget is separate from the chunk cache and does not cap total process memory. Storage errors during commit can leave its result uncertain even when all chunks were saved atomically. Zerqon marks that store unavailable until it is reopened and recovered; callers must not assume that an error rolled the operation back.
+The server normally batches database flushes. The default `world_sync_interval_ms = 50` is a scheduling target. Storage latency, scheduling and checkpoint timing affect how much progress can be lost in a crash. Set the interval to `0` for immediate database durability. The 16 MiB database page cache is separate from the chunk cache. An error during commit can leave its result uncertain. Zerqon marks that store unavailable until it is reopened and recovered.
+
+All dimensions serialize flushes of the same database. `save-all` waits for any ongoing flush. `stop` waits for a final database sync after shutdown saves. For a backup, wait for `Stopped cleanly` and copy all dimension folders together.
 
 ## API
 
@@ -28,7 +30,7 @@ Drop deletion keeps its revision as a tombstone. Moving or deleting a drop updat
 
 `domain_receipt` includes player and drop revisions as well as chunks. The chunk-only APIs remain available. A storage failure rejects new writers and writers still waiting for admission. An operation already admitted can finish atomically if a reader discovers an unrelated failure later; the health flag is not a rollback mechanism.
 
-`check_available` is an atomic health check for runtime cache paths. Cache publication must happen after durable commit, as one batch. A cancelled waiter or a timeout does not cancel a running storage job. The runtime must retain ownership of completion and must never roll cached state back after a committed operation.
+`check_available` is an atomic health check for runtime cache paths. Cache publication follows a successful database commit as one batch. With deferred writes the durable flush can happen later. A cancelled waiter or a timeout does not cancel a running storage job. The runtime retains ownership of completion even after the caller disconnects.
 
 The private import store continues writing `.zqc` files while constructing a new destination. It becomes a transactional store only after import metadata and source retention have completed.
 
@@ -46,7 +48,9 @@ Tests cover restart, concurrent reads and writers, conflicts, migration, importe
 
 ## По-русски
 
-Текущие чанки, инвентари и режимы игроков хранятся в `world/chunks.redb`. Транзакционный API сохраняет изменения чанков, игроков и записей выпавших предметов одной операцией. Эти записи используются для выбрасывания, добычи, объединения и подбора предметов. Положение сохраняется периодически; смена количества и владельца — сразу вместе с инвентарём.
+По умолчанию чанки, инвентари и режимы игроков хранятся в `worlds/world/chunks.redb`. Транзакционный API сохраняет изменения чанков, игроков и записей выпавших предметов одной операцией. Положение игрока сохраняется периодически. Смена количества и владельца предмета фиксируется вместе с инвентарём.
+
+Интервал синхронизации с диском `world_sync_interval_ms = 50` задаёт целевую частоту. При аварии объём отката зависит также от задержек диска и времени последнего сохранения. Для немедленной синхронизации транзакций укажите `0`. Перед резервным копированием выполните `stop` и дождитесь сообщения `Stopped cleanly`.
 
 Незер и Энд хранятся в отдельных таблицах той же `chunks.redb`, поэтому одна правка атомарно меняет чанк, игрока и выпавший предмет в любом измерении. В `worlds/<level-name>_nether` и `worlds/<level-name>_the_end` лежат файл блокировки, часы и `portals.json` — список известных порталов, по которому путешествие возвращает к уже построенному порталу. Бэкапьте все три папки вместе. Измерение игрока сохраняется вместе с позицией.
 

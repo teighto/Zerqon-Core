@@ -2,7 +2,8 @@ use super::*;
 use redb::StorageBackend;
 use std::{
     io,
-    sync::{Mutex, atomic::AtomicUsize},
+    sync::{Mutex, atomic::AtomicUsize, mpsc},
+    time::Duration,
 };
 
 #[test]
@@ -71,6 +72,7 @@ struct Disk {
     fail: AtomicUsize,
     fail_after_sync: AtomicUsize,
     syncs: AtomicUsize,
+    pause_next_sync: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +116,12 @@ impl StorageBackend for Backend {
     }
     fn sync_data(&self) -> io::Result<()> {
         self.event("sync")?;
+        if let Some((entered, resume)) = self.0.pause_next_sync.lock().unwrap().take() {
+            entered.send(()).map_err(io::Error::other)?;
+            resume
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(io::Error::other)?;
+        }
         *self.0.durable.lock().unwrap() = self.0.live.lock().unwrap().clone();
         let sync = self.0.syncs.fetch_add(1, Ordering::SeqCst) + 1;
         if sync == self.0.fail_after_sync.load(Ordering::SeqCst) {
@@ -158,6 +166,7 @@ fn store(db: Database) -> Transactions {
         failed: Arc::new(AtomicBool::new(false)),
         deferred: Arc::new(AtomicBool::new(false)),
         dirty: Arc::new(AtomicBool::new(false)),
+        sync_lock: Arc::new(Mutex::new(())),
         tables: Tables::of(crate::Dimension::Overworld),
     }
 }
@@ -694,4 +703,62 @@ fn deferred_commits_share_one_sync_and_survive_after_it() {
     drop(current);
     let closed = disk.durable.lock().unwrap().clone();
     assert_eq!(values(&store(database(restore(&closed)))), (99, 99));
+}
+
+fn concurrent_dimension_sync(fail: bool) {
+    let disk = restore(&baseline());
+    let world = store(database(Arc::clone(&disk)));
+    let nether = world.view(crate::Dimension::Nether).unwrap();
+    world.set_deferred(true);
+    reset(&disk);
+    update(&world, Uuid::new_v4()).unwrap();
+    let (entered, waiting) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    *disk.pause_next_sync.lock().unwrap() = Some((entered, paused));
+    if fail {
+        disk.fail_after_sync.store(1, Ordering::SeqCst);
+    }
+
+    std::thread::scope(|scope| {
+        let background = scope.spawn(|| nether.sync());
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (attempt, started) = mpsc::channel();
+        let (done, completed) = mpsc::channel();
+        let save_all = scope.spawn(move || {
+            attempt.send(()).unwrap();
+            let result = world.sync();
+            done.send(()).unwrap();
+            result
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = completed.recv_timeout(Duration::from_millis(100));
+        resume.send(()).unwrap();
+        let first = background.join().unwrap();
+        let second = save_all.join().unwrap();
+        assert_eq!(
+            early,
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "save-all returned while the other dimension was still inside sync_data: {second:?}"
+        );
+        if fail {
+            assert!(first.is_err());
+            assert!(matches!(second, Err(WorldError::StorageUnavailable)));
+            assert!(matches!(nether.sync(), Err(WorldError::StorageUnavailable)));
+        } else {
+            assert!(first.unwrap());
+            assert!(!second.unwrap());
+            let durable = disk.durable.lock().unwrap().clone();
+            assert_eq!(values(&store(database(restore(&durable)))), (99, 99));
+        }
+    });
+}
+
+#[test]
+fn save_all_waits_for_the_other_dimensions_physical_sync() {
+    concurrent_dimension_sync(false);
+}
+
+#[test]
+fn save_all_reports_an_inflight_sync_failure_even_with_a_cleared_dirty_bit() {
+    concurrent_dimension_sync(true);
 }

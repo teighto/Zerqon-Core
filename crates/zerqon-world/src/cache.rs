@@ -14,6 +14,18 @@ struct Entry {
     chunk: Arc<Chunk>,
     last_access: u64,
     bytes: usize,
+    frame: Option<Arc<()>>,
+}
+
+/// A weak marker for the column and the eight neighbors read by lighting.
+/// A frame cannot keep an evicted chunk or an old generation alive.
+#[derive(Clone, Debug)]
+pub struct NeighborhoodVersion(std::sync::Weak<()>);
+
+impl NeighborhoodVersion {
+    pub fn is_current(&self) -> bool {
+        self.0.strong_count() != 0
+    }
 }
 
 impl ChunkCache {
@@ -40,14 +52,24 @@ impl ChunkCache {
     }
     pub fn insert(&mut self, chunk: Arc<Chunk>) -> Vec<Arc<Chunk>> {
         let bytes = std::mem::size_of::<Chunk>().saturating_add(chunk.heap_bytes());
-        if bytes > self.max_bytes {
-            return vec![chunk];
-        }
         let key = (chunk.x, chunk.z);
         let mut removed = Vec::new();
         if let Some(previous) = self.entries.remove(&key) {
             self.resident_bytes -= previous.bytes;
             removed.push(previous.chunk);
+        }
+        // Even a replacement too large to retain supersedes the old snapshot.
+        // A newly loaded neighbor can also replace a generated light source.
+        for x in chunk.x.saturating_sub(1)..=chunk.x.saturating_add(1) {
+            for z in chunk.z.saturating_sub(1)..=chunk.z.saturating_add(1) {
+                if let Some(neighbor) = self.entries.get_mut(&(x, z)) {
+                    neighbor.frame = None;
+                }
+            }
+        }
+        if bytes > self.max_bytes {
+            removed.push(chunk);
+            return removed;
         }
         while self.entries.len() >= self.capacity || self.resident_bytes > self.max_bytes - bytes {
             let oldest = self
@@ -69,10 +91,20 @@ impl ChunkCache {
                 chunk,
                 last_access,
                 bytes,
+                frame: None,
             },
         );
         self.resident_bytes += bytes;
         removed
+    }
+    pub fn neighborhood_version(&mut self, chunk: &Arc<Chunk>) -> Option<NeighborhoodVersion> {
+        let entry = self.entries.get_mut(&(chunk.x, chunk.z))?;
+        if !Arc::ptr_eq(&entry.chunk, chunk) {
+            return None;
+        }
+        Some(NeighborhoodVersion(Arc::downgrade(
+            entry.frame.get_or_insert_with(|| Arc::new(())),
+        )))
     }
     pub fn len(&self) -> usize {
         self.entries.len()

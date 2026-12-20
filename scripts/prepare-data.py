@@ -42,8 +42,9 @@ PREPARE_LOCK_TIMEOUT = 600
 SUPPORTED_COMPONENTS = frozenset((
     "minecraft:max_stack_size", "minecraft:max_damage", "minecraft:damage",
     "minecraft:repair_cost", "minecraft:unbreakable", "minecraft:custom_name",
-    "minecraft:item_name", "minecraft:item_model", "minecraft:rarity",
-    "minecraft:enchantment_glint_override", "minecraft:block_state",
+    "minecraft:lore", "minecraft:item_name", "minecraft:item_model", "minecraft:rarity",
+    "minecraft:enchantment_glint_override", "minecraft:enchantments",
+    "minecraft:stored_enchantments", "minecraft:custom_data", "minecraft:block_state",
 ))
 
 

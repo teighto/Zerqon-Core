@@ -4,14 +4,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-mod bundle {
+mod bundle;
+mod embedded {
     include!(concat!(env!("OUT_DIR"), "/bundle.rs"));
 }
 
-const MARKER: &str = "libraries/.zerqon-bundle";
-
 pub fn bundled() -> bool {
-    !bundle::FILES.is_empty()
+    !embedded::FILES.is_empty()
 }
 
 pub fn interactive() -> bool {
@@ -19,37 +18,7 @@ pub fn interactive() -> bool {
 }
 
 pub fn extract(directory: &Path) -> io::Result<usize> {
-    if !bundled() {
-        return Ok(0);
-    }
-    let marker = directory.join(MARKER);
-    let current = format!("{} {}", env!("CARGO_PKG_VERSION"), bundle::FINGERPRINT);
-    if fs::read_to_string(&marker).is_ok_and(|text| text.trim() == current) {
-        return Ok(0);
-    }
-    let mut written = 0;
-    for (name, bytes) in bundle::FILES {
-        if name.split('/').any(|part| part.is_empty() || part == "..") {
-            continue;
-        }
-        let path = directory.join(name);
-        if fs::read(&path).is_ok_and(|existing| existing == *bytes) {
-            continue;
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(directory))?;
-        temporary.write_all(bytes)?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&path).map_err(|error| error.error)?;
-        written += 1;
-    }
-    if let Some(parent) = marker.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&marker, format!("{current}\n"))?;
-    Ok(written)
+    bundle::extract(directory, embedded::FILES, embedded::FINGERPRINT)
 }
 
 fn ask(question: &str, default: &str) -> io::Result<String> {
@@ -227,7 +196,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         if !bundled() {
             assert_eq!(extract(directory.path()).unwrap(), 0);
-            assert!(!directory.path().join(MARKER).exists());
+            assert!(!directory.path().join(bundle::MARKER).exists());
         }
     }
 }

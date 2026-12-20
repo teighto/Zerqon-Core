@@ -9,6 +9,7 @@ use std::{
 pub struct ItemId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ComponentId(pub u32);
+pub const MAX_LORE_LINES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComponentValue {
@@ -19,9 +20,14 @@ pub enum ComponentValue {
     Unbreakable,
     CustomName(String),
     ItemName(String),
+    Lore(Vec<String>),
     ItemModel(String),
     Rarity(u8),
     EnchantmentGlint(bool),
+    Enchantments(BTreeMap<String, u8>),
+    StoredEnchantments(BTreeMap<String, u8>),
+    /// Validated unnamed NBT compound, including its type byte.
+    CustomData(Vec<u8>),
     BlockState(BTreeMap<String, String>),
 }
 
@@ -44,6 +50,11 @@ impl ComponentValue {
                 _ => "invalid",
             }),
             Self::EnchantmentGlint(value) => serde_json::json!(value),
+            Self::Enchantments(values) | Self::StoredEnchantments(values) => {
+                serde_json::json!(values)
+            }
+            Self::CustomData(bytes) => serde_json::json!(bytes),
+            Self::Lore(lines) => serde_json::json!(lines),
             Self::BlockState(value) => serde_json::json!(value),
         }
     }
@@ -56,9 +67,13 @@ impl ComponentValue {
             Self::Unbreakable => "minecraft:unbreakable",
             Self::CustomName(_) => "minecraft:custom_name",
             Self::ItemName(_) => "minecraft:item_name",
+            Self::Lore(_) => "minecraft:lore",
             Self::ItemModel(_) => "minecraft:item_model",
             Self::Rarity(_) => "minecraft:rarity",
             Self::EnchantmentGlint(_) => "minecraft:enchantment_glint_override",
+            Self::Enchantments(_) => "minecraft:enchantments",
+            Self::StoredEnchantments(_) => "minecraft:stored_enchantments",
+            Self::CustomData(_) => "minecraft:custom_data",
             Self::BlockState(_) => "minecraft:block_state",
         }
     }

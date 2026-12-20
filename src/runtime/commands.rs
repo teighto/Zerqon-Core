@@ -30,6 +30,12 @@ pub const BUILTINS: &[Builtin] = &[
     builtin("difficulty", 2, "/difficulty [peaceful|easy|normal|hard]"),
     builtin("gamemode", 2, "/gamemode creative|survival [player]"),
     builtin("give", 2, "/give <player> <item> [count 1..4096]"),
+    builtin(
+        "givebook",
+        2,
+        "/givebook <player> <namespace:key=level,...>",
+    ),
+    builtin("xp", 2, "/xp set <player> <amount> levels"),
     builtin("summon", 2, "/summon <entity> [x y z]"),
     builtin("setblock", 2, "/setblock <x> <y> <z> <block>"),
     builtin("fill", 2, "/fill <x1> <y1> <z1> <x2> <y2> <z2> <block>"),
@@ -74,17 +80,24 @@ pub fn client_names(level: u8) -> impl Iterator<Item = String> {
         .map(|command| command.name.to_owned())
 }
 
-fn help(level: u8) -> String {
+fn help(level: u8, console: bool) -> String {
     let usages: Vec<_> = BUILTINS
         .iter()
         .filter(|command| command.level <= level)
-        .map(|command| command.usage)
+        .map(|command| match (console, command.name) {
+            (true, "tp") => "/tp <player> <x> <y> <z> | <player> <target>",
+            (true, "teleport") => "/teleport <player> <x> <y> <z> | <player> <target>",
+            _ => command.usage,
+        })
         .collect();
     format!("Commands: {}", usages.join(", "))
 }
 
 pub fn console_help() -> String {
-    help(4)
+    format!(
+        "{} | Console aliases when unregistered: ?=help, ver=version, pl=plugins, mspt=tps",
+        help(4, true)
+    )
 }
 
 fn denied() -> Result<Vec<String>> {
@@ -170,7 +183,10 @@ impl State {
             return denied();
         }
         match command.name {
-            "help" => Ok(vec![help(level)]),
+            "help" => Ok(vec![match source {
+                CommandSource::Console => console_help(),
+                CommandSource::Player { .. } => help(level, false),
+            }]),
             "version" => Ok(vec![format!(
                 "Zerqon {} | Minecraft 26.3 | teighto",
                 env!("CARGO_PKG_VERSION")
@@ -188,6 +204,38 @@ impl State {
             "spark" => Ok(self.profiler.execute(&args, level >= 4).await?),
             "gamemode" => self.gamemode_command(source, command, &args).await,
             "give" => self.give_command(command, &args).await,
+            "givebook" => {
+                let [target, spec] = &args[..] else {
+                    return usage(command);
+                };
+                let player = self.online_player(target)?;
+                let count = self
+                    .inventories
+                    .as_ref()
+                    .ok_or("Inventory service unavailable")?
+                    .give_book(player.uuid, player.id, spec)
+                    .await?;
+                Ok(vec![format!(
+                    "Gave enchanted book with {count} enchantments to {}",
+                    player.name
+                )])
+            }
+            "xp" => {
+                let [operation, target, amount, unit] = &args[..] else {
+                    return usage(command);
+                };
+                if operation != "set" || unit != "levels" {
+                    return usage(command);
+                }
+                let player = self.online_player(target)?;
+                let levels = amount.parse::<u32>()?;
+                self.inventories
+                    .as_ref()
+                    .ok_or("Inventory service unavailable")?
+                    .set_levels(player.uuid, player.id, levels)
+                    .await?;
+                Ok(vec![format!("Set {} to {levels} levels", player.name)])
+            }
             "summon" => self.summon_command(source, command, &args).await,
             "setblock" => self.setblock_command(source, command, &args).await,
             "fill" => self.fill_command(source, command, &args).await,
@@ -448,9 +496,7 @@ impl State {
         let to = [x2.parse::<i32>()?, y2.parse::<i32>()?, z2.parse::<i32>()?];
         let min = [0, 1, 2].map(|axis| from[axis].min(to[axis]));
         let max = [0, 1, 2].map(|axis| from[axis].max(to[axis]));
-        let volume = (0..3)
-            .map(|axis| i64::from(max[axis]) - i64::from(min[axis]) + 1)
-            .product::<i64>();
+        let volume = fill_volume(min, max);
         if volume > 32_768 {
             return Ok(vec![format!(
                 "Too many blocks in the specified area (maximum 32768, specified {volume})"
@@ -499,6 +545,16 @@ impl State {
             .get(&name)
             .cloned();
         let Some((plugin, permission)) = registered else {
+            // These are stdin fallbacks, never reserved command names or player aliases.
+            if matches!(source, CommandSource::Console) && args.is_empty() {
+                match name.as_str() {
+                    "?" => return Ok(vec![console_help()]),
+                    "ver" => return Ok(vec![crate::server::console_version()]),
+                    "pl" => return self.plugins_report().await,
+                    "mspt" => return Ok(vec![self.tick_report()]),
+                    _ => {}
+                }
+            }
             return Ok(vec!["Unknown command; use /help".into()]);
         };
         let mut event = Event::Command {
@@ -585,5 +641,70 @@ impl State {
             replies.extend(self.apply_rust_output(&result.name, &output));
         }
         Ok(replies)
+    }
+}
+
+// Each inclusive side spans at most 2^32 blocks. Even the product of
+// three full coordinate ranges must be rejected before allocating edits.
+fn fill_volume(min: [i32; 3], max: [i32; 3]) -> u128 {
+    (0..3)
+        .map(|axis| u128::from(max[axis].abs_diff(min[axis])) + 1)
+        .product()
+}
+
+#[test]
+fn fill_volume_is_exact_before_applying_the_limit() {
+    assert_eq!(fill_volume([i32::MIN; 3], [i32::MAX; 3]), 1u128 << 96);
+    assert_eq!(fill_volume([-16; 3], [15; 3]), 32768);
+    assert_eq!(fill_volume([0; 3], [0, 0, 32768]), 32769);
+}
+
+#[tokio::test]
+async fn console_aliases_defer_to_plugins_and_do_not_affect_players() {
+    let directory = tempfile::tempdir().unwrap();
+    crate::config::initialize(directory.path()).unwrap();
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let state = State::new(
+        directory.path(),
+        crate::config::Properties::parse("online-mode=false").unwrap(),
+        crate::config::Settings::default(),
+        true,
+        shutdown,
+        None,
+    )
+    .await
+    .unwrap();
+    let player = CommandSource::Player {
+        uuid: uuid::Uuid::from_u128(1),
+        session_id: 1,
+        name: "CONSOLE",
+    };
+    assert!(console_help().contains("/tp <player> <x> <y> <z>"));
+    assert!(console_help().contains("/teleport <player> <x> <y> <z>"));
+    assert!(!help(4, false).contains("Console aliases"));
+    let console = CommandSource::Console;
+    for (name, expected) in [
+        ("?", console_help()),
+        ("ver", crate::server::console_version()),
+        ("pl", state.plugins_report().await.unwrap().remove(0)),
+        ("mspt", state.tick_report()),
+    ] {
+        assert!(!is_builtin(name));
+        assert!(!client_names(4).any(|s| s == name));
+        assert_eq!(state.command(console, name).await.unwrap(), [expected]);
+        assert_eq!(
+            state.command(player, name).await.unwrap(),
+            ["Unknown command; use /help"]
+        );
+        // A registered Java owner must still take the plugin path when its host is unavailable.
+        state
+            .commands
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), ("java:owner".into(), None));
+        assert_eq!(
+            state.command(console, name).await.unwrap_err().to_string(),
+            "Java plugins unavailable"
+        );
     }
 }

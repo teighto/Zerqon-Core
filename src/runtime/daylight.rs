@@ -489,7 +489,13 @@ pub(crate) async fn wake(state: &State, uuid: Uuid, id: i32) -> Result<()> {
         .is_some_and(|s| s.start == sleeper.start && s.bed == bed)
     {
         day.sleepers.remove(&(uuid, id));
-        world.players.wake_at(uuid, id, exit)?;
+        if world
+            .players
+            .active_saved_location(uuid, id)?
+            .is_some_and(|location| location.dimension == world.dimension)
+        {
+            world.players.wake_at(uuid, id, exit)?;
+        }
     }
     Ok(())
 }
@@ -616,21 +622,18 @@ pub(crate) async fn tick(state: &State, tick: u64) -> Result<()> {
         let mut wake_list = Vec::new();
         {
             let _guard = world.gameplay.write().await;
-            let active = state.players.snapshots()?;
-            let mut living = 0;
+            let living = world.players.living_count()?;
             let mut ready = 0;
-            for p in &active {
-                if state.players.is_alive(p.uuid, p.id)? {
-                    living += 1;
-                }
-            }
             for (&key, s) in &sleepers {
                 let (uuid, id) = key;
-                let mut valid = active.iter().any(|p| p.uuid == uuid && p.id == id);
-                if valid {
-                    let loc = state.players.saved_location(uuid, id)?;
-                    valid = loc.health > 0.0 && loc.health >= s.health;
-                }
+                let mut valid = world
+                    .players
+                    .active_saved_location(uuid, id)?
+                    .is_some_and(|loc| {
+                        loc.dimension == world.dimension
+                            && loc.health > 0.0
+                            && loc.health >= s.health
+                    });
                 if valid {
                     let chunks = world.bed_area(s.bed.head).await?;
                     for (pos, expected) in [

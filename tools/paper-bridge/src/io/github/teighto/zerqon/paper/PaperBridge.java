@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.jar.JarFile;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -58,10 +59,15 @@ public final class PaperBridge implements AutoCloseable {
     private final Map<String, BridgeClassLoader> plugins = new LinkedHashMap<>();
     private final Map<String, PluginCommand> commands = new LinkedHashMap<>();
     private final Map<String, Permission> permissions = new LinkedHashMap<>();
+    private Map<String, Boolean> operatorPermissions = Map.of();
+    private Map<String, Boolean> playerPermissions = Map.of();
     private final Map<Plugin, Set<String>> ownedPermissions = new LinkedHashMap<>();
     private final BridgeScheduler scheduler = new BridgeScheduler(this);
+    private final PaperSchedulers paperSchedulers = new PaperSchedulers(this);
     private final PluginManager manager = proxy(PluginManager.class, this::managerCall);
     private final Server server = proxy(Server.class, this::serverCall);
+    private final CommandSender console;
+    private final boolean preview12111 = Boolean.getBoolean("zerqon.paper.experimental-1-21");
     private boolean closed;
 
     public PaperBridge(Path directory) {
@@ -78,6 +84,7 @@ public final class PaperBridge implements AutoCloseable {
         this.callbackContext = java.util.Objects.requireNonNull(callbackContext, "callbackContext");
         this.nativeView = nativeView;
         this.readModel = nativeView == null ? null : new BridgeReadModel(this, nativeView);
+        console = sender("CONSOLE", true, true, this::logMessage);
         instance = this;
         Bukkit.setServer(server);
     }
@@ -155,7 +162,12 @@ public final class PaperBridge implements AutoCloseable {
         if (plugins.size() >= 64) { throw new IllegalStateException("Paper plugin limit is 64"); }
         PluginDescriptionFile meta = description(file);
         if (!meta.getName().matches("[A-Za-z0-9_-]{1,64}")) { throw new InvalidDescriptionException("Invalid plugin name"); }
-        if (!"26.3".equals(meta.getAPIVersion())) { throw new InvalidDescriptionException("This experimental bridge requires api-version: '26.3'"); }
+        String declared = meta.getAPIVersion();
+        if (!"26.3".equals(declared) && !(preview12111 && ("1.21.11".equals(declared)
+                || "1.13".equals(declared) && approvedLegacyArtifact(file)))) {
+            throw new InvalidDescriptionException("This experimental bridge requires api-version: '26.3'"
+                    + (preview12111 ? ", '1.21.11' or a pinned '1.13' artifact in config/paper-compatibility" : ""));
+        }
         if (!meta.getLibraries().isEmpty()) { throw new InvalidDescriptionException("plugin.yml libraries are not implemented; shade required libraries into the plugin"); }
         String key = meta.getName().toLowerCase(Locale.ROOT);
         if (plugins.containsKey(key)) { throw new IllegalArgumentException("Duplicate plugin " + meta.getName()); }
@@ -182,10 +194,40 @@ public final class PaperBridge implements AutoCloseable {
         } catch (Exception | Error failure) {
             plugins.remove(key);
             try { loader.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+            if (failure instanceof InvocationTargetException || failure instanceof ExceptionInInitializerError) {
+                Throwable cause = failure;
+                for (int i = 0; i < 8 && cause.getCause() != null; i++) cause = cause.getCause();
+                String detail = cause instanceof UnsupportedOperationException && String.valueOf(cause.getMessage()).startsWith("Zerqon Paper API")
+                        ? ": " + cause.getMessage() : "";
+                throw new IllegalStateException(meta.getName() + " initialization failed: " + cause.getClass().getName() + detail, failure);
+            }
             throw failure;
         } finally {
             thread.setContextClassLoader(previous);
         }
+    }
+
+    private boolean approvedLegacyArtifact(Path file) throws IOException, java.security.NoSuchAlgorithmException {
+        Path config = directory.resolve("config").resolve("paper-compatibility");
+        if (!Files.isRegularFile(config, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false;
+        Set<String> digests = new LinkedHashSet<>();
+        try (InputStream stream = Files.newInputStream(config, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            byte[] data = stream.readNBytes(16_385);
+            if (data.length > 16_384) throw new IOException("config/paper-compatibility exceeds 16 KiB");
+            for (String line : new String(data, java.nio.charset.StandardCharsets.US_ASCII).lines().toList()) {
+                if (line.isBlank() || line.stripLeading().startsWith("#")) continue;
+                if (!line.matches("1\\.13 [0-9a-fA-F]{128}")) {
+                    throw new IOException("Expected '1.13 <SHA-512>' in config/paper-compatibility");
+                }
+                digests.add(line.substring(5).toLowerCase(Locale.ROOT));
+            }
+        }
+        var digest = java.security.MessageDigest.getInstance("SHA-512");
+        try (var stream = new java.security.DigestInputStream(
+                Files.newInputStream(file, java.nio.file.LinkOption.NOFOLLOW_LINKS), digest)) {
+            stream.transferTo(java.io.OutputStream.nullOutputStream());
+        }
+        return digests.contains(java.util.HexFormat.of().formatHex(digest.digest()));
     }
 
     public void enable(JavaPlugin plugin) {
@@ -195,10 +237,11 @@ public final class PaperBridge implements AutoCloseable {
             Set<String> added = new LinkedHashSet<>();
             ownedPermissions.put(plugin, added);
             for (Permission permission : plugin.getDescription().getPermissions()) {
-                if (!permission.getChildren().isEmpty()) { throw new UnsupportedOperationException("Zerqon Paper API is not implemented: permission children for " + permission.getName()); }
-                if (permissions.putIfAbsent(permission.getName(), permission) != null) { throw new IllegalArgumentException("Permission already registered: " + permission.getName()); }
-                added.add(permission.getName());
+                String key = permission.getName().toLowerCase(Locale.ROOT);
+                if (permissions.putIfAbsent(key, permission) != null) { throw new IllegalArgumentException("Permission already registered: " + key); }
+                added.add(key);
             }
+            refreshPermissions();
             for (Command parsed : PluginCommandYamlParser.parse(plugin)) {
                 PluginCommand command = (PluginCommand) parsed;
                 String namespace = plugin.getName().toLowerCase(Locale.ROOT) + ":";
@@ -209,6 +252,7 @@ public final class PaperBridge implements AutoCloseable {
                     commands.put(namespace + alias.toLowerCase(Locale.ROOT), command);
                 }
             }
+            paperSchedulers.enable(plugin);
             context(plugin, () -> { plugin.setEnabled(true); return null; });
             fire(new PluginEnableEvent(plugin));
         } catch (RuntimeException | Error failure) {
@@ -220,6 +264,7 @@ public final class PaperBridge implements AutoCloseable {
     public void disable(JavaPlugin plugin) {
         checkThread();
         BridgeClassLoader loader = requireOwned(plugin);
+        paperSchedulers.retire(plugin);
         try {
             if (plugin.isEnabled()) { fire(new PluginDisableEvent(plugin)); context(plugin, () -> { plugin.setEnabled(false); return null; }); }
         } finally {
@@ -227,7 +272,7 @@ public final class PaperBridge implements AutoCloseable {
             HandlerList.unregisterAll(plugin);
             commands.values().removeIf(command -> command.getPlugin() == plugin);
             Set<String> removed = ownedPermissions.remove(plugin);
-            if (removed != null) { removed.forEach(permissions::remove); }
+            if (removed != null) { removed.forEach(permissions::remove); refreshPermissions(); }
             plugins.remove(plugin.getName().toLowerCase(Locale.ROOT));
             try { loader.close(); } catch (IOException failure) { throw new IllegalStateException("Cannot close plugin classloader", failure); }
         }
@@ -239,12 +284,17 @@ public final class PaperBridge implements AutoCloseable {
         return loader;
     }
 
-    public void tick(long tick) { checkThread(); scheduler.tick(tick); }
+    public void tick(long tick) {
+        checkThread();
+        paperSchedulers.beginTick(tick);
+        scheduler.tick(tick);
+        paperSchedulers.runDue();
+    }
 
     public List<String> execute(String name, boolean operator, boolean console, String command) {
         checkThread();
         List<String> replies = new ArrayList<>();
-        CommandSender sender = sender(name, operator, console, replies);
+        CommandSender sender = sender(name, operator, console, text -> addReply(replies, text));
         dispatch(sender, command);
         return List.copyOf(replies);
     }
@@ -263,9 +313,9 @@ public final class PaperBridge implements AutoCloseable {
         if (command == null || command.getPlugin() != plugin) { throw new IllegalArgumentException("Command does not belong to plugin: " + label); }
         List<String> replies = new ArrayList<>();
         PlayerReplies previous = playerReplies;
-        ReadOnlyServerView.PlayerData player = nativeView == null ? null : nativeView.eventPlayer();
+        ReadOnlyServerView.PlayerData player = console || nativeView == null ? null : nativeView.eventPlayer();
         playerReplies = !console && player != null ? new PlayerReplies(player.uuid(), player.sessionId(), replies) : null;
-        try { context(plugin, () -> command.execute(sender(name, operator, console, replies), label, args.toArray(String[]::new))); }
+        try { context(plugin, () -> command.execute(sender(name, operator, console, text -> addReply(replies, text)), label, args.toArray(String[]::new))); }
         finally { playerReplies = previous; }
         return List.copyOf(replies);
     }
@@ -282,8 +332,8 @@ public final class PaperBridge implements AutoCloseable {
         return context(command.getPlugin(), () -> command.execute(sender, parts[0], Arrays.copyOfRange(parts, 1, parts.length)));
     }
 
-    private CommandSender sender(String name, boolean operator, boolean console, List<String> replies) {
-        ReadOnlyServerView.PlayerData player = nativeView == null ? null : nativeView.eventPlayer();
+    private CommandSender sender(String name, boolean operator, boolean console, Consumer<String> output) {
+        ReadOnlyServerView.PlayerData player = console || nativeView == null ? null : nativeView.eventPlayer();
         if (!console && player != null && readModel != null) return readModel.player(player);
         InvocationHandler implementation = (object, method, args) -> {
             checkThread();
@@ -292,12 +342,12 @@ public final class PaperBridge implements AutoCloseable {
                 case "getServer" -> server;
                 case "isOp" -> operator || console;
                 case "hasPermission" -> hasPermission(args[0] instanceof Permission permission ? permission.getName() : (String) args[0], operator || console);
-                case "isPermissionSet" -> permissions.containsKey(args[0] instanceof Permission permission ? permission.getName() : args[0]);
+                case "isPermissionSet" -> permissionSet(args[0] instanceof Permission permission ? permission.getName() : (String) args[0], operator || console);
                 case "sendMessage", "sendPlainMessage" -> {
                     Object message = args[args.length - 1];
-                    if (message instanceof String text) { addReply(replies, text); }
-                    else if (message instanceof String[] messages) { for (String text : messages) { addReply(replies, text); } }
-                    else if (message instanceof Component component) { addReply(replies, PlainTextComponentSerializer.plainText().serialize(component)); }
+                    if (message instanceof String text) { output.accept(text); }
+                    else if (message instanceof String[] messages) { for (String text : messages) { output.accept(text); } }
+                    else if (message instanceof Component component) { output.accept(PlainTextComponentSerializer.plainText().serialize(component)); }
                     else { throw unsupported(method); }
                     yield null;
                 }
@@ -307,17 +357,33 @@ public final class PaperBridge implements AutoCloseable {
         return console ? proxy(ConsoleCommandSender.class, implementation) : proxy(CommandSender.class, implementation);
     }
 
+    private void logMessage(String text) {
+        if (text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 4096) throw new IllegalArgumentException("Paper console message too long");
+        logger.info(text);
+    }
+
     private static void addReply(List<String> replies, String text) {
         if (replies.size() >= 32 || text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 4096) { throw new IllegalArgumentException("Paper command reply limit exceeded"); }
         replies.add(text);
     }
 
+    private void refreshPermissions() {
+        Map<String, Boolean> op = PermissionDefaults.resolve(permissions, true);
+        playerPermissions = PermissionDefaults.resolve(permissions, false);
+        operatorPermissions = op;
+    }
+
     boolean hasPermission(String name, boolean operator) {
-        Permission permission = permissions.get(name.toLowerCase(Locale.ROOT));
+        String key = name.toLowerCase(Locale.ROOT);
+        Boolean inherited = (operator ? operatorPermissions : playerPermissions).get(key);
+        if (inherited != null) return inherited;
+        Permission permission = permissions.get(key);
         return (permission == null ? PermissionDefault.OP : permission.getDefault()).getValue(operator);
     }
 
-    boolean permissionSet(String name) { return permissions.containsKey(name.toLowerCase(Locale.ROOT)); }
+    boolean permissionSet(String name, boolean operator) {
+        return (operator ? operatorPermissions : playerPermissions).containsKey(name.toLowerCase(Locale.ROOT));
+    }
 
     private record PlayerReplies(java.util.UUID uuid, int session, List<String> replies) {}
 
@@ -390,17 +456,22 @@ public final class PaperBridge implements AutoCloseable {
                 if (!plugin.isEnabled()) { throw new IllegalStateException("Cannot register listeners for a disabled plugin"); }
                 handlers((Class<?>) args[0]).register(new RegisteredListener((Listener) args[1], (EventExecutor) args[3], (EventPriority) args[2], plugin, args.length == 6 && (Boolean) args[5])); yield null;
             }
-            case "getPermission" -> permissions.get((String) args[0]);
+            case "getPermission" -> permissions.get(((String) args[0]).toLowerCase(Locale.ROOT));
             case "getPermissions" -> Set.copyOf(permissions.values());
             default -> throw unsupported(method);
         };
     }
 
     private Object serverCall(Object object, Method method, Object[] args) {
-        if (method.getName().equals("isPrimaryThread")) { return Thread.currentThread() == owner; }
+        if (method.getName().equals("isPrimaryThread") || method.getName().equals("isGlobalTickThread")) { return Thread.currentThread() == owner; }
+        // Only task submission is available to background callbacks. Native reads
+        // and mutations below still require the synchronous host context.
+        if (method.getName().equals("getGlobalRegionScheduler") || method.getName().equals("getRegionScheduler")) return paperSchedulers;
+        if (method.getName().equals("getAsyncScheduler")) return paperSchedulers.async;
         checkThread();
         return switch (method.getName()) {
             case "getName" -> "Zerqon";
+            case "getConsoleSender" -> console;
             case "getVersion" -> "Zerqon 0.0.1 (MC: 26.3)";
             case "getBukkitVersion" -> "26.3.build.242-stable";
             case "getMinecraftVersion" -> "26.3";
@@ -429,6 +500,7 @@ public final class PaperBridge implements AutoCloseable {
             catch (RuntimeException exception) { if (failure == null) { failure = exception; } else { failure.addSuppressed(exception); } }
         }
         closed = true;
+        paperSchedulers.close();
         if (failure != null) { throw failure; }
     }
 }

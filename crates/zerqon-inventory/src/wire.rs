@@ -335,25 +335,29 @@ fn read_stack(
         let value = if delimited {
             let size = length(data, limits.max_component_bytes, "component bytes")?;
             let mut payload = take(data, size)?;
-            let value = read_component(&definition.key, &mut payload, limits)?;
+            let value = read_component(catalog, &definition.key, &mut payload, limits)?;
             finished(payload)?;
             value
         } else {
             let length = data.len().min(limits.max_component_bytes);
             let limited = length < data.len();
             let mut payload = &data[..length];
-            let value = read_component(&definition.key, &mut payload, limits).map_err(|error| {
-                if limited
-                    && matches!(
-                        &error,
-                        ItemError::Wire(zerqon_protocol::codec::Error::Invalid("truncated packet"))
-                    )
-                {
-                    ItemError::Limit("component bytes")
-                } else {
-                    error
-                }
-            })?;
+            let value = read_component(catalog, &definition.key, &mut payload, limits).map_err(
+                |error| {
+                    if limited
+                        && matches!(
+                            &error,
+                            ItemError::Wire(zerqon_protocol::codec::Error::Invalid(
+                                "truncated packet"
+                            ))
+                        )
+                    {
+                        ItemError::Limit("component bytes")
+                    } else {
+                        error
+                    }
+                },
+            )?;
             *data = &data[length - payload.len()..];
             value
         };
@@ -375,6 +379,7 @@ fn read_stack(
 }
 
 fn read_component(
+    catalog: &ItemCatalog,
     key: &str,
     data: &mut &[u8],
     limits: DecodeLimits,
@@ -393,6 +398,14 @@ fn read_component(
         "minecraft:item_name" => {
             ComponentValue::ItemName(read_plain_text(data, limits.max_text_bytes)?)
         }
+        "minecraft:lore" => {
+            let count = length(data, MAX_LORE_LINES, "lore line count")?;
+            let mut lines = Vec::with_capacity(count);
+            for _ in 0..count {
+                lines.push(read_plain_text(data, limits.max_text_bytes)?);
+            }
+            ComponentValue::Lore(lines)
+        }
         "minecraft:item_model" => {
             let value = get_string(data, 256)?;
             let value = if value.contains(':') {
@@ -406,6 +419,30 @@ fn read_component(
             u8::try_from(unsigned(data)?).map_err(|_| ItemError::Invalid("rarity"))?,
         ),
         "minecraft:enchantment_glint_override" => ComponentValue::EnchantmentGlint(boolean(data)?),
+        "minecraft:enchantments" | "minecraft:stored_enchantments" => {
+            let count = length(data, MAX_ENCHANTMENTS, "enchantment count")?;
+            let mut values = BTreeMap::new();
+            for _ in 0..count {
+                let key = catalog
+                    .enchantment_key(unsigned(data)?)
+                    .ok_or(ItemError::Invalid("unknown enchantment ID"))?;
+                let level = u8::try_from(unsigned(data)?)
+                    .map_err(|_| ItemError::Invalid("enchantment level"))?;
+                if level == 0 || values.insert(key.to_owned(), level).is_some() {
+                    return Err(ItemError::Invalid("invalid or duplicate enchantment"));
+                }
+            }
+            if key == "minecraft:stored_enchantments" {
+                ComponentValue::StoredEnchantments(values)
+            } else {
+                ComponentValue::Enchantments(values)
+            }
+        }
+        "minecraft:custom_data" => {
+            let original = *data;
+            read_custom_data(data)?;
+            ComponentValue::CustomData(original[..original.len() - data.len()].to_vec())
+        }
         "minecraft:block_state" => {
             let count = length(data, 32, "block properties")?;
             let mut properties = BTreeMap::new();
@@ -491,7 +528,7 @@ fn write_stack(
     for (id, component) in &stack.patch().added {
         put_varint(id.0 as i32, &mut out);
         let mut payload = Vec::new();
-        write_component(component, &mut payload)?;
+        write_component(catalog, component, &mut payload)?;
         if delimited {
             put_varint(payload.len() as i32, &mut out);
         }
@@ -504,7 +541,11 @@ fn write_stack(
     Ok(())
 }
 
-fn write_component(value: &ComponentValue, out: &mut Vec<u8>) -> Result<(), ItemError> {
+fn write_component(
+    catalog: &ItemCatalog,
+    value: &ComponentValue,
+    out: &mut Vec<u8>,
+) -> Result<(), ItemError> {
     match value {
         ComponentValue::MaxStackSize(value) | ComponentValue::Rarity(value) => {
             put_varint(i32::from(*value), out)
@@ -514,6 +555,23 @@ fn write_component(value: &ComponentValue, out: &mut Vec<u8>) -> Result<(), Item
         | ComponentValue::RepairCost(value) => put_varint(*value as i32, out),
         ComponentValue::Unbreakable => {}
         ComponentValue::EnchantmentGlint(value) => out.push(u8::from(*value)),
+        ComponentValue::Enchantments(values) | ComponentValue::StoredEnchantments(values) => {
+            put_varint(values.len() as i32, out);
+            for (name, level) in values {
+                let id = catalog
+                    .enchantment_id(name)
+                    .ok_or(ItemError::Invalid("unknown enchantment"))?;
+                put_varint(id as i32, out);
+                put_varint(i32::from(*level), out);
+            }
+        }
+        ComponentValue::CustomData(bytes) => out.extend_from_slice(bytes),
+        ComponentValue::Lore(lines) => {
+            put_varint(lines.len() as i32, out);
+            for line in lines {
+                write_plain_text(line, out)?;
+            }
+        }
         ComponentValue::CustomName(text) | ComponentValue::ItemName(text) => {
             write_plain_text(text, out)?
         }
@@ -535,6 +593,10 @@ fn read_plain_text(data: &mut &[u8], limit: usize) -> Result<String, ItemError> 
             "rich text component; only plain NBT strings are implemented".into(),
         ));
     }
+    read_utf(data, limit)
+}
+
+fn read_utf(data: &mut &[u8], limit: usize) -> Result<String, ItemError> {
     let size = usize::from(u16::from_be_bytes(array(data)?));
     if size > limit.saturating_mul(2) {
         return Err(ItemError::Limit("text component bytes"));
@@ -581,7 +643,39 @@ fn read_plain_text(data: &mut &[u8], limit: usize) -> Result<String, ItemError> 
     Ok(text)
 }
 
+/// Count the exact modified UTF-8 bytes, including NBT string headers and the
+/// VarInt line count. Keep the same payload cap on creation as on decode.
+pub(crate) fn lore_fits(lines: &[String]) -> bool {
+    let limits = DecodeLimits::default();
+    if lines.len() > MAX_LORE_LINES {
+        return false;
+    }
+    let mut bytes = if lines.len() < 128 { 1 } else { 2 };
+    for line in lines {
+        if line.len() > limits.max_text_bytes {
+            return false;
+        }
+        bytes += 3 + line
+            .encode_utf16()
+            .map(|unit| match unit {
+                1..=0x7f => 1,
+                0..=0x7ff => 2,
+                _ => 3,
+            })
+            .sum::<usize>();
+        if bytes > limits.max_component_bytes {
+            return false;
+        }
+    }
+    true
+}
+
 fn write_plain_text(text: &str, out: &mut Vec<u8>) -> Result<(), ItemError> {
+    out.push(8);
+    write_utf(text, out)
+}
+
+pub(crate) fn write_utf(text: &str, out: &mut Vec<u8>) -> Result<(), ItemError> {
     let mut encoded = Vec::new();
     for value in text.encode_utf16() {
         if (1..=0x7f).contains(&value) {
@@ -598,8 +692,80 @@ fn write_plain_text(text: &str, out: &mut Vec<u8>) -> Result<(), ItemError> {
     }
     let length =
         u16::try_from(encoded.len()).map_err(|_| ItemError::Limit("text component bytes"))?;
-    out.push(8);
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(&encoded);
+    Ok(())
+}
+
+const CUSTOM_DATA_BYTES: usize = 16_384;
+
+pub(crate) fn validate_custom_data(mut data: &[u8]) -> Result<(), ItemError> {
+    if data.len() > CUSTOM_DATA_BYTES {
+        return Err(ItemError::Limit("custom data length"));
+    }
+    read_custom_data(&mut data)?;
+    finished(data)
+}
+
+fn read_custom_data(data: &mut &[u8]) -> Result<(), ItemError> {
+    if take(data, 1)?[0] != 10 {
+        return Err(ItemError::UnsupportedComponent(
+            "custom data requires an NBT compound".into(),
+        ));
+    }
+    skip_tag(data, 10, 0, &mut 4096)
+}
+
+// Retain exact tag types and byte order while verifying the full tree. Each
+// recursive descent consumes a node from a single per-component budget.
+fn skip_tag(data: &mut &[u8], tag: u8, depth: u8, nodes: &mut usize) -> Result<(), ItemError> {
+    if depth >= 32 || *nodes == 0 {
+        return Err(ItemError::Limit("custom data NBT complexity"));
+    }
+    *nodes -= 1;
+    match tag {
+        1..=6 => {
+            take(data, [0, 1, 2, 4, 8, 4, 8][tag as usize])?;
+        }
+        7 | 11 | 12 => {
+            let count = u32::from_be_bytes(array(data)?) as usize;
+            let unit = match tag {
+                7 => 1,
+                11 => 4,
+                _ => 8,
+            };
+            if count > CUSTOM_DATA_BYTES / unit {
+                return Err(ItemError::Limit("custom data array"));
+            }
+            take(data, count * unit)?;
+        }
+        8 => {
+            read_utf(data, CUSTOM_DATA_BYTES)?;
+        }
+        9 => {
+            let element = take(data, 1)?[0];
+            let count = u32::from_be_bytes(array(data)?) as usize;
+            if element > 12 || (element == 0 && count > 0) || count > *nodes {
+                return Err(ItemError::Invalid("custom data list"));
+            }
+            for _ in 0..count {
+                skip_tag(data, element, depth + 1, nodes)?;
+            }
+        }
+        10 => {
+            let mut names = BTreeSet::new();
+            loop {
+                let child = take(data, 1)?[0];
+                if child == 0 {
+                    break;
+                }
+                if !names.insert(read_utf(data, CUSTOM_DATA_BYTES)?) {
+                    return Err(ItemError::Invalid("duplicate custom data key"));
+                }
+                skip_tag(data, child, depth + 1, nodes)?;
+            }
+        }
+        _ => return Err(ItemError::Invalid("unknown custom data tag")),
+    }
     Ok(())
 }

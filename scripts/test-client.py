@@ -1,4 +1,4 @@
-"""Prepare or launch an isolated vanilla 26.3 client for loopback development tests."""
+"""Prepare or launch an isolated vanilla 26.3 or 1.21.11 client on loopback."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -15,8 +15,10 @@ import urllib.request
 import uuid
 
 VERSION = "26.3"
-METADATA_SHA1 = "80608ff6753705b6a82e2cb86a5937d4d233abd4"
-METADATA_URL = f"https://piston-meta.mojang.com/v1/packages/{METADATA_SHA1}/{VERSION}.json"
+METADATA_SHA1 = {
+    "26.3": "80608ff6753705b6a82e2cb86a5937d4d233abd4",
+    "1.21.11": "4d5135cf09ae5cffc9af649d7a5ab24934ebca7b",
+}
 
 
 def allowed(rules, os_name="windows", features=None):
@@ -94,16 +96,21 @@ def arguments(definitions, variables, os_name, features):
     return result
 
 
-def prepare(cache: Path, minecraft: Path):
-    metadata_path = cache / "versions/26.3/26.3.json"
-    ensure_artifact(metadata_path, METADATA_SHA1, METADATA_URL)
+def prepare(cache: Path, minecraft: Path, version=VERSION):
+    digest = METADATA_SHA1[version]
+    base = Path("versions") / version
+    metadata_path = cache / base / f"{version}.json"
+    ensure_artifact(metadata_path, digest, f"https://piston-meta.mojang.com/v1/packages/{digest}/{version}.json",
+                    minecraft / base / f"{version}.json")
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if metadata["id"] != version:
+        raise ValueError(f"Expected client {version}, received {metadata['id']}")
     os_name = {"Windows": "windows", "Darwin": "osx", "Linux": "linux"}.get(platform.system())
     if os_name is None:
         raise ValueError("Unsupported operating system")
     artifact = metadata["downloads"]["client"]
-    jar = cache / "versions/26.3/26.3.jar"
-    ensure_artifact(jar, artifact["sha1"], artifact["url"], minecraft / "versions/26.3/26.3.jar")
+    jar = cache / base / f"{version}.jar"
+    ensure_artifact(jar, artifact["sha1"], artifact["url"], minecraft / base / jar.name)
     classpath = []
     for library in metadata["libraries"]:
         if not allowed(library.get("rules", []), os_name):
@@ -130,13 +137,13 @@ def prepare(cache: Path, minecraft: Path):
     log_path = cache / "assets/log_configs" / log["id"]
     ensure_artifact(log_path, log["sha1"], log["url"], minecraft / "assets/log_configs" / log["id"])
     (cache / "natives").mkdir(exist_ok=True)
-    print(f"Prepared vanilla {VERSION}: {len(classpath) - 1} libraries, {len(hashes)} verified assets; no account files read.", flush=True)
+    print(f"Prepared vanilla {version}: {len(classpath) - 1} libraries, {len(hashes)} verified assets; no account files read.", flush=True)
     return metadata, os_name, classpath, log_path
 
 
 def command(metadata, os_name, classpath, log_path, cache, game, java, port, username):
     variables = {
-        "auth_player_name": username, "version_name": VERSION,
+        "auth_player_name": username, "version_name": metadata["id"],
         "game_directory": str(game), "assets_root": str(cache / "assets"),
         "assets_index_name": metadata["assetIndex"]["id"], "auth_uuid": offline_uuid(username),
         "auth_access_token": "0", "clientid": "", "auth_xuid": "", "version_type": "release",
@@ -154,9 +161,10 @@ def command(metadata, os_name, classpath, log_path, cache, game, java, port, use
 def main():
     default_minecraft = Path(os.environ.get("APPDATA", Path.home())) / ".minecraft"
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", choices=METADATA_SHA1, default=VERSION)
     parser.add_argument("--minecraft-dir", type=Path, default=default_minecraft)
-    parser.add_argument("--cache", type=Path, default=Path(".cache/client"))
-    parser.add_argument("--game-dir", type=Path, default=Path(".cache/client/game"))
+    parser.add_argument("--cache", type=Path)
+    parser.add_argument("--game-dir", type=Path)
     parser.add_argument("--java", default="java")
     parser.add_argument("--port", type=int, default=25565)
     parser.add_argument("--username", default="ZerqonTest")
@@ -164,8 +172,10 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not re.fullmatch(r"[A-Za-z0-9_]{1,16}", args.username):
         parser.error("A valid port and a 1-16 character Minecraft test name are required")
-    cache, game = args.cache.resolve(), args.game_dir.resolve()
-    metadata, os_name, classpath, log_path = prepare(cache, args.minecraft_dir.resolve())
+    default_cache = ".cache/client" if args.version == VERSION else f".cache/client-{args.version}"
+    cache = (args.cache or Path(default_cache)).resolve()
+    game = (args.game_dir or cache / "game").resolve()
+    metadata, os_name, classpath, log_path = prepare(cache, args.minecraft_dir.resolve(), args.version)
     game.mkdir(parents=True, exist_ok=True)
     options = game / "options.txt"
     if not options.exists():

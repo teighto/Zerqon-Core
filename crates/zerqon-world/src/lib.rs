@@ -11,7 +11,7 @@ mod storage;
 mod transaction;
 mod workers;
 
-pub use cache::ChunkCache;
+pub use cache::{ChunkCache, NeighborhoodVersion};
 pub use chunk::{Chunk, FlatPalette, MIN_Y, SECTION_COUNT, WORLD_HEIGHT};
 pub use dimensions::{
     Dimension, END_SPAWN, EndGenerator, EndPalette, NETHER_CEILING, NETHER_LAVA_LEVEL,

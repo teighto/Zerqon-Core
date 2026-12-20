@@ -155,6 +155,59 @@ fn loads_registry_ids_and_defaults_from_prepared_data() {
 }
 
 #[test]
+fn unknown_core_pack_uses_full_registry_data_in_server_order() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path());
+    let compact = GameData::load(dir.path()).unwrap();
+    assert!(compact.full_configuration_packets().is_none());
+    let mut snapshot = json!({"version":"26.3","protocol":777,"registries":{
+        "minecraft:dimension_type": {
+            "minecraft:overworld":[9,0,0,0,0,0], "minecraft:the_end":[10,0]
+        },
+        "minecraft:worldgen/biome": {"minecraft:plains":[10,0]}
+    }});
+    let path = dir.path().join("registries-network.json");
+    fs::write(&path, snapshot.to_string()).unwrap();
+    let data = GameData::load(dir.path()).unwrap();
+    assert_eq!(
+        data.configuration_packets(),
+        compact.configuration_packets()
+    );
+    let full = data.full_configuration_packets().unwrap();
+    let mut packet = full[1].as_slice();
+    assert_eq!(get_varint(&mut packet).unwrap(), 7);
+    assert_eq!(
+        get_string(&mut packet, 256).unwrap(),
+        "minecraft:dimension_type"
+    );
+    assert_eq!(get_varint(&mut packet).unwrap(), 2);
+    assert_eq!(get_string(&mut packet, 256).unwrap(), "minecraft:the_end");
+    assert_eq!(take(&mut packet, 3).unwrap(), &[1, 10, 0]);
+    assert_eq!(get_string(&mut packet, 256).unwrap(), "minecraft:overworld");
+    assert_eq!(packet, &[1, 9, 0, 0, 0, 0, 0]);
+    assert_eq!(&full[3..], &compact.configuration_packets()[3..]);
+
+    snapshot["protocol"] = json!(774);
+    fs::write(&path, snapshot.to_string()).unwrap();
+    assert!(GameData::load(dir.path()).is_err());
+    snapshot["protocol"] = json!(777);
+    let biomes = &mut snapshot["registries"]["minecraft:worldgen/biome"];
+    *biomes = json!({"minecraft:desert":[10,0]});
+    fs::write(&path, snapshot.to_string()).unwrap();
+    assert!(GameData::load(dir.path()).is_err());
+    for bad in [
+        vec![],
+        vec![10],
+        vec![10, 0, 1],
+        vec![9, 1, 127, 255, 255, 255],
+    ] {
+        snapshot["registries"]["minecraft:worldgen/biome"] = json!({"minecraft:plains":bad});
+        fs::write(&path, snapshot.to_string()).unwrap();
+        assert!(GameData::load(dir.path()).is_err());
+    }
+}
+
+#[test]
 fn import_resolver_uses_defaults_and_rejects_unknown_states() {
     use std::collections::BTreeMap;
     let dir = tempfile::tempdir().unwrap();
@@ -492,6 +545,13 @@ fn export_vanilla_decoder_fixtures() {
     let id = uuid::Uuid::nil();
     let chunk = zerqon_world::Chunk::flat(-3, 5, data.flat);
     let items = zerqon_inventory::ItemCatalog::load(&data_path).unwrap();
+    let mut sky = vec![[0; 2048]; 26];
+    let mut block = vec![[0; 2048]; 26];
+    sky[18][0] = 0xfe;
+    block[9][2047] = 0xed;
+    // Both layers have an unrelated nonempty section which must stay untouched.
+    sky[7][0] = 255;
+    block[7][0] = 255;
     let stone = zerqon_inventory::ItemStack::new(
         items.item_id("minecraft:stone").unwrap(),
         7,
@@ -617,6 +677,20 @@ fn export_vanilla_decoder_fixtures() {
                 None,
             )
             .unwrap(),
+        ),
+        (
+            "light_update".into(),
+            packets::light_update(
+                -3,
+                5,
+                24,
+                (1 << 18) | (1 << 2),
+                (1 << 9) | (1 << 10),
+                packets::LightLayers {
+                    sky: Some(&sky),
+                    block: &block,
+                },
+            ),
         ),
         ("center".into(), packets::chunk_center(-3, 5)),
         ("batch_start".into(), packets::chunk_batch_start()),

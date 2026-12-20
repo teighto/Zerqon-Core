@@ -10,7 +10,7 @@ use tokio::{
     time::Instant,
 };
 
-const MAX_JOBS: usize = 4096;
+const BASE_JOBS: usize = 4096;
 const MAX_FAILURES: usize = 128;
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]
@@ -61,6 +61,7 @@ struct State {
 }
 
 struct Inner {
+    job_limit: usize,
     state: Mutex<State>,
     stop: watch::Sender<bool>,
     _receiver: watch::Receiver<bool>,
@@ -112,9 +113,20 @@ impl Lifecycle {
         Self::from_shutdown(stop)
     }
     pub fn from_shutdown(stop: watch::Sender<bool>) -> Self {
+        Self::with_budget(stop, BASE_JOBS)
+    }
+    /// Persistent session guards and their concurrent command, chunk and
+    /// cleanup work must not exhaust the shared background job allowance.
+    /// This bounds admission without preallocating a table for idle slots.
+    pub fn with_connection_limit(connections: usize) -> Self {
+        let (stop, _) = watch::channel(false);
+        Self::with_budget(stop, BASE_JOBS + 4 * connections.min(65536))
+    }
+    fn with_budget(stop: watch::Sender<bool>, job_limit: usize) -> Self {
         let receiver = stop.subscribe();
         Self {
             inner: Arc::new(Inner {
+                job_limit,
                 state: Mutex::new(State {
                     draining: false,
                     sealed: false,
@@ -203,7 +215,7 @@ impl Lifecycle {
         if !cleanup && *self.inner.stop.borrow() {
             return Err(RegistrationError::Stopped);
         }
-        if state.jobs.len() == MAX_JOBS || state.next == u64::MAX {
+        if state.jobs.len() >= self.inner.job_limit || state.next == u64::MAX {
             return Err(RegistrationError::Capacity);
         }
         let id = state.next;

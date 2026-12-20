@@ -25,9 +25,22 @@ use zerqon_inventory::{
 };
 
 pub const MAX_INVENTORY_SYNC_BYTES: usize = 256 * 1024;
+const CHECKPOINT_PERIOD: u64 = 100;
+const MENU_OPEN: u64 = 1 << 63;
+const _: () = assert!(zerqon_entities::MobKind::ALL.len() <= 63);
+mod anvil;
+pub(crate) use anvil::AnvilChange;
 
 #[derive(Debug, thiserror::Error)]
 pub enum InventoryServiceError {
+    #[error("inventory admission is closed")]
+    AdmissionClosed,
+    #[error("{failures} player checkpoints failed, first failure: {first}")]
+    Checkpoint {
+        failures: usize,
+        #[source]
+        first: Box<Self>,
+    },
     #[error("player inventory is unavailable: {0}")]
     Unavailable(&'static str),
     #[error("inventory resource limit exceeded: {0}")]
@@ -65,6 +78,9 @@ pub struct InventoryService {
 struct Session {
     uuid: Uuid,
     id: i32,
+    // Mirror only committed equipment and menu state. Tick readers must never
+    // wait for the inventory mutex while a storage transaction is in progress.
+    tick_view: AtomicU64,
     inventory: Mutex<Option<SessionInventory>>,
     closed: AtomicBool,
     generation: AtomicU64,
@@ -158,9 +174,7 @@ impl InventoryWork {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if admission.closed {
-            return Err(InventoryServiceError::Unavailable(
-                "inventory admission is closed",
-            ));
+            return Err(InventoryServiceError::AdmissionClosed);
         }
         // Existing sessions may finish accepted commands while shutdown drains.
         // Their private admission gate remains the authority for continuation.
@@ -350,6 +364,13 @@ pub struct InventoryHandle {
 pub(crate) struct Equipment {
     packet: Bytes,
     armor: crate::players::ArmorStats,
+    food_mask: u64,
+}
+
+impl Equipment {
+    fn tick_view(&self, record: &PlayerRecord) -> u64 {
+        self.food_mask | if record.menu.is_some() { MENU_OPEN } else { 0 }
+    }
 }
 
 fn publish_equipment(
@@ -429,7 +450,9 @@ impl MixedInventoryLease {
             18 => {
                 let request = decode_click(body, catalog, DecodeLimits::default())?;
                 if let Some(menu) = &mut record.menu {
-                    if request.container_id != menu.id {
+                    if request.container_id != menu.id
+                        || menu.layout() == zerqon_inventory::MenuLayout::Anvil
+                    {
                         return Err(zerqon_inventory::InventoryError::WrongContainer.into());
                     }
                     let layout = menu.layout();
@@ -462,6 +485,13 @@ impl MixedInventoryLease {
                         &crafting.remainders,
                     )?
                 }
+            }
+            57 if record
+                .menu
+                .as_ref()
+                .is_some_and(|menu| menu.layout() == zerqon_inventory::MenuLayout::Anvil) =>
+            {
+                return Err(zerqon_inventory::InventoryError::WrongContainer.into());
             }
             57 => record.inventory.creative_set_with_crafting(
                 catalog,
@@ -685,10 +715,12 @@ impl PreparedPlayerChange<'_, '_> {
     /// All fallible validation/encoding precedes commit; publication never rereads disk.
     pub(crate) fn publish(self, revision: u64) -> MixedPlayerPublication {
         let session = self.player.lease.session();
+        let tick_view = self.equipment.tick_view(&self.record);
         *self.player.current = Some(SessionInventory(PersistedPlayer {
             record: self.record,
             revision,
         }));
+        session.tick_view.store(tick_view, Ordering::Release);
         session.generation.store(self.generation, Ordering::Release);
         MixedPlayerPublication {
             players: Arc::clone(&self.player.lease.service().players),
@@ -749,25 +781,241 @@ impl InventoryService {
         Arc::clone(&self.crafting)
     }
     pub async fn checkpoint_all(self: &Arc<Self>) -> Result<(), InventoryServiceError> {
+        self.checkpoint_batch(None).await
+    }
+
+    pub(crate) async fn checkpoint_tick(
+        self: &Arc<Self>,
+        tick: u64,
+    ) -> Result<(), InventoryServiceError> {
+        self.checkpoint_batch(Some(tick % CHECKPOINT_PERIOD)).await
+    }
+
+    async fn checkpoint_batch(
+        self: &Arc<Self>,
+        bucket: Option<u64>,
+    ) -> Result<(), InventoryServiceError> {
         let sessions: Vec<_> = self
             .sessions
             .lock()
             .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?
             .values()
+            .filter(|session| {
+                bucket.is_none_or(|slot| session.id as u64 % CHECKPOINT_PERIOD == slot)
+            })
             .filter(|session| !session.closed.load(Ordering::Acquire))
             .cloned()
             .collect();
+        let mut first = None;
+        let mut failures = 0;
+        let mut report = |error| {
+            failures += 1;
+            if first.is_none() {
+                first = Some(error);
+            } else {
+                tracing::error!(%error, "Additional player checkpoint failure");
+            }
+        };
+        let mut dirty = Vec::new();
         for session in sessions {
-            if self.players.snapshot_of(session.uuid)?.is_none() {
+            match self.checkpoint_needed(&session) {
+                Ok(true) => dirty.push(session),
+                Ok(false) => {}
+                Err(error) => report(error),
+            }
+        }
+        // Seven maximum-size records still fit the 16 MiB domain write cap.
+        // The entire group reserves its quota at once, never waiting on a
+        // second permit while holding another session's admission.
+        for group in dirty.chunks(self.capacity.min(7)) {
+            if group.len() > 1 {
+                match self.checkpoint_group(group).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        report(error);
+                        continue;
+                    }
+                }
+            }
+            for session in group {
+                if let Err(error) = self.checkpoint_active(session.clone()).await {
+                    report(error);
+                }
+            }
+        }
+        match first {
+            Some(first) => Err(InventoryServiceError::Checkpoint {
+                failures,
+                first: Box::new(first),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    fn checkpoint_needed(&self, session: &Session) -> Result<bool, InventoryServiceError> {
+        let Some(location) = self
+            .players
+            .active_saved_location(session.uuid, session.id)?
+        else {
+            return Ok(false);
+        };
+        {
+            let gate = session.activity.admission.lock().map_err(|_| {
+                InventoryServiceError::Unavailable("inventory admission unavailable")
+            })?;
+            if let Some(error) = &gate.failure {
+                return Err(crate::managed_tasks::CleanupError(error.clone()).into());
+            }
+            if gate.closed {
+                return Ok(false);
+            }
+        }
+        // A busy writer may publish a different snapshot. Let the blocking
+        // worker recheck it under the UUID stripe instead of skipping this save.
+        match session.inventory.try_lock() {
+            Ok(state)
+                if state
+                    .as_ref()
+                    .is_none_or(|p| p.0.record.location == Some(location)) =>
+            {
+                return Ok(false);
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(InventoryServiceError::Unavailable(
+                    "inventory lock poisoned",
+                ));
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    async fn checkpoint_group(
+        self: &Arc<Self>,
+        group: &[Arc<Session>],
+    ) -> Result<bool, InventoryServiceError> {
+        let gameplay = Arc::clone(&self.gameplay).read_owned().await;
+        let mut permits = Arc::clone(&self.inflight)
+            .acquire_many_owned(group.len() as u32)
+            .await
+            .map_err(|_| InventoryServiceError::Unavailable("I/O workers stopped"))?;
+        let mut work: Vec<InventoryWork> = Vec::with_capacity(group.len());
+        for session in group {
+            let permit = permits.split(1).expect("reserved one permit per session");
+            match InventoryWork::admit(self, session, permit, None, false) {
+                Ok(admitted) => work.push(admitted),
+                Err(error) => {
+                    for admitted in work {
+                        admitted.finish(Ok(()));
+                    }
+                    return match error {
+                        InventoryServiceError::AdmissionClosed => Ok(false),
+                        error => Err(error),
+                    };
+                }
+            }
+        }
+        let service = self.clone();
+        let sessions = group.to_vec();
+        // Physical ownership survives cancellation of the awaiting tick. A
+        // panic or executor abandonment drops all unsettled guards fail-closed.
+        tokio::task::spawn_blocking(move || {
+            let result = service.write_checkpoint_group(&sessions);
+            drop(gameplay);
+            for admitted in work {
+                let cleanup = match &result {
+                    Err(error) if crate::managed_tasks::is_cleanup_failure(error) => {
+                        Err(error.to_string())
+                    }
+                    _ => Ok(()),
+                };
+                admitted.finish(cleanup);
+            }
+            result
+        })
+        .await?
+    }
+
+    fn write_checkpoint_group(
+        &self,
+        sessions: &[Arc<Session>],
+    ) -> Result<bool, InventoryServiceError> {
+        let mut stripes: Vec<_> = sessions.iter().map(|s| stripe(s.uuid)).collect();
+        stripes.sort_unstable();
+        stripes.dedup();
+        let _locks = stripes
+            .iter()
+            .map(|&index| {
+                self.stripes[index]
+                    .lock()
+                    .map_err(|_| InventoryServiceError::Unavailable("inventory I/O lock poisoned"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // All UUID stripes are held before taking any inventory lock. Another
+        // grouped save therefore cannot acquire the same players in reverse.
+        let mut current = Vec::new();
+        let mut changes = Vec::new();
+        for session in sessions {
+            if let Err(error) = ensure_open(session) {
+                tracing::warn!(%error, "Checking interrupted checkpoint individually");
+                return Ok(false);
+            }
+            let Some(location) = self
+                .players
+                .active_saved_location(session.uuid, session.id)?
+            else {
+                continue;
+            };
+            let locked = session
+                .inventory
+                .lock()
+                .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
+            let Some(player) = locked.as_ref() else {
+                continue;
+            };
+            if player.0.record.location == Some(location) {
                 continue;
             }
-            self.checkpoint_session(session).await?;
+            let mut candidate = player.0.clone();
+            candidate.record.location = Some(location);
+            changes.push((session.uuid, candidate));
+            current.push(locked);
         }
-        Ok(())
+        if changes.is_empty() {
+            return Ok(true);
+        }
+        let Some(revision) = storage_result(&self.store, self.store.save_batch(&changes))? else {
+            return Ok(false);
+        };
+        for (mut locked, (_, mut candidate)) in current.into_iter().zip(changes) {
+            candidate.revision = revision;
+            *locked = Some(SessionInventory(candidate));
+        }
+        Ok(true)
+    }
+
+    async fn checkpoint_active(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+    ) -> Result<(), InventoryServiceError> {
+        match self.checkpoint_session(session.clone(), true).await {
+            Err(InventoryServiceError::AdmissionClosed) => {
+                let gate = session.activity.admission.lock().map_err(|_| {
+                    InventoryServiceError::Unavailable("inventory admission unavailable")
+                })?;
+                if let Some(error) = &gate.failure {
+                    return Err(crate::managed_tasks::CleanupError(error.clone()).into());
+                }
+                Ok(())
+            }
+            result => result,
+        }
     }
     async fn checkpoint_session(
         self: &Arc<Self>,
         session: Arc<Session>,
+        active_only: bool,
     ) -> Result<(), InventoryServiceError> {
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
         let permit = Arc::clone(&self.inflight)
@@ -788,7 +1036,17 @@ impl InventoryService {
             let Some(current) = locked.as_mut() else {
                 return Ok(());
             };
-            let location = service.players.saved_location(session.uuid, session.id)?;
+            let location = if active_only {
+                let Some(location) = service
+                    .players
+                    .active_saved_location(session.uuid, session.id)?
+                else {
+                    return Ok(());
+                };
+                location
+            } else {
+                service.players.saved_location(session.uuid, session.id)?
+            };
             if current.0.record.location != Some(location) {
                 let mut next = current.0.record.clone();
                 next.location = Some(location);
@@ -806,27 +1064,17 @@ impl InventoryService {
         .await
     }
     pub(crate) fn open_menus(&self) -> Result<Vec<(Uuid, i32)>, InventoryServiceError> {
-        let sessions = self
+        Ok(self
             .sessions
             .lock()
             .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?
             .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut result = Vec::new();
-        for session in sessions.iter() {
-            if !session.closed.load(Ordering::Acquire)
-                && session
-                    .inventory
-                    .lock()
-                    .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?
-                    .as_ref()
-                    .is_some_and(|player| player.0.record.menu.is_some())
-            {
-                result.push((session.uuid, session.id));
-            }
-        }
-        Ok(result)
+            .filter(|s| {
+                !s.closed.load(Ordering::Acquire)
+                    && s.tick_view.load(Ordering::Acquire) & MENU_OPEN != 0
+            })
+            .map(|s| (s.uuid, s.id))
+            .collect())
     }
 
     pub(crate) fn refresh_storage(
@@ -938,11 +1186,13 @@ impl InventoryService {
         players: &[crate::players::PlayerSnapshot],
     ) -> Result<Vec<(zerqon_entities::MobKind, zerqon_entities::PlayerTarget)>, InventoryServiceError>
     {
+        if players.is_empty() {
+            return Ok(Vec::new());
+        }
         let sessions = self
             .sessions
             .lock()
-            .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?
-            .clone();
+            .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?;
         let mut result = Vec::new();
         for player in players {
             let Some(session) = sessions
@@ -951,24 +1201,10 @@ impl InventoryService {
             else {
                 continue;
             };
-            let current = session
-                .inventory
-                .lock()
-                .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
-            let Some(current) = current.as_ref() else {
-                continue;
-            };
-            let mut held = Vec::new();
-            for stack in [current.selected_stack(), &current.slots()[45]]
-                .into_iter()
-                .flatten()
-            {
-                held.push(self.catalog.item(stack.item())?.key.clone());
-            }
-            for kind in zerqon_entities::MobKind::ALL {
-                if !held.iter().any(|name| kind.eats(name)) {
-                    continue;
-                }
+            let mut mask = session.tick_view.load(Ordering::Acquire) & !MENU_OPEN;
+            while mask != 0 {
+                let kind = zerqon_entities::MobKind::ALL[mask.trailing_zeros() as usize];
+                mask &= mask - 1;
                 result.push((
                     kind,
                     zerqon_entities::PlayerTarget {
@@ -1016,6 +1252,7 @@ impl InventoryService {
         let session = Arc::new(Session {
             uuid,
             id,
+            tick_view: AtomicU64::new(0),
             inventory: Mutex::new(None),
             closed: AtomicBool::new(false),
             generation: AtomicU64::new(0),
@@ -1063,11 +1300,13 @@ impl InventoryService {
             }
             let (_, equipment) = record_packets(id, &inventory.0.record, &catalog, &crafting)?;
             ensure_open(&session)?;
+            let tick_view = equipment.tick_view(&inventory.0.record);
             *session
                 .inventory
                 .lock()
                 .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))? =
                 Some(inventory);
+            session.tick_view.store(tick_view, Ordering::Release);
             publish_equipment(&players, uuid, id, equipment)?;
             Ok::<_, InventoryServiceError>(())
         })
@@ -1247,6 +1486,78 @@ impl InventoryService {
         Ok(broken)
     }
 
+    pub async fn set_levels(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+        levels: u32,
+    ) -> Result<(), InventoryServiceError> {
+        let batch = self
+            .change(self.session_of(uuid, id)?, move |player, _| {
+                let record = &mut player.0.record;
+                record.experience = crate::menus::at_level(record.experience, levels).ok_or(
+                    InventoryServiceError::Limit("experience exceeds protocol limit"),
+                )?;
+                Ok(())
+            })
+            .await?;
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
+        Ok(())
+    }
+
+    pub async fn give_book(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+        spec: &str,
+    ) -> Result<usize, InventoryServiceError> {
+        let mut values = std::collections::BTreeMap::new();
+        for pair in spec.split(',') {
+            let (name, level) = pair
+                .split_once('=')
+                .ok_or(InventoryServiceError::Unavailable(
+                    "expected enchantment=level",
+                ))?;
+            let level = level.parse::<u8>().ok().filter(|level| *level > 0).ok_or(
+                InventoryServiceError::Limit("enchantment level must be 1..255"),
+            )?;
+            if self.catalog.enchantment_id(name).is_none()
+                || values.insert(name.to_owned(), level).is_some()
+            {
+                return Err(InventoryServiceError::Unavailable(
+                    "unknown or duplicate enchantment",
+                ));
+            }
+        }
+        let count = values.len();
+        let component = self
+            .catalog
+            .component_id("minecraft:stored_enchantments")
+            .ok_or(InventoryServiceError::Unavailable(
+                "missing stored enchantments component",
+            ))?;
+        let patch = ValidatedPatch::new(
+            [(
+                component,
+                zerqon_inventory::ComponentValue::StoredEnchantments(values),
+            )]
+            .into(),
+            Default::default(),
+            &self.catalog,
+        )?;
+        let item = self.catalog.item_id("minecraft:enchanted_book").ok_or(
+            InventoryServiceError::Unavailable("missing enchanted book item"),
+        )?;
+        let seed = ItemStack::new(item, 1, patch)?;
+        let batch = self
+            .change(self.session_of(uuid, id)?, move |player, catalog| {
+                grant_stack(player, catalog, seed, 1)
+            })
+            .await?;
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
+        Ok(count)
+    }
+
     pub async fn give(
         self: &Arc<Self>,
         uuid: Uuid,
@@ -1317,11 +1628,14 @@ impl InventoryService {
             let generation=session.generation.load(Ordering::Relaxed).checked_add(1).ok_or(InventoryServiceError::Limit("session generation exhausted"))?;
             let previous=current.as_ref().ok_or(InventoryServiceError::Unavailable("inventory is loading"))?;
             if previous.slots()!=candidate.slots()||previous.cursor()!=candidate.cursor()||previous.selected()!=candidate.selected()
+                || previous.0.record.experience != candidate.0.record.experience
                 || previous.0.record.location != candidate.0.record.location || previous.0.record.game_mode != candidate.0.record.game_mode || previous.0.record.previous_game_mode != candidate.0.record.previous_game_mode {
                 session.rate.lock().map_err(|_|InventoryServiceError::Unavailable("rate limiter poisoned"))?.admit(Instant::now())?;
                 candidate.0.revision = storage_result(&store, store.save(session.uuid,previous.0.revision,&candidate.0.record))?;
             }
+            let tick_view=equipment.tick_view(&candidate.0.record);
             *current=Some(candidate);
+            session.tick_view.store(tick_view,Ordering::Release);
             session.generation.store(generation,Ordering::Release);
             drop(current);
             if let Err(error)=publish_equipment(&players,session.uuid,session.id,equipment) { tracing::warn!(%error,uuid=%session.uuid,"Inventory committed but equipment delivery failed"); }
@@ -1375,7 +1689,7 @@ impl InventoryHandle {
     }
     pub async fn checkpoint(&self) -> Result<(), InventoryServiceError> {
         self.service
-            .checkpoint_session(Arc::clone(&self.session))
+            .checkpoint_session(Arc::clone(&self.session), false)
             .await
     }
     pub(crate) async fn reserve_mixed_io(&self) -> Result<MixedIoPermit, InventoryServiceError> {
@@ -1544,6 +1858,7 @@ impl InventoryHandle {
                         store.save(session.uuid, candidate.0.revision, &candidate.0.record),
                     )?;
                     *current = Some(candidate);
+                    session.tick_view.store(0, Ordering::Release);
                     session.generation.store(generation, Ordering::Release);
                     drop(current);
                     publish_equipment(&players, session.uuid, session.id, equipment)?;
@@ -1924,16 +2239,20 @@ fn record_packets(
         .menu
         .as_ref()
         .map(|menu| {
-            inventory.menu_contents(
-                if menu.layout() == zerqon_inventory::MenuLayout::Crafting {
-                    &record.table
-                } else {
-                    &menu.contents
+            let mut slots = inventory.menu_contents(
+                match menu.layout() {
+                    zerqon_inventory::MenuLayout::Crafting => &record.table,
+                    zerqon_inventory::MenuLayout::Anvil => &record.table[..2],
+                    _ => &menu.contents,
                 },
                 menu.layout(),
                 catalog,
                 &crafting.table_recipes,
-            )
+            )?;
+            if let Some(offer) = &menu.offer {
+                slots[2] = Some(offer.client_preview(catalog)?);
+            }
+            Ok::<_, zerqon_inventory::InventoryError>(slots)
         })
         .transpose()?;
     let mut content = vec![18];
@@ -1953,6 +2272,26 @@ fn record_packets(
         ));
     }
     let mut batch = vec![content.into(), held.into()];
+    if let Some(menu) = &record.menu
+        && menu.layout() == zerqon_inventory::MenuLayout::Anvil
+    {
+        let display = menu.offer.as_ref().map_or(0, |offer| offer.display_cost());
+        batch.push(crate::menus::property_packet(menu.id, 0, display).into());
+        if let Some(offer) = &menu.offer
+            && offer.cost >= 40
+            && record.game_mode != GameMode::Creative
+        {
+            let levels = crate::menus::experience_level(record.experience);
+            let mut message = crate::packets::system_chat(&format!(
+                "Anvil cost: {} levels (you have {levels})",
+                offer.cost
+            ));
+            if let Some(overlay) = message.last_mut() {
+                *overlay = 1;
+            }
+            batch.push(message.into());
+        }
+    }
     if let Some(menu) = &record.menu
         && let Some(progress) = &menu.cooking
     {
@@ -2005,9 +2344,22 @@ fn equipment(
             armor.worn |= piece.wears && catalog.item(stack.item())?.max_damage.is_some();
         }
     }
+    let mut food_mask = 0;
+    for stack in [inventory.selected_stack(), &inventory.slots()[45]]
+        .into_iter()
+        .flatten()
+    {
+        let item = &catalog.item(stack.item())?.key;
+        for (index, kind) in zerqon_entities::MobKind::ALL.iter().enumerate() {
+            if kind.eats(item) {
+                food_mask |= 1u64 << index;
+            }
+        }
+    }
     Ok(Equipment {
         packet: packet.into(),
         armor,
+        food_mask,
     })
 }
 
@@ -2018,6 +2370,15 @@ fn grant(
     count: u32,
 ) -> Result<(), InventoryServiceError> {
     let seed = ItemStack::new(item, 1, ValidatedPatch::default())?;
+    grant_stack(inventory, catalog, seed, count)
+}
+
+fn grant_stack(
+    inventory: &mut PlayerInventory,
+    catalog: &ItemCatalog,
+    seed: ItemStack,
+    count: u32,
+) -> Result<(), InventoryServiceError> {
     catalog.validate_stack(&seed)?;
     let maximum = catalog.effective_max_stack(&seed)?;
     let mut remaining = count;
@@ -2243,6 +2604,459 @@ mod tests {
                 _outbound: outbound,
             }
         }
+    }
+
+    #[tokio::test]
+    async fn checkpoints_coalesce_same_stripe_and_keep_sessions_after_caller_abort() {
+        let f = WorkFixture::new().await;
+        f._player.activate().unwrap();
+        let uuid = Uuid::from_u128(95);
+        assert_eq!(stripe(uuid), stripe(f.handle.session.uuid));
+        let (second, _receiver) = reserve(&f.service.players, uuid);
+        let handle = f.service.open(uuid, second.id()).await.unwrap();
+        second.activate().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let stripes = f.service.stripes.clone();
+        let holder = std::thread::spawn(move || {
+            let _held = stripes[stripe(uuid)].lock().unwrap();
+            started.send(()).unwrap();
+            rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        });
+        waiting.await.unwrap();
+        let service = f.service.clone();
+        let worker = tokio::spawn(async move { service.checkpoint_all().await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while f.service.inflight.available_permits() != 0 {
+                tokio::task::yield_now().await
+            }
+        })
+        .await
+        .unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            f.handle.session.activity.admission.lock().unwrap().active,
+            1
+        );
+        assert_eq!(handle.session.activity.admission.lock().unwrap().active, 1);
+        tx.send(()).unwrap();
+        holder.join().unwrap();
+        let permits =
+            tokio::time::timeout(Duration::from_secs(4), f.service.inflight.acquire_many(2))
+                .await
+                .unwrap()
+                .unwrap();
+        let a = f.service.store.load(f.handle.session.uuid).unwrap();
+        let b = f.service.store.load(uuid).unwrap();
+        assert_eq!(a.revision, b.revision);
+        assert!(a.record.location.is_some() && b.record.location.is_some());
+        assert_eq!(f.handle.saved_location().unwrap(), a.record.location);
+        assert_eq!(handle.saved_location().unwrap(), b.record.location);
+        drop(permits);
+        f.handle.close_and_drain().await.unwrap();
+        handle.close_and_drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoints_cover_each_tick_bucket_without_delaying_save_all() {
+        let f = WorkFixture::new().await;
+        f._player.activate().unwrap();
+        let uuid = f.handle.session.uuid;
+        let id = f.handle.session.id;
+        let slot = (id as u64) % CHECKPOINT_PERIOD;
+        let read = || f.service.store.load(uuid).unwrap().record.location;
+        f.service.checkpoint_tick(slot + 1).await.unwrap();
+        assert_eq!(read(), None);
+        f.service
+            .checkpoint_tick(slot + CHECKPOINT_PERIOD)
+            .await
+            .unwrap();
+        assert_eq!(
+            read(),
+            Some(f.service.players.saved_location(uuid, id).unwrap())
+        );
+        f._player
+            .move_to(crate::players::Position {
+                xyz: [500., 78., 0.],
+                ..Default::default()
+            })
+            .unwrap();
+        f.service.checkpoint_all().await.unwrap();
+        assert_eq!(read().unwrap().xyz, [500., 78., 0.]);
+        f._player
+            .move_to(crate::players::Position {
+                xyz: [501., 78., 0.],
+                ..Default::default()
+            })
+            .unwrap();
+        f.handle.checkpoint().await.unwrap();
+        f.handle.close_and_drain().await.unwrap();
+        assert_eq!(read().unwrap().xyz, [501., 78., 0.]);
+    }
+
+    #[tokio::test]
+    async fn checkpoints_report_storage_errors_and_finish_remaining_sessions() {
+        let f = WorkFixture::new().await;
+        f._player.activate().unwrap();
+        let uuid = Uuid::from_u128(32);
+        let (second, _receiver) = reserve(&f.service.players, uuid);
+        let handle = f.service.open(uuid, second.id()).await.unwrap();
+        second.activate().unwrap();
+        let failed_uuid = f.handle.session.uuid;
+        let original = f.service.store.load(failed_uuid).unwrap();
+        let mut winner = original.record.clone();
+        winner.experience = 99;
+        f.service
+            .store
+            .save(failed_uuid, original.revision, &winner)
+            .unwrap();
+        let error = f.service.checkpoint_all().await.unwrap_err();
+        assert!(crate::managed_tasks::is_cleanup_failure(&error));
+        assert_eq!(
+            f.service.store.load(failed_uuid).unwrap().record.experience,
+            99
+        );
+        assert!(
+            f.service
+                .store
+                .load(uuid)
+                .unwrap()
+                .record
+                .location
+                .is_some()
+        );
+        assert!(f.handle.close_and_drain().await.is_err());
+        handle.close_and_drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoints_ignore_a_reconnected_uuid_with_different_session_id() {
+        let f = WorkFixture::new().await;
+        let uuid = f.handle.session.uuid;
+        drop(f._player);
+        let (replacement, _receiver) = reserve(&f.service.players, uuid);
+        replacement.activate().unwrap();
+        f.service.checkpoint_all().await.unwrap();
+        assert!(
+            f.service
+                .store
+                .load(uuid)
+                .unwrap()
+                .record
+                .location
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn tick_views_read_only_published_main_hand_offhand_and_menu_while_writer_is_busy() {
+        use zerqon_entities::MobKind;
+        let directory = tempfile::tempdir().unwrap();
+        let players = Players::new(1, 64.0, 159, Arc::new(EntityIds::default()));
+        let catalog = Arc::new(
+            ItemCatalog::from_definitions(
+                ["minecraft:wheat", "minecraft:carrot"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| ItemDef {
+                        id: ItemId(i as u32 + 1),
+                        key: name.into(),
+                        max_stack: 64,
+                        max_damage: None,
+                    })
+                    .collect(),
+                vec![],
+            )
+            .unwrap(),
+        );
+        let service = test_service(
+            directory.path().to_owned(),
+            catalog,
+            players.clone(),
+            1,
+            Arc::new(RwLock::new(())),
+            Lifecycle::new(),
+            test_crafting_data(),
+        )
+        .unwrap();
+        let uuid = Uuid::from_u128(100);
+        let (player, _receiver) = reserve(&players, uuid);
+        let handle = Arc::new(service.open(uuid, player.id()).await.unwrap());
+        player.activate().unwrap();
+        service.give(uuid, player.id(), "wheat", 1).await.unwrap();
+        service
+            .change(handle.session.clone(), |inv, catalog| {
+                inv.set_slot(
+                    catalog,
+                    45,
+                    Some(ItemStack::new(ItemId(2), 1, ValidatedPatch::default())?),
+                )?;
+                inv.0.record.menu = Some(crate::menus::OpenMenu {
+                    id: 1,
+                    kind: crate::menus::MenuKind::Crafting {
+                        position: [0, 64, 0],
+                    },
+                    view: Default::default(),
+                    contents: vec![],
+                    cooking: None,
+                    menu_type: 1,
+                    title: "Crafting".into(),
+                    rename: None,
+                    offer: None,
+                    offer_host: None,
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let snapshots = players.snapshots().unwrap();
+        let mut stale = snapshots.clone();
+        stale[0].id += 1;
+        assert!(service.food_targets(&stale).unwrap().is_empty());
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sender = handle.clone();
+        let task =
+            tokio::spawn(async move { sender.test_blocked_change(start_tx, release_rx).await });
+        start_rx.await.unwrap();
+        let targets = || {
+            service
+                .food_targets(&snapshots)
+                .unwrap()
+                .into_iter()
+                .map(|(kind, _)| kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(targets(), vec![MobKind::Pig, MobKind::Cow, MobKind::Sheep]);
+        assert_eq!(service.open_menus().unwrap(), vec![(uuid, player.id())]);
+        release_tx.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(targets(), vec![MobKind::Pig]);
+        handle.close_and_drain().await.unwrap();
+        assert!(targets().is_empty());
+        assert!(service.open_menus().unwrap().is_empty());
+        drop(handle);
+        let restored = service.open(uuid, player.id()).await.unwrap();
+        assert_eq!(targets(), vec![MobKind::Pig]);
+        restored.close_and_drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoints_continue_after_an_ordinary_close() {
+        let f = WorkFixture::new().await;
+        f._player.activate().unwrap();
+        let uuid = Uuid::from_u128(32);
+        let (second, _receiver) = reserve(&f.service.players, uuid);
+        let handle = f.service.open(uuid, second.id()).await.unwrap();
+        second.activate().unwrap();
+        f.handle.close_and_drain().await.unwrap();
+        f.service.checkpoint_all().await.unwrap();
+        let saved = f.service.store.load(uuid).unwrap().record.location;
+        assert_eq!(
+            saved,
+            Some(f.service.players.saved_location(uuid, second.id()).unwrap())
+        );
+        handle.close_and_drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unchanged_checkpoints_do_not_consume_a_worker_permit() {
+        let f = WorkFixture::new().await;
+        f._player.activate().unwrap();
+        f.service.checkpoint_all().await.unwrap();
+        let permits = f.service.inflight.acquire_many(2).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(100), f.service.checkpoint_all())
+            .await
+            .expect("stationary session queued I/O")
+            .unwrap();
+        drop(permits);
+    }
+
+    #[tokio::test]
+    #[ignore = "local comparison of a 50-record checkpoint with deferred sync"]
+    async fn measure_fifty_dirty_checkpoints() {
+        let directory = tempfile::tempdir().unwrap();
+        let world =
+            Arc::new(zerqon_world::WorldStore::open(directory.path().join("world")).unwrap());
+        world.set_deferred_sync(true);
+        let storage =
+            Arc::new(PlayerStorage::new(world.clone(), catalog(), GameMode::Creative).unwrap());
+        let ids = Arc::new(EntityIds::default());
+        let players = Players::new(50, 64.0, 159, ids.clone());
+        let service = InventoryService::new(
+            storage,
+            players.clone(),
+            50,
+            Arc::new(RwLock::new(())),
+            Lifecycle::new(),
+            test_crafting_data(),
+        )
+        .unwrap();
+        let mut online = Vec::new();
+        for i in 0..50 {
+            ids.advance_past(i * 100).unwrap();
+            let uuid = Uuid::from_u128((i + 1) as u128);
+            let (player, rx) = reserve(&players, uuid);
+            assert_eq!(player.id() % 100, 1);
+            let handle = service.open(uuid, player.id()).await.unwrap();
+            player.activate().unwrap();
+            online.push((player, handle, rx));
+        }
+        let mut measurements = [Vec::new(), Vec::new()];
+        for round in 0..40 {
+            let x = f64::from(round) + 0.5;
+            for (p, _, _) in &online {
+                p.move_to(crate::players::Position {
+                    xyz: [x, 64., 0.5],
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let started = Instant::now();
+            if round % 2 == 0 {
+                for (_, h, _) in &online {
+                    if service.checkpoint_needed(&h.session).unwrap() {
+                        service.checkpoint_active(h.session.clone()).await.unwrap();
+                    }
+                }
+            } else {
+                service.checkpoint_tick(1).await.unwrap();
+            }
+            measurements[round as usize % 2].push(started.elapsed());
+            world.sync().unwrap();
+            let revisions: std::collections::BTreeSet<_> = online
+                .iter()
+                .map(|(_, h, _)| {
+                    let saved = service.store.load(h.session.uuid).unwrap();
+                    assert_eq!(saved.record.location.unwrap().xyz[0], x);
+                    saved.revision
+                })
+                .collect();
+            assert_eq!(revisions.len(), if round % 2 == 0 { 50 } else { 8 });
+        }
+        for (mode, mut times) in ["individual", "grouped"].into_iter().zip(measurements) {
+            times.sort();
+            eprintln!(
+                "50 dirty records, 20 rounds, deferred, {mode}: p50={:?} p95={:?} max={:?}",
+                times[9], times[18], times[19]
+            );
+        }
+        assert!(service.lifecycle.pending().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "local 1000-session storage and inventory scan measurement"]
+    async fn measure_inventory_maintenance() {
+        let directory = tempfile::tempdir().unwrap();
+        let players = Players::new(1000, 64.0, 159, Arc::new(EntityIds::default()));
+        let world =
+            Arc::new(zerqon_world::WorldStore::open(directory.path().join("world")).unwrap());
+        let storage =
+            Arc::new(PlayerStorage::new(world.clone(), catalog(), GameMode::Creative).unwrap());
+        let service = InventoryService::new(
+            storage,
+            players.clone(),
+            1000,
+            Arc::new(RwLock::new(())),
+            Lifecycle::new(),
+            test_crafting_data(),
+        )
+        .unwrap();
+        let mut online = Vec::new();
+        for n in 1..=1000 {
+            let uuid = Uuid::from_u128(n);
+            let (player, receiver) = reserve(&players, uuid);
+            let handle = service.open(uuid, player.id()).await.unwrap();
+            player.activate().unwrap();
+            online.push((player, handle, receiver));
+        }
+        let snapshots = players.snapshots().unwrap();
+        let started = Instant::now();
+        service.checkpoint_all().await.unwrap();
+        let dirty = started.elapsed();
+        let mut idle = Vec::new();
+        for _ in 0..7 {
+            let started = Instant::now();
+            service.checkpoint_all().await.unwrap();
+            idle.push(started.elapsed());
+        }
+        idle.sort();
+        let started = Instant::now();
+        for _ in 0..100 {
+            assert!(service.food_targets(&snapshots).unwrap().is_empty());
+        }
+        let food = started.elapsed();
+        let started = Instant::now();
+        for _ in 0..100 {
+            assert!(service.open_menus().unwrap().is_empty());
+        }
+        let menus = started.elapsed();
+        eprintln!(
+            "1000 sessions: first checkpoint {dirty:?}, idle median {:?}, 100 food scans {food:?}, 100 menu scans {menus:?}",
+            idle[3]
+        );
+        for deferred in [false, true] {
+            world.set_deferred_sync(deferred);
+            let (stop, ended) = std::sync::mpsc::channel::<()>();
+            let sync = deferred.then(|| {
+                let store = world.clone();
+                std::thread::spawn(move || {
+                    while matches!(
+                        ended.recv_timeout(Duration::from_millis(50)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        store.sync().unwrap();
+                    }
+                    store.sync().unwrap();
+                })
+            });
+            for (player, _, _) in &online {
+                player
+                    .move_to(crate::players::Position {
+                        xyz: [if deferred { 2. } else { 1. }, 65., 1.],
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            let mut ticks = Vec::new();
+            for tick in 1..=CHECKPOINT_PERIOD {
+                let started = Instant::now();
+                service.checkpoint_tick(tick).await.unwrap();
+                ticks.push(started.elapsed());
+                if deferred {
+                    tokio::time::sleep(Duration::from_millis(50).saturating_sub(started.elapsed()))
+                        .await;
+                }
+            }
+            drop(stop);
+            if let Some(sync) = sync {
+                sync.join().unwrap();
+            }
+            for (player, handle, _) in &online {
+                let saved = service
+                    .store
+                    .load(handle.session.uuid)
+                    .unwrap()
+                    .record
+                    .location;
+                assert_eq!(
+                    saved,
+                    Some(
+                        players
+                            .saved_location(handle.session.uuid, player.id())
+                            .unwrap()
+                    )
+                );
+            }
+            ticks.sort();
+            eprintln!(
+                "1000 dirty sessions in 100 ticks, deferred={deferred}: p50={:?} p95={:?} p99={:?} max={:?}",
+                ticks[49], ticks[94], ticks[98], ticks[99]
+            );
+        }
+        assert_eq!(online.len(), 1000);
+        assert!(service.lifecycle.pending().is_empty());
     }
 
     fn mixed_key(fixture: &WorkFixture) -> SessionKey {

@@ -1176,6 +1176,7 @@ async fn install_java_join_probe(fixture: &mut Fixture, provider: &Arc<ControlPr
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
+            paper_1_21_11_preview: false,
         },
         runtime,
         &fixture.state.lifecycle,

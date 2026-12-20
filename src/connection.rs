@@ -32,6 +32,8 @@ use zerqon_protocol::{
 };
 use zerqon_world::Dimension;
 
+mod proxy_protocol;
+
 #[cfg(test)]
 mod budget_wire_tests;
 #[cfg(test)]
@@ -94,9 +96,16 @@ impl Writer {
         if framed.is_empty() {
             return Ok(());
         }
+        self.send_frame(&framed).await
+    }
+
+    async fn send_frame(&mut self, framed: &[u8]) -> Result<()> {
+        if *self.shutdown.borrow() {
+            return Err("server stopping".into());
+        }
         tokio::select! {
             result = timeout(self.deadline, async {
-                self.io.write_all(&framed).await?;
+                self.io.write_all(framed).await?;
                 self.io.flush().await
             }) => { result??; Ok(()) },
             _ = self.shutdown.changed() => Err("server stopping".into()),
@@ -120,9 +129,10 @@ impl<T> Drop for AbortTask<T> {
     }
 }
 
-pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
+pub async fn handle(mut socket: TcpStream, state: Arc<State>) -> Result<()> {
     socket.set_nodelay(true)?;
-    let peer = socket.peer_addr().ok().map(|address| address.ip());
+    let peer =
+        proxy_protocol::client_ip(&mut socket, &state.settings, state.shutdown.subscribe()).await?;
     let (read, write) = socket.into_split();
     let deadline = Duration::from_secs(state.settings.connection_timeout_seconds);
     let mut reader = Reader {
@@ -161,12 +171,11 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
     if intent != 2 && intent != 3 {
         return Err("unsupported handshake intent".into());
     }
-    if let Some(ip) = peer
-        && !state
-            .throttle
-            .lock()
-            .map_err(|_| "connection throttle poisoned")?
-            .admit(ip, std::time::Instant::now())
+    if !state
+        .throttle
+        .lock()
+        .map_err(|_| "connection throttle poisoned")?
+        .admit(peer, std::time::Instant::now())
     {
         return login_disconnect(
             &mut writer,
@@ -248,7 +257,7 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
         .access
         .lock()
         .map_err(|_| "access lists poisoned")?
-        .check(profile.uuid, peer, state.is_operator(profile.uuid));
+        .check(profile.uuid, Some(peer), state.is_operator(profile.uuid));
     if let Err(denial) = denial {
         tracing::info!(player = %profile.name, ip = ?peer, reason = denial.message(), "Login denied");
         return login_disconnect(&mut writer, &denial.message()).await;
@@ -371,7 +380,7 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
     )
     .await?;
     configuration_send(&mut writer, &packets::known_packs(), &client_profile).await?;
-    let mut known = false;
+    let mut known = None;
     for _ in 0..32 {
         let packet = configuration_packet(&mut reader, &client_profile).await?;
         let mut view = packet.as_slice();
@@ -381,15 +390,17 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
                 if !(0..=16).contains(&count) {
                     return Err("invalid known packs".into());
                 }
+                let mut has_core = false;
                 for _ in 0..count {
                     let namespace = get_string(&mut view, 32767)?;
                     let id = get_string(&mut view, 32767)?;
                     let version = get_string(&mut view, 32767)?;
-                    known |= namespace == "minecraft" && id == "core" && version == "26.3";
+                    has_core |= namespace == "minecraft" && id == "core" && version == "26.3";
                 }
                 if !view.is_empty() {
                     return Err("trailing known packs".into());
                 }
+                known = Some(has_core);
                 break;
             }
             0 => {}
@@ -409,7 +420,12 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
             _ => return Err("unexpected configuration packet".into()),
         }
     }
-    if !known {
+    let data = state.data.as_ref().ok_or("game data unavailable")?;
+    let configuration = if known.ok_or("missing known packs response")? {
+        data.configuration_packets()
+    } else if let Some(full) = data.full_configuration_packets() {
+        full
+    } else {
         configuration_send(
             &mut writer,
             &disconnect(2, "The client must provide Minecraft 26.3 built-in data"),
@@ -417,7 +433,7 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
         )
         .await?;
         return Ok(());
-    }
+    };
     match client_profile.finish(std::time::Instant::now()) {
         Ok(profile) => tracing::debug!(?profile, "Client capability negotiation complete"),
         Err(error) => {
@@ -430,14 +446,13 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
             return Ok(());
         }
     }
-    let data = state.data.as_ref().ok_or("game data unavailable")?;
     configuration_send(
         &mut writer,
         &packets::configuration_brand(&state.settings.server_brand),
         &client_profile,
     )
     .await?;
-    for packet in data.configuration_packets() {
+    for packet in configuration {
         configuration_send(&mut writer, packet, &client_profile).await?;
     }
     let mut finished = false;
@@ -470,10 +485,8 @@ pub async fn handle(socket: TcpStream, state: Arc<State>) -> Result<()> {
         return Err("configuration did not finish".into());
     }
     configuration_deadline(&client_profile)?;
-    if let Some(ip) = peer
-        && let Ok(mut addresses) = state.addresses.lock()
-    {
-        addresses.insert(profile.uuid, ip);
+    if let Ok(mut addresses) = state.addresses.lock() {
+        addresses.insert(profile.uuid, peer);
     }
     let session = crate::player_session::ConnectionSession::new(
         Arc::clone(&state),
@@ -689,6 +702,7 @@ impl PendingChunk {
         epoch: u64,
         deadline: Instant,
         stop: crate::lifecycle::StopToken,
+        compression: Option<usize>,
     ) -> Self {
         let world = Arc::clone(world);
         let snapshot = crate::runtime::ChunkSnapshotFence::default();
@@ -700,7 +714,7 @@ impl PendingChunk {
             snapshot,
             completion: Box::pin(async move {
                 world
-                    .prepare_packet_with_fence(x, z, &stop, deadline, worker_snapshot)
+                    .prepare_transfer(x, z, &stop, deadline, worker_snapshot, compression)
                     .await
             }),
         }
@@ -722,7 +736,29 @@ async fn send_outbound_batch(
         return Err(Kicked.into());
     }
     if inventory.allow_outbound(&batch) {
-        writer.send_all(batch).await?;
+        writer.send_all(batch.wire_packets()).await?;
+    }
+    Ok(())
+}
+
+/// During a large join the socket can be ready for hundreds of cached chunks.
+/// Service an existing backlog first, but bound the burst so a stream of
+/// broadcasts cannot starve Keep Alive, client input or chunk preparation.
+async fn relieve_backlog(
+    writer: &mut Writer,
+    inventory: &InventoryHandle,
+    outbound: &mut mpsc::Receiver<PacketBatch>,
+    pending: Option<&crate::runtime::ChunkSnapshotFence>,
+    held: Option<&PacketBatch>,
+) -> Result<()> {
+    if held.is_some() || pending.is_some() || outbound.len() < 8 {
+        return Ok(());
+    }
+    for _ in 0..8 {
+        let Ok(batch) = outbound.try_recv() else {
+            break;
+        };
+        send_outbound_batch(writer, inventory, batch).await?;
     }
     Ok(())
 }
@@ -769,7 +805,11 @@ async fn publish_prepared_chunk(
             if preparing.epoch == play.stream_epoch
                 && play.desired.contains(&(preparing.x, preparing.z))
             {
-                writer.send(packet.bytes()).await?;
+                if packet.framed {
+                    writer.send_frame(packet.bytes()).await?;
+                } else {
+                    writer.send(packet.bytes()).await?;
+                }
                 play.loaded.insert((preparing.x, preparing.z));
                 play.chunk_count += 1;
             }
@@ -781,6 +821,68 @@ async fn publish_prepared_chunk(
         send_outbound_batch(writer, inventory, batch).await?;
     }
     Ok(())
+}
+
+/// Maintain the same FIFO and chunk publication fence while an ordered world
+/// operation waits for its turn. The next gameplay packet remains unread.
+struct GameplayOutput<'a> {
+    writer: &'a mut Writer,
+    inventory: &'a InventoryHandle,
+    outbound: &'a mut mpsc::Receiver<PacketBatch>,
+    pending: &'a mut Option<PendingChunk>,
+    held: &'a mut Option<PacketBatch>,
+}
+
+impl GameplayOutput<'_> {
+    /// Cancel the old chunk snapshot and deliver only the old world's prefix
+    /// before the respawn packet. Leave later packets queued for the new world.
+    async fn finish_previous_dimension(&mut self, before_change: usize) -> Result<()> {
+        self.pending.take();
+        if let Some(batch) = self.held.take() {
+            send_outbound_batch(self.writer, self.inventory, batch).await?;
+        }
+        for _ in 0..before_change {
+            let batch = self.outbound.try_recv()?;
+            send_outbound_batch(self.writer, self.inventory, batch).await?;
+        }
+        Ok(())
+    }
+
+    async fn wait<T>(&mut self, play: &mut PlayState, work: impl Future<Output = T>) -> Result<T> {
+        let (done, mut completed) = tokio::sync::oneshot::channel();
+        let operation = async {
+            let result = work.await;
+            // A transport failure may already have stopped the reader.
+            let _ = done.send(());
+            result
+        };
+        let publish = async {
+            loop {
+                let fenced = self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|chunk| chunk.snapshot.started());
+                tokio::select! {
+                    biased;
+                    _ = &mut completed => break Result::Ok(()),
+                    result = async { self.pending.as_mut().expect("chunk branch is enabled").completion.as_mut().await }, if self.pending.is_some() => {
+                        let chunk = self.pending.take().expect("chunk branch is enabled");
+                        publish_prepared_chunk(self.writer, self.inventory, play, chunk, result, self.held).await?;
+                    },
+                    batch = self.outbound.recv(), if self.held.is_none() && !fenced => {
+                        let batch = batch.ok_or("outbound channel closed")?;
+                        let snapshot = self.pending.as_ref().map(|chunk| &chunk.snapshot);
+                        hold_or_send_outbound(self.writer, self.inventory, batch, snapshot, self.held).await?;
+                    },
+                }
+            }
+        };
+        // Never cancel an admitted transaction on a socket error, or interrupt
+        // a partially written frame on commit. Poll both until they settle.
+        let (result, delivery) = tokio::join!(biased; operation, publish);
+        delivery?;
+        Ok(result)
+    }
 }
 
 async fn play(
@@ -871,9 +973,6 @@ async fn play(
             .close_inventory(profile.uuid, registration.id(), inventory)
             .await?;
     }
-    if let Some(mobs) = state.mobs_in(dimension) {
-        mobs.synchronize().await?;
-    }
     let commands = state.command_names(state.player_level(profile.uuid));
     writer
         .send(&packets::command_tree(
@@ -941,7 +1040,17 @@ async fn play(
     let teleport_id = 1i32;
     let last_ack_sequence = 0_u64;
     let mut command: Option<crate::player_session::CommandReceipt> = None;
-    let mut join = Some(Box::pin(session.join()));
+    // The session is already visible to other players. Poll the initial
+    // mob snapshot alongside the network queues, before the plugin Join
+    // callback. Do not let a queued mob tick stall the socket reader.
+    let initial_mobs = state.mobs_in(dimension).cloned();
+    let observer = (profile.uuid, registration.id());
+    let mut join = Some(Box::pin(async move {
+        if let Some(mobs) = initial_mobs {
+            mobs.synchronize(observer.0, observer.1).await?;
+        }
+        session.join().await
+    }));
     let mut deferred = VecDeque::<ReceivedPacket>::new();
     let mut deferred_commands = 0_usize;
     let boundary_notice = false;
@@ -998,6 +1107,16 @@ async fn play(
     let _control_binding = session.bind_control(control_sender)?;
     let mut wake_events = registration.wake_events()?;
     loop {
+        if join.is_some() || play.streaming {
+            relieve_backlog(
+                &mut writer,
+                inventory,
+                &mut outbound,
+                pending_chunk.as_ref().map(|chunk| &chunk.snapshot),
+                held_outbound.as_ref(),
+            )
+            .await?;
+        }
         let command_running = command.is_some();
         let joining = join.is_some();
         let ordered_work_pending = command_running || joining;
@@ -1012,14 +1131,17 @@ async fn play(
                 let position=*wake_events.borrow_and_update();
                 if let Some(position)=position && registration.health()?>0.0 && let Some(target)=registration.take_travel()? && let Some(next)=state.world_in(target){
                     leave_dimension(&state,profile.uuid,registration.id(),inventory).await;
-                    {
+                    let before_change = {
                         let _gameplay=state.gameplay.write().await;
-                        state.players.change_dimension(profile.uuid,registration.id(),target,position)?;
-                    }
+                        state.players.change_dimension(profile.uuid,registration.id(),target,position,&outbound)?
+                    };
+                    GameplayOutput {
+                        writer: &mut writer, inventory, outbound: &mut outbound,
+                        pending: &mut pending_chunk, held: &mut held_outbound,
+                    }.finish_previous_dimension(before_change).await?;
                     let location=state.players.saved_location(profile.uuid,registration.id())?;
                     dimension=target;
                     world=next;
-                    pending_chunk.take();
                     arrive(&state,&mut writer,inventory,&mut play,&chunk_sender,dimension,position,(location.health,i32::from(location.hunger.level),location.hunger.saturation)).await?;
                     play.portal=PortalTimer::default();
                     continue;
@@ -1048,7 +1170,15 @@ async fn play(
                 continue;
             },
             _=shutdown.changed()=>{writer.send(&disconnect(32,"Server stopping")).await?;return Ok(());},
-            _=disconnected.changed()=>return Err("outbound queue exceeded".into()),
+            _=disconnected.changed()=>{
+                tracing::debug!(
+                    player = %profile.name, joining, streaming = play.streaming,
+                    loaded = play.loaded.len(), queued = outbound.len(),
+                    chunk_pending, hold_publication, command_running,
+                    "Outbound disconnect at play loop"
+                );
+                return Err("outbound queue exceeded".into());
+            },
             outcome=async { pending_notice.as_mut().expect("notice branch is enabled").completion.as_mut().await }, if notice_pending => {
                 let notice = pending_notice.take().expect("notice branch is enabled");
                 match outcome {
@@ -1095,8 +1225,11 @@ async fn play(
             event=chunk_events.recv(), if !chunk_pending=>{
                 let event = event.ok_or("chunk stream stopped")?;
                 if event.epoch != play.stream_epoch { continue; }
+                if let ChunkEvent::Begin(x, z) = &event.event {
+                    registration.begin_chunk_view((*x, *z))?;
+                }
                 if let ChunkEvent::Chunk { x, z } = event.event {
-                    pending_chunk = Some(PendingChunk::new(world, x, z, event.epoch, Instant::now()+writer.deadline, state.lifecycle.token()));
+                    pending_chunk = Some(PendingChunk::new(world, x, z, event.epoch, Instant::now()+writer.deadline, state.lifecycle.token(), writer.compression));
                 } else if write_chunk_event(event.event,&mut writer,world,&mut play.loaded,&mut play.chunk_count).await?{play.streaming=false;}
                 continue;
             },
@@ -1176,6 +1309,7 @@ async fn play(
                     | 41
                     | 42
                     | 43
+                    | 49
                     | 54
                     | 57
                     | 66
@@ -1203,6 +1337,14 @@ async fn play(
             && sequence > play.last_ack_sequence
             && !wake_events.has_changed()?
             && registration.can_interact()?;
+        let mut output = GameplayOutput {
+            writer: &mut writer,
+            inventory,
+            outbound: &mut outbound,
+            pending: &mut pending_chunk,
+            held: &mut held_outbound,
+        };
+        let edit = |action| state.edit_block(profile.uuid, registration.id(), inventory, action);
         match id {
             42 => {
                 let entity = get_varint(&mut view)?;
@@ -1261,31 +1403,28 @@ async fn play(
                 state
                     .close_inventory(profile.uuid, registration.id(), inventory)
                     .await?;
-                if let Some(batch) = held_outbound.take() {
-                    send_outbound_batch(&mut writer, inventory, batch).await?;
-                }
-                while let Ok(batch) = outbound.try_recv() {
-                    send_outbound_batch(&mut writer, inventory, batch).await?;
-                }
-                let position = {
+                let (position, before_change) = {
                     let _gameplay = state.gameplay.write().await;
                     let position = respawn_point(&state, inventory).await?;
-                    if dimension != Dimension::Overworld {
+                    let before_change = if dimension != Dimension::Overworld {
                         state.players.change_dimension(
                             profile.uuid,
                             registration.id(),
                             Dimension::Overworld,
                             position,
-                        )?;
-                    }
+                            output.outbound,
+                        )?
+                    } else {
+                        output.outbound.len()
+                    };
                     if !registration.respawn(position)? {
                         continue;
                     }
-                    position
+                    (position, before_change)
                 };
+                output.finish_previous_dimension(before_change).await?;
                 dimension = Dimension::Overworld;
                 world = overworld;
-                pending_chunk.take();
                 arrive(
                     &state,
                     &mut writer,
@@ -1307,7 +1446,7 @@ async fn play(
                 }
                 writer.send(&packets::abilities(mode, play.flying)).await?;
             }
-            18 | 19 | 54 | 57 => {
+            18 | 19 | 49 | 54 | 57 => {
                 play.inventory_count += 1;
                 if play.inventory_count > 64 {
                     if play.inventory_count == 65 {
@@ -1418,18 +1557,16 @@ async fn play(
                         "minecraft:bucket" | "minecraft:water_bucket" | "minecraft:lava_bucket"
                     )
                 {
-                    let result = state
-                        .edit_block(
-                            profile.uuid,
-                            registration.id(),
-                            inventory,
-                            BlockInteraction::Bucket {
+                    let result = output
+                        .wait(
+                            &mut play,
+                            edit(BlockInteraction::Bucket {
                                 hand,
                                 rotation: [yaw, pitch],
                                 item,
-                            },
+                            }),
                         )
-                        .await;
+                        .await?;
                     block_response(
                         &state,
                         profile.uuid,
@@ -1497,14 +1634,9 @@ async fn play(
                 )) {
                     Err("Block is outside the loaded terrain".into())
                 } else {
-                    state
-                        .edit_block(
-                            profile.uuid,
-                            registration.id(),
-                            inventory,
-                            BlockInteraction::Place(request),
-                        )
-                        .await
+                    output
+                        .wait(&mut play, edit(BlockInteraction::Place(request)))
+                        .await?
                 };
                 block_response(&state, profile.uuid, registration.id(), sequence, result)?;
             }
@@ -1674,14 +1806,20 @@ async fn play(
                             .await?;
                             return Ok(());
                         }
-                        {
-                            let _gameplay = state.gameplay.read().await;
+                        if let Ok(_gameplay) = state.gameplay.try_read() {
                             registration.move_to(next)?;
+                        } else {
+                            output
+                                .wait(&mut play, async {
+                                    let _gameplay = state.gameplay.read().await;
+                                    registration.move_to(next)
+                                })
+                                .await??;
                         }
                         play.position = (x, y, z);
                         play.rotation = next_rotation;
                         if let Some((to, arrival)) =
-                            portal_check(&state, world, dimension, &mut play, inventory).await?
+                            portal_check(&state, world, dimension, &mut play, &mut output).await?
                             && let Some(target) = state.world_in(to)
                         {
                             leave_dimension(&state, profile.uuid, registration.id(), inventory)
@@ -1689,19 +1827,20 @@ async fn play(
                             let location = state
                                 .players
                                 .saved_location(profile.uuid, registration.id())?;
-                            {
+                            let before_change = {
                                 let _gameplay = state.gameplay.write().await;
                                 state.players.change_dimension(
                                     profile.uuid,
                                     registration.id(),
                                     to,
                                     arrival,
-                                )?;
-                            }
+                                    output.outbound,
+                                )?
+                            };
+                            output.finish_previous_dimension(before_change).await?;
                             tracing::info!(player = %profile.name, from = dimension.key(), to = to.key(), "Player changed dimension");
                             dimension = to;
                             world = target;
-                            pending_chunk.take();
                             arrive(
                                 &state,
                                 &mut writer,
@@ -1868,14 +2007,9 @@ async fn play(
                         && inventory.modes()?.0 == crate::game_mode::GameMode::Creative
                     {
                         play.mining = None;
-                        state
-                            .edit_block(
-                                profile.uuid,
-                                registration.id(),
-                                inventory,
-                                BlockInteraction::Break(request),
-                            )
-                            .await
+                        output
+                            .wait(&mut play, edit(BlockInteraction::Break(request)))
+                            .await?
                     } else if action == PlayerAction::StartDestroyBlock {
                         play.mining = None;
                         let position = request.block;
@@ -1904,18 +2038,16 @@ async fn play(
                         match start {
                             Ok((expected, held, mining)) => {
                                 if mining.ticks == 0 {
-                                    state
-                                        .edit_block(
-                                            profile.uuid,
-                                            registration.id(),
-                                            inventory,
-                                            BlockInteraction::Mined {
+                                    output
+                                        .wait(
+                                            &mut play,
+                                            edit(BlockInteraction::Mined {
                                                 request,
                                                 expected,
                                                 held,
-                                            },
+                                            }),
                                         )
-                                        .await
+                                        .await?
                                 } else {
                                     let airborne =
                                         if state.players.snapshot_of(profile.uuid)?.is_some_and(
@@ -1948,18 +2080,16 @@ async fn play(
                                     && attempt.started.elapsed() + Duration::from_millis(100)
                                         >= attempt.duration =>
                             {
-                                state
-                                    .edit_block(
-                                        profile.uuid,
-                                        registration.id(),
-                                        inventory,
-                                        BlockInteraction::Mined {
+                                output
+                                    .wait(
+                                        &mut play,
+                                        edit(BlockInteraction::Mined {
                                             request,
                                             expected: attempt.expected,
                                             held: attempt.held,
-                                        },
+                                        }),
                                     )
-                                    .await
+                                    .await?
                             }
                             _ => Err("Block mining has not finished".into()),
                         }
@@ -2005,7 +2135,7 @@ async fn portal_check(
     world: &World,
     dimension: Dimension,
     play: &mut PlayState,
-    inventory: &InventoryHandle,
+    output: &mut GameplayOutput<'_>,
 ) -> Result<Option<(Dimension, Position)>> {
     let feet = [
         play.position.0.floor() as i32,
@@ -2013,23 +2143,42 @@ async fn portal_check(
         play.position.2.floor() as i32,
     ];
     if play.portal.block != Some(feet) {
-        play.portal.block = Some(feet);
-        let here = if (-64..319).contains(&feet[1]) {
+        let here = if (zerqon_world::MIN_Y
+            ..zerqon_world::MIN_Y + zerqon_world::WORLD_HEIGHT as i32 - 1)
+            .contains(&feet[1])
+        {
             let blocks = state.blocks.as_ref().ok_or("block catalog unavailable")?;
-            world
-                .read_blocks(vec![feet, [feet[0], feet[1] + 1, feet[2]]])
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .find_map(|id| {
-                    blocks
-                        .state(zerqon_blocks::StateId(id))
-                        .ok()
-                        .and_then(|block| PortalKind::of_block(block.key()))
-                })
+            let states = match world.cached_portal_states(feet)? {
+                Some(states) => states,
+                None => {
+                    let head = [feet[0], feet[1] + 1, feet[2]];
+                    match output
+                        .wait(play, world.read_blocks(vec![feet, head]))
+                        .await?
+                    {
+                        Ok(states) => states.try_into().map_err(|_| "incomplete portal read")?,
+                        Err(error) => {
+                            world.check_available()?;
+                            // A worker failure is not an empty block. Forget
+                            // the old probe and retry on the next position.
+                            tracing::debug!(?feet, %error, "Portal read deferred");
+                            play.portal.block = None;
+                            play.portal.here = None;
+                            return Ok(None);
+                        }
+                    }
+                }
+            };
+            let mut here = None;
+            for id in states {
+                let block = blocks.state(zerqon_blocks::StateId(id))?;
+                here = here.or_else(|| PortalKind::of_block(block.key()));
+            }
+            here
         } else {
             None
         };
+        play.portal.block = Some(feet);
         if here != play.portal.here {
             if here.is_some() && play.portal.here.is_some() {
                 play.portal.blocked = false;
@@ -2045,6 +2194,7 @@ async fn portal_check(
     if play.portal.blocked {
         return Ok(None);
     }
+    let inventory = output.inventory;
     let (mode, _) = inventory.modes()?;
     let wait = if kind == PortalKind::Nether && mode != crate::game_mode::GameMode::Creative {
         80
@@ -2062,8 +2212,12 @@ async fn portal_check(
         pitch: play.rotation.1,
         on_ground: true,
     };
-    let respawn = respawn_point(state, inventory).await?;
-    crate::portals::destination(state, dimension, kind, current, respawn).await
+    output
+        .wait(play, async {
+            let respawn = respawn_point(state, inventory).await?;
+            crate::portals::destination(state, dimension, kind, current, respawn).await
+        })
+        .await?
 }
 
 async fn respawn_point(state: &State, inventory: &InventoryHandle) -> Result<Position> {

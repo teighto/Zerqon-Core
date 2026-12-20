@@ -4,8 +4,45 @@ use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
+    net::IpAddr,
     path::Path,
 };
+
+/// A numeric transport peer, parsed once at configuration load.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TrustedProxy(ipnet::IpNet);
+
+impl TryFrom<String> for TrustedProxy {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let network = value
+            .parse::<IpAddr>()
+            .map(|ip| ipnet::IpNet::from(ip.to_canonical()))
+            .or_else(|_| value.parse::<ipnet::IpNet>())
+            .map_err(|_| "trusted_proxies entries must be IP addresses or CIDR networks")?;
+        if network.prefix_len() == 0 || network.addr() != network.network() {
+            return Err("trusted_proxies requires a specific network with no host bits");
+        }
+        if network.addr() != network.addr().to_canonical() {
+            return Err("use IPv4 CIDR notation for mapped IPv4 addresses");
+        }
+        Ok(Self(network))
+    }
+}
+
+impl From<TrustedProxy> for String {
+    fn from(proxy: TrustedProxy) -> Self {
+        proxy.0.to_string()
+    }
+}
+
+impl TrustedProxy {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.0.contains(&ip.to_canonical())
+    }
+}
 
 pub fn parse_seed(text: &str) -> Option<u64> {
     let text = text.trim();
@@ -66,6 +103,7 @@ pub struct Settings {
     pub plugin_fuel: u64,
     pub plugin_memory_mib: usize,
     pub java_plugins: bool,
+    pub paper_1_21_11_preview: bool,
     pub allow_java_clients: bool,
     pub allow_horizon_clients: bool,
     pub java_executable: String,
@@ -73,6 +111,8 @@ pub struct Settings {
     pub java_request_timeout_ms: u64,
     pub java_startup_timeout_seconds: u64,
     pub connection_throttle_ms: u64,
+    pub proxy_protocol: bool,
+    pub trusted_proxies: Vec<TrustedProxy>,
     pub world_sync_interval_ms: u64,
     pub moved_too_quickly_multiplier: u32,
     pub update_check: bool,
@@ -84,6 +124,7 @@ pub struct Settings {
     pub allow_end: bool,
     pub tnt_explosions_per_tick: usize,
     pub auto_download_runtime: bool,
+    pub anvil: zerqon_inventory::AnvilSettings,
 }
 
 impl Default for Settings {
@@ -107,6 +148,7 @@ impl Default for Settings {
             plugin_fuel: 1_000_000,
             plugin_memory_mib: 16,
             java_plugins: true,
+            paper_1_21_11_preview: false,
             allow_java_clients: true,
             allow_horizon_clients: true,
             java_executable: "java".into(),
@@ -114,6 +156,8 @@ impl Default for Settings {
             java_request_timeout_ms: 5000,
             java_startup_timeout_seconds: 30,
             connection_throttle_ms: 4000,
+            proxy_protocol: false,
+            trusted_proxies: Vec::new(),
             world_sync_interval_ms: 50,
             moved_too_quickly_multiplier: 10,
             update_check: true,
@@ -125,6 +169,7 @@ impl Default for Settings {
             allow_end: true,
             tnt_explosions_per_tick: 32,
             auto_download_runtime: true,
+            anvil: Default::default(),
         }
     }
 }
@@ -138,6 +183,14 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.proxy_protocol && self.trusted_proxies.is_empty() {
+            return Err(ConfigError::Invalid(
+                "proxy_protocol requires at least one trusted_proxies address or CIDR".into(),
+            ));
+        }
+        self.anvil
+            .validate()
+            .map_err(|error| ConfigError::Invalid(format!("anvil: {error}")))?;
         if !(1..=168).contains(&self.update_check_interval_hours) {
             return Err(ConfigError::Invalid(
                 "update_check_interval_hours must be 1..=168".into(),
@@ -594,6 +647,50 @@ fn valid_directory_name(name: &str) -> bool {
 
 pub fn initialize(directory: &Path) -> Result<(), ConfigError> {
     fs::create_dir_all(directory)?;
+    write_defaults(directory, DEFAULT_PROPERTIES, &Settings::default())
+}
+
+/// Never repurpose an existing world or an offline operator list as a public server.
+pub fn initialize_public_beta(directory: &Path) -> Result<(), ConfigError> {
+    let settings = Settings {
+        java_plugins: false,
+        allow_horizon_clients: false,
+        chunk_cache_capacity: 1024,
+        ..Settings::default()
+    };
+    let mut text = String::new();
+    for line in DEFAULT_PROPERTIES.lines() {
+        text.push_str(match line.split_once('=').map(|(key, _)| key) {
+            Some("server-ip") => "server-ip=0.0.0.0",
+            Some("motd") => "motd=Zerqon 26.3 | Public beta",
+            Some("gamemode") => "gamemode=survival",
+            Some("max-players") => "max-players=10",
+            Some("enforce-whitelist") => "enforce-whitelist=true",
+            _ => line,
+        });
+        text.push('\n');
+    }
+    settings.validate_with_properties(&Properties::parse(&text)?)?;
+    if let Some(parent) = directory.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::create_dir(directory) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(ConfigError::Invalid(
+                "--init-public-beta requires a new --directory, existing files were left untouched"
+                    .into(),
+            ));
+        }
+        result => result?,
+    }
+    write_defaults(directory, &text, &settings)
+}
+
+fn write_defaults(
+    directory: &Path,
+    properties: &str,
+    settings: &Settings,
+) -> Result<(), ConfigError> {
     for child in [
         "plugins/rust-plugins",
         "plugins/java-plugins",
@@ -604,15 +701,14 @@ pub fn initialize(directory: &Path) -> Result<(), ConfigError> {
     ] {
         fs::create_dir_all(directory.join(child))?;
     }
-    create_new(&directory.join("server.properties"), DEFAULT_PROPERTIES)?;
+    create_new(&directory.join("server.properties"), properties)?;
     create_new(
         &directory.join("eula.txt"),
         "# Read https://aka.ms/MinecraftEULA before accepting.\neula=false\n",
     )?;
     create_new(
         &directory.join("server.settings"),
-        &toml::to_string_pretty(&Settings::default())
-            .map_err(|e| ConfigError::Invalid(e.to_string()))?,
+        &toml::to_string_pretty(settings).map_err(|e| ConfigError::Invalid(e.to_string()))?,
     )?;
     Ok(())
 }
@@ -665,6 +761,12 @@ pub fn set_property(path: &Path, key: &str, value: &str) -> Result<(), ConfigErr
     }
     let mut content = lines.join("\n");
     content.push('\n');
+    if content.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError::Invalid(format!(
+            "{} exceeds the 1 MiB configuration limit",
+            path.display()
+        )));
+    }
     let parent = path.parent().unwrap_or(Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(content.as_bytes())?;
@@ -709,6 +811,76 @@ fn create_new(path: &Path, content: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_beta_is_explicit_and_never_reuses_existing_files() {
+        let parent = tempfile::tempdir().unwrap();
+        let beta = parent.path().join("fresh/beta");
+        initialize_public_beta(&beta).unwrap();
+        let props = beta.join("server.properties");
+        let p = Properties::load(&props).unwrap();
+        let s = Settings::load(&beta.join("server.settings")).unwrap();
+        s.validate_with_properties(&p).unwrap();
+        assert_eq!(p.address, "0.0.0.0");
+        assert!(p.online_mode && !p.white_list && p.enforce_whitelist);
+        assert_eq!((p.max_players, p.view_distance), (10, 4));
+        assert_eq!(p.game_mode, GameMode::Survival);
+        assert_eq!(p.level_type.as_str(), "normal");
+        assert!(
+            s.spawn_mobs && !s.java_plugins && s.allow_java_clients && !s.allow_horizon_clients
+        );
+        assert!(!s.proxy_protocol && s.trusted_proxies.is_empty());
+        assert!(!accepted_eula(&beta.join("eula.txt")).unwrap());
+        fs::write(&props, "server-ip=127.0.0.1\n").unwrap();
+        assert!(initialize_public_beta(&beta).is_err());
+        assert_eq!(fs::read_to_string(props).unwrap(), "server-ip=127.0.0.1\n");
+        assert!(initialize_public_beta(parent.path()).is_err());
+        assert!(!parent.path().join("server.properties").exists());
+    }
+
+    #[test]
+    fn proxy_protocol_requires_explicit_socket_peers() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("server.settings");
+        for (text, valid) in [
+            ("", true),
+            ("proxy_protocol=true", false),
+            (
+                "proxy_protocol=true\ntrusted_proxies=['127.0.0.1','2001:db8::/32']",
+                true,
+            ),
+            ("proxy_protocol=true\ntrusted_proxies=['0.0.0.0/0']", false),
+            ("proxy_protocol=true\ntrusted_proxies=['::/0']", false),
+            (
+                "proxy_protocol=true\ntrusted_proxies=['192.0.2.123/24']",
+                false,
+            ),
+            ("proxy_protocol=true\ntrusted_proxies=['localhost']", false),
+            (
+                "proxy_protocol=true\ntrusted_proxies=['10.0.0.0/33']",
+                false,
+            ),
+        ] {
+            fs::write(&config, text).unwrap();
+            assert_eq!(Settings::load(&config).is_ok(), valid, "{text}");
+        }
+    }
+
+    #[test]
+    fn set_property_does_not_replace_a_loadable_file_with_an_oversized_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("server.properties");
+        let mut original = String::from("white-list=true\n#");
+        original.push_str(&"x".repeat(MAX_CONFIG_BYTES - original.len() - 1));
+        original.push('\n');
+        fs::write(&path, &original).unwrap();
+        assert!(Properties::load(&path).unwrap().white_list);
+        assert!(matches!(
+            set_property(&path, "white-list", "false"),
+            Err(ConfigError::Invalid(_))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
 
     #[test]
     fn server_brand_defaults_to_lowercase_zerqon_in_existing_settings() {
@@ -1127,6 +1299,31 @@ mod tests {
             ..Settings::default()
         };
         assert!(settings.validate_with_properties(&properties).is_ok());
+    }
+
+    #[test]
+    fn anvil_config_accepts_unlimited_and_rejects_invalid_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("server.settings");
+        fs::write(
+            &path,
+            "[anvil]\nmax-repair-cost = -1\nprior-work-penalty = false\n",
+        )
+        .unwrap();
+        let settings = Settings::load(&path).unwrap();
+        assert!(
+            toml::to_string(&settings)
+                .unwrap()
+                .contains("max-repair-cost = -1")
+        );
+        for key in [
+            "max-repair-cost",
+            "max-enchantment-level",
+            "max-enchantments-per-item",
+        ] {
+            fs::write(&path, format!("[anvil]\n{key} = -2\n")).unwrap();
+            assert!(Settings::load(&path).is_err());
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::{
     io::{Read, Write},
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -308,6 +308,7 @@ pub(crate) struct Transactions {
     failed: Arc<AtomicBool>,
     deferred: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
+    sync_lock: Arc<Mutex<()>>,
     tables: Tables,
 }
 
@@ -446,6 +447,7 @@ impl Transactions {
             failed: Arc::new(AtomicBool::new(false)),
             deferred: Arc::new(AtomicBool::new(false)),
             dirty: Arc::new(AtomicBool::new(false)),
+            sync_lock: Arc::new(Mutex::new(())),
             tables: Tables::of(crate::Dimension::Overworld),
         })
     }
@@ -476,6 +478,7 @@ impl Transactions {
             failed: Arc::clone(&self.failed),
             deferred: Arc::clone(&self.deferred),
             dirty: Arc::clone(&self.dirty),
+            sync_lock: Arc::clone(&self.sync_lock),
             tables,
         })
     }
@@ -590,18 +593,28 @@ impl Transactions {
     }
 
     pub(crate) fn sync(&self) -> Result<bool, WorldError> {
+        // All dimensions share one durable database. A cleared dirty bit can
+        // mean another caller is still flushing or has just failed. Serialize
+        // sync callers only, so a concurrent commit can mark the next batch
+        // dirty without ever acquiring this lock under the redb writer.
+        let _sync = self
+            .sync_lock
+            .lock()
+            .map_err(|_| self.backend_error("world sync lock poisoned"))?;
+        self.healthy()?;
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(false);
         }
-        self.healthy()?;
         let mut transaction = self
             .db
             .begin_write()
             .map_err(|cause| self.backend_error(cause))?;
+        self.healthy()?;
         transaction.set_two_phase_commit(true);
         transaction
             .commit()
             .map_err(|cause| self.backend_error(cause))?;
+        self.healthy()?;
         Ok(true)
     }
 

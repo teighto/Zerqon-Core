@@ -168,7 +168,7 @@ final class BridgeReadModel {
                 }
                 case "isOp" -> operator();
                 case "hasPermission" -> bridge.hasPermission(args[0] instanceof Permission permission ? permission.getName() : (String) args[0], operator());
-                case "isPermissionSet" -> bridge.permissionSet(args[0] instanceof Permission permission ? permission.getName() : (String) args[0]);
+                case "isPermissionSet" -> bridge.permissionSet(args[0] instanceof Permission permission ? permission.getName() : (String) args[0], operator());
                 case "sendMessage", "sendPlainMessage" -> { bridge.playerReply(last.uuid(), last.sessionId(), method, args); yield null; }
                 default -> throw PaperBridge.unsupported(method);
             };

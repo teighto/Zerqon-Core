@@ -125,6 +125,7 @@ pub struct ComponentDef {
 }
 #[derive(Debug, Clone)]
 pub struct ItemCatalog {
+    pub(crate) enchantments: crate::enchantments::EnchantmentRegistry,
     items: HashMap<ItemId, ItemDef>,
     item_names: HashMap<String, ItemId>,
     components: HashMap<ComponentId, ComponentDef>,
@@ -186,6 +187,7 @@ impl ItemCatalog {
         let mut cooking_fuel = HashSet::new();
         let mut foods = Vec::new();
         let mut item_defaults = HashMap::new();
+        let mut repairs = Vec::new();
         for (key, entry) in registries.items.entries {
             if !valid_identifier(&key) {
                 return Err(ItemError::Invalid("invalid item registry key"));
@@ -229,6 +231,15 @@ impl ItemCatalog {
                 })
                 .transpose()?;
             let id = ItemId(entry.protocol_id);
+            if let Some(repairable) = defaults.components.get("minecraft:repairable") {
+                repairs.push((
+                    id,
+                    repairable
+                        .get("items")
+                        .ok_or(ItemError::Invalid("invalid repair material"))?
+                        .clone(),
+                ));
+            }
             if let Some((food, remainder)) = crate::food::from_components(&defaults.components)? {
                 foods.push((id, food, remainder));
             }
@@ -282,6 +293,10 @@ impl ItemCatalog {
             })
             .collect();
         let mut catalog = Self::from_definitions(items, components)?;
+        if catalog.component_id("minecraft:enchantments").is_some() || !repairs.is_empty() {
+            catalog.enchantments =
+                crate::enchantments::EnchantmentRegistry::load(directory, &catalog, repairs)?;
+        }
         catalog.special_click = special_click;
         catalog.equippable = equippable;
         catalog.armor = armor;
@@ -322,6 +337,7 @@ impl ItemCatalog {
             return Err(ItemError::Limit("registry entries"));
         }
         let mut result = Self {
+            enchantments: Default::default(),
             items: HashMap::new(),
             item_names: HashMap::new(),
             components: HashMap::new(),
@@ -543,10 +559,19 @@ impl ItemCatalog {
                 ));
             }
             validate_value(value)?;
+            if let ComponentValue::Enchantments(enchantments)
+            | ComponentValue::StoredEnchantments(enchantments) = value
+                && enchantments
+                    .keys()
+                    .any(|key| self.enchantment_id(key).is_none())
+            {
+                return Err(ItemError::Invalid("unregistered enchantment"));
+            }
         }
         for id in &patch.removed {
             let definition = self.component(*id)?;
-            if !supported_component(&definition.key) {
+            // No builtin item has an inherited custom data compound to remove.
+            if definition.key == "minecraft:custom_data" || !supported_component(&definition.key) {
                 return Err(ItemError::UnsupportedComponent(definition.key.clone()));
             }
         }
@@ -563,10 +588,14 @@ pub(crate) fn supported_component(key: &str) -> bool {
             | "minecraft:repair_cost"
             | "minecraft:unbreakable"
             | "minecraft:custom_name"
+            | "minecraft:lore"
             | "minecraft:item_name"
             | "minecraft:item_model"
             | "minecraft:rarity"
             | "minecraft:enchantment_glint_override"
+            | "minecraft:enchantments"
+            | "minecraft:stored_enchantments"
+            | "minecraft:custom_data"
             | "minecraft:block_state"
     )
 }
@@ -595,9 +624,17 @@ fn validate_value(value: &ComponentValue) -> Result<(), ItemError> {
             *value <= i32::MAX as u32
         }
         ComponentValue::CustomName(value) | ComponentValue::ItemName(value) => value.len() <= 4096,
+        ComponentValue::Lore(lines) => crate::wire::lore_fits(lines),
         ComponentValue::ItemModel(value) => valid_identifier(value),
         ComponentValue::Rarity(value) => *value <= 3,
         ComponentValue::Unbreakable | ComponentValue::EnchantmentGlint(_) => true,
+        ComponentValue::Enchantments(values) | ComponentValue::StoredEnchantments(values) => {
+            values.len() <= crate::MAX_ENCHANTMENTS && values.values().all(|v| *v > 0)
+        }
+        ComponentValue::CustomData(bytes) => {
+            crate::wire::validate_custom_data(bytes)?;
+            true
+        }
         ComponentValue::BlockState(values) => {
             values.len() <= 32
                 && values.iter().all(|(name, value)| {
@@ -619,7 +656,7 @@ fn validate_value(value: &ComponentValue) -> Result<(), ItemError> {
     }
 }
 
-fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, ItemError> {
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, ItemError> {
     let file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;

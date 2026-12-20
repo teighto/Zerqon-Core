@@ -1,4 +1,4 @@
-use super::{State, World, block_update, fail_world, stripe};
+use super::{State, World, fail_world, stripe};
 use crate::{
     Result,
     menus::{self, MenuKind, OpenMenu},
@@ -9,6 +9,54 @@ use std::{
 };
 use uuid::Uuid;
 use zerqon_world::{ChunkWrite, CommitError, DropKey};
+
+/// One center per occupied column. Search along the wider axis to avoid
+/// scanning an entire line of players for every candidate chunk.
+pub(super) struct SimulationArea {
+    centers: Vec<(i32, i32)>,
+    radius: i32,
+    swapped: bool,
+}
+
+impl SimulationArea {
+    pub(super) fn for_world(world: &World) -> Result<Option<Self>> {
+        let centers = world.players.simulation_centers()?;
+        Ok(Self::new(centers, world.players.view_distance()))
+    }
+
+    fn new(mut centers: Vec<(i32, i32)>, radius: i32) -> Option<Self> {
+        let mut min = *centers.first()?;
+        let mut max = min;
+        for &(x, z) in &centers {
+            min = (min.0.min(x), min.1.min(z));
+            max = (max.0.max(x), max.1.max(z));
+        }
+        let swapped = max.1.abs_diff(min.1) > max.0.abs_diff(min.0);
+        if swapped {
+            for pair in &mut centers {
+                *pair = (pair.1, pair.0);
+            }
+        }
+        centers.sort_unstable();
+        centers.dedup();
+        Some(Self {
+            centers,
+            radius,
+            swapped,
+        })
+    }
+
+    pub(super) fn contains(&self, x: i32, z: i32) -> bool {
+        let (a, b) = if self.swapped { (z, x) } else { (x, z) };
+        let start = self
+            .centers
+            .partition_point(|&(u, _)| u < a.saturating_sub(self.radius));
+        self.centers[start..]
+            .iter()
+            .take_while(|&&(u, _)| u <= a.saturating_add(self.radius))
+            .any(|&(_, v)| v.abs_diff(b) <= self.radius as u32)
+    }
+}
 
 struct Publication {
     world: Arc<World>,
@@ -39,20 +87,16 @@ async fn tick_in(state: &State, dimension: zerqon_world::Dimension, tick: u64) -
     ) else {
         return Ok(());
     };
-    let players = state.players.snapshots_in(dimension)?;
-    if players.is_empty() {
+    let Some(area) = SimulationArea::for_world(world)? else {
         return Ok(());
-    }
-    let radius = i32::from(state.properties.view_distance);
+    };
     let mut positions = Vec::new();
     for chunk in world.cached_chunks()? {
-        if !players.iter().any(|player| {
-            let (x, z) = crate::world_view::center(player.position.xyz[0], player.position.xyz[2]);
-            (x - chunk.x).abs() <= radius && (z - chunk.z).abs() <= radius
-        }) {
+        let mut entities = chunk.block_entities().peekable();
+        if entities.peek().is_none() || !area.contains(chunk.x, chunk.z) {
             continue;
         }
-        for (x, y, z, _) in chunk.block_entities() {
+        for (x, y, z, _) in entities {
             if chunk
                 .get_block(x, y, z)
                 .and_then(|state| world.data.container_key(state))
@@ -114,6 +158,7 @@ async fn tick_in(state: &State, dimension: zerqon_world::Dimension, tick: u64) -
                 let mut changed = BTreeMap::new();
                 let mut views = Vec::new();
                 let mut updates = Vec::new();
+                let mut lighting = super::relight::Changes::default();
                 let mut drop_writes = Vec::new();
                 for position in &positions[start..cursor] {
                     let key = menus::chunk_key(*position);
@@ -196,12 +241,8 @@ async fn tick_in(state: &State, dimension: zerqon_world::Dimension, tick: u64) -
                     chunk.set_block_entity(x, position[1], z, Some(payload))?;
                     chunk.set_block(x, position[1], z, replacement)?;
                     if old != replacement {
-                        updates.push(block_update(
-                            position[0],
-                            position[1],
-                            position[2],
-                            replacement,
-                        ));
+                        lighting.record(worker.dimension, *position, old, replacement);
+                        updates.push(crate::edit_packets::block_change(*position, replacement));
                     }
                     for stack in remainders {
                         let key = DropKey::new(Uuid::new_v4());
@@ -263,9 +304,8 @@ async fn tick_in(state: &State, dimension: zerqon_world::Dimension, tick: u64) -
                         .map_err(|_| "Furnace committed but cache unavailable")?
                         .insert(write.replacement);
                 }
-                for update in updates {
-                    worker.players.broadcast(update.into())?;
-                }
+                worker.players.send_chunk_updates(&updates)?;
+                worker.light_queue.submit(lighting, &worker.players)?;
                 for view in views {
                     inventories.refresh_storage(Uuid::nil(), &view)?;
                 }
@@ -277,4 +317,74 @@ async fn tick_in(state: &State, dimension: zerqon_world::Dimension, tick: u64) -
             Ok(())
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SimulationArea;
+
+    fn within(centers: &[(i32, i32)], x: i32, z: i32, radius: i32) -> bool {
+        centers
+            .iter()
+            .any(|&(a, b)| (a - x).abs() <= radius && (b - z).abs() <= radius)
+    }
+
+    #[test]
+    fn simulation_area_matches_square_distance_on_both_axes() {
+        assert!(SimulationArea::new(vec![], 4).is_none());
+        for centers in [
+            vec![(3, -9), (3, 10), (3, 10)],
+            vec![(-9, 3), (10, 3), (-9, 3)],
+            vec![(0, 0), (1, 0), (-1, 0), (3, 4), (5, -4)],
+        ] {
+            for radius in [1, 4, 16] {
+                let area = SimulationArea::new(centers.clone(), radius).unwrap();
+                for x in -28..=28 {
+                    for z in -28..=28 {
+                        assert_eq!(area.contains(x, z), within(&centers, x, z, radius));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark of 1000 player centers and 256 cached chunks"]
+    fn benchmark_simulation_area() {
+        use std::{hint::black_box, time::Instant};
+        for spread in [false, true] {
+            let centers: Vec<_> = (0..1000)
+                .map(|id| {
+                    if spread {
+                        (0, (id * 673) % 1000 * 16)
+                    } else {
+                        (0, 0)
+                    }
+                })
+                .collect();
+            let mut reference = 0;
+            let mut indexed = 0;
+            let start = Instant::now();
+            for _ in 0..100 {
+                for z in 0..256 {
+                    reference += usize::from(within(black_box(&centers), 0, z, 4));
+                }
+            }
+            let direct = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..100 {
+                let area = SimulationArea::new(black_box(centers.clone()), 4).unwrap();
+                for z in 0..256 {
+                    indexed += usize::from(area.contains(0, z));
+                }
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(indexed, reference);
+            println!(
+                "spread={spread} direct_us={} with_index_build_us={} matches={indexed}",
+                direct.as_micros(),
+                elapsed.as_micros()
+            );
+        }
+    }
 }

@@ -7,7 +7,7 @@ use crate::{
 };
 use bytes::Bytes;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -40,9 +40,15 @@ pub struct Mobs {
 }
 type Observer = (Uuid, i32);
 type Dispatch = Vec<(Uuid, i32, PacketBatch)>;
+#[derive(Default)]
+struct Visibility {
+    view: Option<[f64; 3]>,
+    ids: Vec<i32>,
+}
+
 struct LiveMobs {
     engine: EntityWorld,
-    visible: HashMap<Observer, BTreeSet<i32>>,
+    visible: HashMap<Observer, Visibility>,
     last_head: BTreeMap<i32, u8>,
     last_attack: HashMap<Observer, Instant>,
     arrows: Vec<Arrow>,
@@ -158,6 +164,10 @@ pub fn weapon(item: Option<&str>) -> (f32, f32) {
 }
 
 impl Mobs {
+    pub(crate) fn active_count(&self) -> Option<usize> {
+        self.live.try_lock().ok().map(|live| live.engine.len())
+    }
+
     pub(crate) fn take_explosions(&self) -> Result<Vec<[f64; 3]>> {
         Ok(std::mem::take(
             &mut *self
@@ -361,13 +371,13 @@ impl Mobs {
 
     #[cfg(test)]
     pub async fn tick(&self, tick: u64) -> Result<()> {
-        self.tick_with_food(tick, Vec::new()).await
+        self.tick_with_inventory(tick, None).await
     }
 
-    pub async fn tick_with_food(
+    pub async fn tick_with_inventory(
         &self,
         tick: u64,
-        food: Vec<(MobKind, PlayerTarget)>,
+        inventories: Option<&crate::player_inventory::InventoryService>,
     ) -> Result<()> {
         let _serial = self.serial.lock().await;
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
@@ -386,11 +396,17 @@ impl Mobs {
             live.engine.is_empty()
                 && live.arrows.is_empty()
                 && !live.dirty
-                && live.visible.values().all(BTreeSet::is_empty)
+                && live.visible.values().all(|visible| visible.ids.is_empty())
         };
         if no_work && !natural {
             return Ok(());
         }
+        // The player registry and LiveMobs locks are both released before
+        // consulting the inventory's atomic tick views.
+        let food = match inventories {
+            Some(inventories) => inventories.food_targets(&observers)?,
+            None => Vec::new(),
+        };
         let live = Arc::clone(&self.live);
         let data = Arc::clone(&self.data);
         let blocks = Arc::clone(&self.blocks);
@@ -409,25 +425,7 @@ impl Mobs {
                 let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
                 live.engine
                     .set_peaceful(players.difficulty() == crate::config::Difficulty::Peaceful);
-                live.engine.set_gazes(
-                    observers
-                        .iter()
-                        .map(|player| {
-                            let [x, y, z] = player.position.xyz;
-                            let yaw = f64::from(player.position.yaw).to_radians();
-                            let pitch = f64::from(player.position.pitch).to_radians();
-                            (
-                                player.id,
-                                [x, y + 1.62, z],
-                                [
-                                    -yaw.sin() * pitch.cos(),
-                                    -pitch.sin(),
-                                    yaw.cos() * pitch.cos(),
-                                ],
-                            )
-                        })
-                        .collect(),
-                );
+                live.update_gazes(&observers, &targets);
                 let mut changes = live.engine.tick_with_food(&view, &targets, &food);
                 let overworld = world.dimension == Dimension::Overworld;
                 let dark = !overworld || world.dark_outside()?;
@@ -568,28 +566,35 @@ impl Mobs {
         Ok(())
     }
 
-    pub fn players(&self) -> &WorldPlayers {
-        &self.players
-    }
-
-    pub async fn synchronize(&self) -> Result<()> {
+    pub async fn synchronize(&self, uuid: Uuid, id: i32) -> Result<()> {
         let _serial = self.serial.lock().await;
-        let observers = self.players.snapshots()?;
+        let Some(observer) = self
+            .players
+            .snapshot_of(uuid)?
+            .filter(|player| player.id == id && player.dimension == self.world.dimension)
+        else {
+            return Ok(());
+        };
+        let radius = self.config.visibility_radius;
+        {
+            let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
+            if live.engine.is_empty() && !live.visible.contains_key(&(uuid, id)) {
+                return Ok(());
+            }
+        }
         let live = Arc::clone(&self.live);
         let data = Arc::clone(&self.data);
-        let radius = self.config.visibility_radius;
-        let batches = self
+        let batch = self
             .world
             .execute(move || {
-                live.lock().map_err(|_| "mob state lock poisoned")?.batches(
-                    &observers,
-                    &[],
-                    &data,
-                    radius,
-                )
+                live.lock()
+                    .map_err(|_| "mob state lock poisoned")?
+                    .synchronize_viewer(&observer, &data, radius)
             })
             .await?;
-        self.players.dispatch_batches(batches)?;
+        if !batch.is_empty() {
+            self.players.dispatch_batches(vec![(uuid, id, batch)])?;
+        }
         Ok(())
     }
 
@@ -715,7 +720,7 @@ impl Mobs {
                 if !live
                     .visible
                     .get(&observer)
-                    .is_some_and(|ids| ids.contains(&target))
+                    .is_some_and(|visible| visible.ids.binary_search(&target).is_ok())
                     || !live.engine.reachable_from(target, attacker, &view)
                     || live.engine.get(target).is_none_or(|mob| !mob.alive())
                 {
@@ -882,6 +887,89 @@ impl Mobs {
 }
 
 impl LiveMobs {
+    fn update_gazes(&mut self, observers: &[PlayerSnapshot], targets: &[PlayerTarget]) {
+        // Only living endermen consume gazes. Preserve observer order when
+        // several eligible players look at the same mob on the same tick.
+        if !self
+            .engine
+            .entities()
+            .any(|m| m.kind == MobKind::Enderman && m.alive())
+            || !targets.iter().any(|p| p.attackable)
+        {
+            self.engine.set_gazes(Vec::new());
+            return;
+        }
+        let eligible: HashSet<_> = targets
+            .iter()
+            .filter(|p| p.attackable)
+            .map(|p| p.id)
+            .collect();
+        self.engine.set_gazes(
+            observers
+                .iter()
+                .filter(|p| eligible.contains(&p.id))
+                .map(|player| {
+                    let [x, y, z] = player.position.xyz;
+                    let yaw = f64::from(player.position.yaw).to_radians();
+                    let pitch = f64::from(player.position.pitch).to_radians();
+                    (
+                        player.id,
+                        [x, y + 1.62, z],
+                        [
+                            -yaw.sin() * pitch.cos(),
+                            -pitch.sin(),
+                            yaw.cos() * pitch.cos(),
+                        ],
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    /// A tick can already have published spawns between activation and login
+    /// synchronization. Only the full tick owns pruning other sessions.
+    fn synchronize_viewer(
+        &mut self,
+        player: &PlayerSnapshot,
+        data: &GameData,
+        radius: f64,
+    ) -> Result<PacketBatch> {
+        let [x, _, z] = player.position.xyz;
+        let key = (player.uuid, player.id);
+        let previous = self.visible.get(&key);
+        if previous.is_some_and(|visible| visible.view == Some([x, z, radius])) {
+            return Ok(PacketBatch::default());
+        }
+        let previous = previous.map_or(&[][..], |v| v.ids.as_slice());
+        let mut current = Vec::new();
+        let mut spawned = Vec::new();
+        for mob in self.engine.entities() {
+            if (mob.position[0] - x).abs() <= radius && (mob.position[2] - z).abs() <= radius {
+                current.push(mob.id);
+                if previous.binary_search(&mob.id).is_err() {
+                    spawned.extend(spawn_packets(mob, data)?);
+                }
+            }
+        }
+        current.sort_unstable();
+        let removed: Vec<_> = previous
+            .iter()
+            .copied()
+            .filter(|id| current.binary_search(id).is_err())
+            .collect();
+        if !removed.is_empty() {
+            spawned.insert(0, entity_packets::remove_entities(&removed).into());
+        }
+        self.visible.insert(
+            key,
+            Visibility {
+                view: Some([x, z, radius]),
+                ids: current,
+            },
+        );
+        Ok(spawned.into())
+    }
+
     fn batches(
         &mut self,
         observers: &[PlayerSnapshot],
@@ -889,129 +977,90 @@ impl LiveMobs {
         data: &GameData,
         radius: f64,
     ) -> Result<Dispatch> {
-        let mobs: Vec<_> = self.engine.entities().cloned().collect();
-        let moved: HashSet<_> = changes
-            .iter()
-            .filter_map(|change| {
-                if let EntityChange::Moved { id, .. } = change {
-                    Some(*id)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let active: HashSet<_> = observers
-            .iter()
-            .map(|player| (player.uuid, player.id))
-            .collect();
+        let active: HashSet<_> = observers.iter().map(|p| (p.uuid, p.id)).collect();
         self.visible.retain(|observer, _| active.contains(observer));
         self.last_attack
             .retain(|observer, _| active.contains(observer));
-        let mut dispatch = Vec::new();
-        for player in observers {
-            let observer = (player.uuid, player.id);
-            let previous = self.visible.remove(&observer).unwrap_or_default();
-            let current: BTreeSet<_> = mobs
-                .iter()
-                .filter(|mob| {
-                    (mob.position[0] - player.position.xyz[0]).abs() <= radius
-                        && (mob.position[2] - player.position.xyz[2]).abs() <= radius
-                })
-                .map(|mob| mob.id)
-                .collect();
-            let mut batch = Vec::new();
-            for change in changes {
-                if let EntityChange::Burning { id, active } = change
-                    && previous.contains(id)
-                {
-                    batch.push(entity_packets::on_fire(*id, *active).into());
+
+        // Encode each change once. The sequence number restores the original
+        // cross-entity order after selecting only an observer's previous IDs.
+        let mut events = HashMap::<i32, Vec<(usize, Bytes)>>::new();
+        let mut moved = HashSet::new();
+        let mut sequence = 0;
+        for change in changes {
+            let mut emit = |id: i32, packet: Vec<u8>| {
+                events
+                    .entry(id)
+                    .or_default()
+                    .push((sequence, Bytes::from(packet)));
+                sequence += 1;
+            };
+            match change {
+                EntityChange::Moved { id, .. } => {
+                    moved.insert(*id);
                 }
-                if let EntityChange::Love { id } = change
-                    && previous.contains(id)
-                {
-                    batch.push(entity_packets::entity_event(*id, 18).into());
+                EntityChange::Burning { id, active } => {
+                    emit(*id, entity_packets::on_fire(*id, *active))
                 }
-                if let EntityChange::AgeChanged { id, baby } = change
-                    && previous.contains(id)
-                {
-                    batch.push(entity_packets::animal_age(*id, *baby).into());
+                EntityChange::Love { id } => emit(*id, entity_packets::entity_event(*id, 18)),
+                EntityChange::AgeChanged { id, baby } => {
+                    emit(*id, entity_packets::animal_age(*id, *baby))
                 }
-                if let EntityChange::Health { id, health } = change
-                    && previous.contains(id)
-                {
-                    batch.push(Bytes::from(entity_packets::mob_health(*id, *health)));
+                EntityChange::Health { id, health } => {
+                    emit(*id, entity_packets::mob_health(*id, *health))
                 }
-                if let EntityChange::Hurt { id, cause } = change
-                    && previous.contains(id)
-                {
+                EntityChange::Hurt { id, cause } => {
                     let (name, source) = damage_type(*cause);
-                    batch.push(entity_packets::hurt(*id, name, source).into());
+                    emit(*id, entity_packets::hurt(*id, name, source));
                     if let Some(mob) = self.engine.get(*id) {
-                        batch.push(entity_packets::entity_motion(*id, mob.velocity)?.into());
+                        emit(*id, entity_packets::entity_motion(*id, mob.velocity)?);
                     }
                 }
-                if let EntityChange::Died { id } = change
-                    && previous.contains(id)
-                {
-                    batch.push(entity_packets::entity_event(*id, 3).into());
-                }
-                if let EntityChange::Removed {
+                EntityChange::Died { id } => emit(*id, entity_packets::entity_event(*id, 3)),
+                EntityChange::Removed {
                     id,
                     reason: RemovalReason::Killed,
                     ..
-                } = change
-                    && previous.contains(id)
-                {
-                    batch.push(entity_packets::entity_event(*id, 60).into());
+                } => emit(*id, entity_packets::entity_event(*id, 60)),
+                EntityChange::Swing { id } => emit(*id, entity_packets::swing(*id)),
+                EntityChange::Swell { id, active } => {
+                    emit(*id, entity_packets::creeper_swell(*id, *active))
                 }
-                if let EntityChange::Swing { id } = change
-                    && previous.contains(id)
-                {
-                    batch.push(entity_packets::swing(*id).into());
-                }
-                if let EntityChange::Swell { id, active } = change
-                    && previous.contains(id)
-                {
-                    batch.push(entity_packets::creeper_swell(*id, *active).into());
-                }
-                if let EntityChange::Aggressive { id, active } = change
-                    && previous.contains(id)
-                {
-                    batch.push(entity_packets::mob_flags(*id, *active).into());
+                EntityChange::Aggressive { id, active } => {
+                    emit(*id, entity_packets::mob_flags(*id, *active));
                     if self
                         .engine
                         .get(*id)
                         .is_some_and(|mob| mob.kind == MobKind::Enderman)
                     {
-                        batch.push(entity_packets::enderman_creepy(*id, *active).into());
+                        emit(*id, entity_packets::enderman_creepy(*id, *active));
                     }
                 }
-                if let EntityChange::Teleported { id, .. } = change
-                    && previous.contains(id)
-                    && let Some(mob) = self.engine.get(*id)
-                {
-                    batch.push(
-                        entity_packets::position_sync(
+                EntityChange::Teleported { id, .. } => {
+                    if let Some(mob) = self.engine.get(*id) {
+                        emit(
                             *id,
-                            mob.position,
-                            mob.yaw,
-                            mob.pitch,
-                            mob.on_ground,
-                        )
-                        .into(),
-                    );
-                    batch.push(entity_packets::entity_event(*id, 46).into());
+                            entity_packets::position_sync(
+                                *id,
+                                mob.position,
+                                mob.yaw,
+                                mob.pitch,
+                                mob.on_ground,
+                            ),
+                        );
+                        emit(*id, entity_packets::entity_event(*id, 46));
+                    }
                 }
-                if let EntityChange::Drawing { id, active } = change
-                    && previous.contains(id)
-                {
-                    batch.push(entity_packets::using_item(*id, u8::from(*active)).into());
+                EntityChange::Drawing { id, active } => {
+                    emit(*id, entity_packets::using_item(*id, u8::from(*active)))
                 }
-                if let EntityChange::Sound { id, sound } = change
-                    && previous.contains(id)
-                    && let Some(mob) = self.engine.get(*id)
-                    && let Some(name) = sound_name(mob.kind, *sound)
-                {
+                EntityChange::Sound { id, sound } => {
+                    let Some(mob) = self.engine.get(*id) else {
+                        continue;
+                    };
+                    let Some(name) = sound_name(mob.kind, *sound) else {
+                        continue;
+                    };
                     let (volume, pitch) = match sound {
                         MobSound::Step => (0.15, 1.0),
                         MobSound::Primed => (1.0, 0.5),
@@ -1040,45 +1089,145 @@ impl LiveMobs {
                         pitch,
                         Uuid::new_v4().as_u128() as i64,
                     ) {
-                        batch.push(packet.into());
+                        emit(*id, packet);
                     }
                 }
+                _ => {}
             }
-            let removed: Vec<_> = previous.difference(&current).copied().collect();
+        }
+
+        // Every bin stores indices into a single borrowed view of the engine.
+        // Querying nearby bins is only a broad phase. Exact visibility still
+        // uses the configured X/Z bounds, including the boundary itself.
+        let cell = |v: f64| (v / radius.max(1.)).floor() as i32;
+        let mut bins = HashMap::<(i32, i32), Vec<usize>>::new();
+        // For many more viewers than mobs, invert the usual 3x3 cell query.
+        // Each candidate belongs to exactly nine possible query origins.
+        // EntityWorld yields ascending IDs, so each list is already ordered.
+        let inverted = observers.len() >= self.engine.len().saturating_mul(9) && radius >= 1.0;
+        let mut frames = Vec::with_capacity(self.engine.len());
+        for mob in self.engine.entities() {
+            let key = (cell(mob.position[0]), cell(mob.position[2]));
+            if inverted {
+                for x in key.0 - 2..=key.0 {
+                    for z in key.1 - 2..=key.1 {
+                        bins.entry((x, z)).or_default().push(frames.len());
+                    }
+                }
+            } else {
+                bins.entry(key).or_default().push(frames.len());
+            }
+            let movement = moved.contains(&mob.id).then(|| {
+                let position = Bytes::from(entity_packets::position_sync(
+                    mob.id,
+                    mob.position,
+                    mob.yaw,
+                    mob.pitch,
+                    mob.on_ground,
+                ));
+                let head = (self.last_head.get(&mob.id) != Some(&head_angle(mob.head_yaw)))
+                    .then(|| Bytes::from(entity_packets::head_rotation(mob.id, mob.head_yaw)));
+                (position, head)
+            });
+            frames.push((mob, movement, None::<PacketBatch>));
+        }
+
+        let mut dispatch = Vec::new();
+        let mut current = Vec::new();
+        let mut selected: Vec<&(usize, Bytes)> = Vec::new();
+        let mut removed = Vec::new();
+        for player in observers {
+            let observer = (player.uuid, player.id);
+            let visibility = self.visible.entry(observer).or_default();
+            let [x, _, z] = player.position.xyz;
+            // Login synchronization runs between serialized mutations. Only a
+            // new or moved viewer needs a fresh visibility query in that case.
+            if changes.is_empty() && visibility.view == Some([x, z, radius]) {
+                continue;
+            }
+            let previous = &mut visibility.ids;
+            current.clear();
+            let (x0, x1) = (cell(x - radius), cell(x + radius));
+            let (z0, z1) = (cell(z - radius), cell(z + radius));
+            let inside = |&i: &usize| {
+                let position = frames[i].0.position;
+                (position[0] - x).abs() <= radius && (position[2] - z).abs() <= radius
+            };
+            if inverted {
+                if x1 - x0 == 2 && z1 - z0 == 2 {
+                    if let Some(candidates) = bins.get(&(x0, z0)) {
+                        current.extend(candidates.iter().copied().filter(inside));
+                    }
+                } else {
+                    // Floating-point rounding can change the cell span on an edge.
+                    current.extend((0..frames.len()).filter(|&i| {
+                        let position = frames[i].0.position;
+                        (x0..=x1).contains(&cell(position[0]))
+                            && (z0..=z1).contains(&cell(position[2]))
+                            && inside(&i)
+                    }));
+                }
+            } else {
+                for cx in x0..=x1 {
+                    for cz in z0..=z1 {
+                        if let Some(candidates) = bins.get(&(cx, cz)) {
+                            current.extend(candidates.iter().copied().filter(inside));
+                        }
+                    }
+                }
+                current.sort_unstable_by_key(|&i| frames[i].0.id);
+            }
+            let mut batch = Vec::new();
+            if !events.is_empty() {
+                selected.clear();
+                for id in previous.iter() {
+                    if let Some(updates) = events.get(id) {
+                        selected.extend(updates.iter());
+                    }
+                }
+                selected.sort_unstable_by_key(|(index, _)| *index);
+                batch.extend(selected.iter().map(|(_, bytes)| bytes.clone()));
+            }
+            removed.clear();
+            let mut seen = 0;
+            for &id in previous.iter() {
+                while seen < current.len() && frames[current[seen]].0.id < id {
+                    seen += 1;
+                }
+                if seen == current.len() || frames[current[seen]].0.id != id {
+                    removed.push(id);
+                }
+            }
             if !removed.is_empty() {
                 batch.push(entity_packets::remove_entities(&removed).into());
             }
-            for mob in mobs.iter().filter(|mob| current.contains(&mob.id)) {
-                if !previous.contains(&mob.id) {
-                    batch.extend(spawn_packets(mob, data)?);
-                } else if moved.contains(&mob.id) {
-                    batch.push(
-                        entity_packets::position_sync(
-                            mob.id,
-                            mob.position,
-                            mob.yaw,
-                            mob.pitch,
-                            mob.on_ground,
-                        )
-                        .into(),
-                    );
-                    if self
-                        .last_head
-                        .get(&mob.id)
-                        .is_none_or(|head| *head != head_angle(mob.head_yaw))
-                    {
-                        batch.push(entity_packets::head_rotation(mob.id, mob.head_yaw).into());
-                    }
+            let mut old = previous.iter().copied().peekable();
+            for &index in &current {
+                let (mob, movement, spawn) = &mut frames[index];
+                while old.peek().is_some_and(|&id| id < mob.id) {
+                    old.next();
+                }
+                if old.peek() != Some(&mob.id) {
+                    let packets = match spawn {
+                        Some(packets) => packets,
+                        None => spawn.insert(spawn_packets(mob, data)?),
+                    };
+                    batch.extend(packets.iter().cloned());
+                } else if let Some((position, head)) = movement {
+                    batch.push(position.clone());
+                    batch.extend(head.iter().cloned());
                 }
             }
-            self.visible.insert(observer, current);
+            previous.clear();
+            previous.extend(current.iter().map(|&i| frames[i].0.id));
+            visibility.view = Some([x, z, radius]);
             if !batch.is_empty() {
                 dispatch.push((player.uuid, player.id, batch.into()));
             }
         }
-        self.last_head = mobs
+        self.last_head = frames
             .iter()
-            .map(|mob| (mob.id, head_angle(mob.head_yaw)))
+            .map(|(mob, _, _)| (mob.id, head_angle(mob.head_yaw)))
             .collect();
         Ok(dispatch)
     }
@@ -1363,6 +1512,32 @@ impl ChunkView {
     }
 }
 impl WorldQuery for ChunkView {
+    fn hazardous_ground(&self, x: i32, feet_y: i32, z: i32) -> bool {
+        let Some(chunk) = self.chunks.get(&(x.div_euclid(16), z.div_euclid(16))) else {
+            return true;
+        };
+        let (x, z) = (x.rem_euclid(16) as u8, z.rem_euclid(16) as u8);
+        [feet_y, feet_y.saturating_sub(1)].into_iter().any(|y| {
+            chunk
+                .get_block(x, y, z)
+                .and_then(|id| self.blocks.state(zerqon_blocks::StateId(id)).ok())
+                .is_some_and(|state| match state.key() {
+                    "minecraft:campfire" | "minecraft:soul_campfire" => {
+                        state.property("lit") == Some("true")
+                    }
+                    "minecraft:fire"
+                    | "minecraft:soul_fire"
+                    | "minecraft:magma_block"
+                    | "minecraft:cactus"
+                    | "minecraft:lava"
+                    | "minecraft:wither_rose"
+                    | "minecraft:powder_snow" => true,
+                    "minecraft:sweet_berry_bush" => state.property("age") != Some("0"),
+                    _ => false,
+                })
+        })
+    }
+
     fn water_at(&self, x: i32, y: i32, z: i32) -> bool {
         self.chunks
             .get(&(x.div_euclid(16), z.div_euclid(16)))
@@ -1503,6 +1678,288 @@ impl WorldQuery for ChunkView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn tracking_fixture(count: usize) -> (LiveMobs, GameData) {
+        struct Floor;
+        impl WorldQuery for Floor {
+            fn block_solid(&self, _: i32, y: i32, _: i32) -> bool {
+                y < 64
+            }
+            fn surface_y(&self, _: i32, _: i32) -> Option<i32> {
+                Some(64)
+            }
+        }
+        let data = GameData::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3"),
+        )
+        .unwrap();
+        let mut engine = EntityWorld::new(1, count).unwrap();
+        for i in 0..count {
+            engine
+                .spawn(
+                    i as i32 + 1,
+                    Uuid::from_u128(i as u128 + 1),
+                    MobKind::Pig,
+                    [(i % 16) as f64 * 64.0, 64., (i / 16) as f64 * 64.0],
+                    &Floor,
+                )
+                .unwrap();
+        }
+        (
+            LiveMobs {
+                engine,
+                visible: HashMap::new(),
+                last_head: BTreeMap::new(),
+                last_attack: HashMap::new(),
+                arrows: Vec::new(),
+                dirty: false,
+            },
+            data,
+        )
+    }
+
+    fn viewer(index: usize, x: f64, z: f64) -> PlayerSnapshot {
+        PlayerSnapshot {
+            uuid: Uuid::from_u128(index as u128 + 10001),
+            id: index as i32 + 10001,
+            name: format!("MobViewer{index}"),
+            position: crate::players::Position {
+                xyz: [x, 64., z],
+                ..Default::default()
+            },
+            dimension: Dimension::Overworld,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires prepared official Minecraft 26.3 data"]
+    fn shared_mob_packets_preserve_order_radius_and_departures() {
+        let (mut live, data) = tracking_fixture(2);
+        let observers = [
+            viewer(0, -64., 0.),
+            viewer(1, 128., 0.),
+            viewer(2, -128.001, 0.),
+        ];
+        let initial = live.batches(&observers, &[], &data, 128.).unwrap();
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[0].2, initial[1].2);
+        assert!(
+            live.batches(&observers, &[], &data, 128.)
+                .unwrap()
+                .is_empty()
+        );
+        let changes = [
+            EntityChange::Health { id: 2, health: 8. },
+            EntityChange::Love { id: 1 },
+            EntityChange::Health { id: 2, health: 7. },
+            EntityChange::Moved {
+                id: 1,
+                position: [0., 64., 0.],
+                yaw: 0.,
+                pitch: 0.,
+                on_ground: true,
+            },
+        ];
+        let updates = live.batches(&observers, &changes, &data, 128.).unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            updates[0].2.iter().map(|p| p[0]).collect::<Vec<_>>(),
+            [101, 34, 101, 35]
+        );
+        let leaving = live
+            .batches(&[viewer(0, -129., 0.)], &changes, &data, 128.)
+            .unwrap();
+        assert_eq!(
+            leaving[0].2.iter().map(|p| p[0]).collect::<Vec<_>>(),
+            [101, 34, 101, 78]
+        );
+        assert_eq!(live.visible.len(), 1);
+        let returned = live
+            .batches(&[viewer(0, -128., 0.)], &[], &data, 128.)
+            .unwrap();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].2[0][0], 1);
+        assert_eq!(live.visible.values().next().unwrap().ids, [1]);
+        assert!(std::ptr::eq(
+            initial[0].2[0].as_ptr(),
+            initial[1].2[0].as_ptr()
+        ));
+        for (a, b) in updates[0].2.iter().zip(updates[1].2.iter()) {
+            assert!(std::ptr::eq(a.as_ptr(), b.as_ptr()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires prepared official Minecraft 26.3 data"]
+    fn login_sync_is_scoped_to_the_session_and_preserves_existing_observers() {
+        let (mut live, data) = tracking_fixture(2);
+        let existing = viewer(0, 0., 0.);
+        let prior = (existing.uuid, existing.id);
+        live.batches(std::slice::from_ref(&existing), &[], &data, 128.)
+            .unwrap();
+        live.last_attack.insert(prior, Instant::now());
+        let heads = live.last_head.clone();
+        let mut joining = viewer(1, -128., 128.);
+        let expected = spawn_packets(live.engine.get(1).unwrap(), &data).unwrap();
+        assert_eq!(
+            live.synchronize_viewer(&joining, &data, 128.).unwrap(),
+            expected
+        );
+        assert!(
+            live.synchronize_viewer(&joining, &data, 128.)
+                .unwrap()
+                .is_empty()
+        );
+        joining.position.xyz[2] = 128.01;
+        let removal = live.synchronize_viewer(&joining, &data, 128.).unwrap();
+        assert_eq!(removal[0], entity_packets::remove_entities(&[1]));
+        joining.position.xyz[2] = 128.;
+        assert_eq!(
+            live.synchronize_viewer(&joining, &data, 128.).unwrap(),
+            expected
+        );
+        let old = (joining.uuid, joining.id);
+        joining.id += 100;
+        assert_eq!(
+            live.synchronize_viewer(&joining, &data, 128.).unwrap(),
+            expected
+        );
+        assert_eq!(live.visible[&prior].ids, [1, 2]);
+        assert!(live.last_attack.contains_key(&prior));
+        assert_eq!(live.last_head, heads);
+        let changes = [EntityChange::Love { id: 1 }];
+        let next = live
+            .batches(&[existing, joining], &changes, &data, 128.)
+            .unwrap();
+        assert_eq!(next.len(), 2);
+        assert!(
+            next.iter()
+                .all(|(_, _, packets)| packets.len() == 1 && packets[0][0] == 34)
+        );
+        assert!(!live.visible.contains_key(&old));
+    }
+
+    #[test]
+    #[ignore = "requires prepared official Minecraft 26.3 data"]
+    fn gazes_keep_first_survival_player_and_ignore_creative_observers() {
+        let (mut live, _) = tracking_fixture(1);
+        let view = shape_view("minecraft:air", &[]);
+        let mut observers = [
+            viewer(0, 0.5, -4.5),
+            viewer(2, 0.5, -4.5),
+            viewer(1, 0.5, -4.5),
+        ];
+        for observer in &mut observers {
+            observer.position.pitch = -10.55;
+        }
+        for attackable in [true, false] {
+            live.engine = EntityWorld::new(1, 1).unwrap();
+            live.engine
+                .spawn(
+                    7,
+                    Uuid::from_u128(7),
+                    MobKind::Enderman,
+                    [0.5, 64., 0.5],
+                    &view,
+                )
+                .unwrap();
+            let mut targets = observers
+                .iter()
+                .enumerate()
+                .map(|(index, observer)| PlayerTarget {
+                    id: observer.id,
+                    position: observer.position.xyz,
+                    attackable: attackable && index > 0,
+                })
+                .collect::<Vec<_>>();
+            targets.reverse();
+            live.update_gazes(&observers, &targets);
+            live.engine.tick(&view, &targets);
+            assert_eq!(
+                live.engine.snapshot().navigation[&7].anger_target,
+                attackable.then_some(observers[1].id)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires prepared official Minecraft 26.3 data"]
+    fn dense_mob_visibility_matches_direct_selection_including_boundaries() {
+        let (mut live, data) = tracking_fixture(16);
+        let mut observers: Vec<_> = (0..256)
+            .map(|i| viewer(i, (i as f64 - 70.) * 6.25, ((i % 5) as f64 - 2.) * 64.))
+            .collect();
+        for (i, x) in [-128., -127.9999, -128.0001, -f64::EPSILON, 0., 128.]
+            .into_iter()
+            .enumerate()
+        {
+            observers.push(viewer(i + 256, x, 0.));
+        }
+        for radius in [128., 96., 16., 1.] {
+            live.batches(&observers, &[], &data, radius).unwrap();
+            for player in &observers {
+                let [x, _, z] = player.position.xyz;
+                let cell = |v: f64| (v / radius).floor() as i32;
+                let expected: Vec<_> = live
+                    .engine
+                    .entities()
+                    .filter(|mob| {
+                        let [mx, _, mz] = mob.position;
+                        (cell(x - radius)..=cell(x + radius)).contains(&cell(mx))
+                            && (cell(z - radius)..=cell(z + radius)).contains(&cell(mz))
+                            && (mx - x).abs() <= radius
+                            && (mz - z).abs() <= radius
+                    })
+                    .map(|mob| mob.id)
+                    .collect();
+                assert_eq!(live.visible[&(player.uuid, player.id)].ids, expected);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual mob visibility measurement, requires prepared data"]
+    fn measure_mob_fanout() {
+        let (mut live, data) = tracking_fixture(250);
+        let observers: Vec<_> = (0..5000)
+            .map(|i| viewer(i, ((i / 20) % 16) as f64 * 64., (i / 320) as f64 * 64.))
+            .collect();
+        let changes: Vec<_> = live
+            .engine
+            .entities()
+            .map(|m| EntityChange::Moved {
+                id: m.id,
+                position: m.position,
+                yaw: m.yaw,
+                pitch: m.pitch,
+                on_ground: m.on_ground,
+            })
+            .collect();
+        let start = Instant::now();
+        let initial = live.batches(&observers, &[], &data, 128.).unwrap();
+        let spawn = start.elapsed();
+        assert_eq!(initial.len(), 5000);
+        drop(initial);
+        let start = Instant::now();
+        assert!(
+            live.batches(&observers, &[], &data, 128.)
+                .unwrap()
+                .is_empty()
+        );
+        let sync = start.elapsed();
+        let start = Instant::now();
+        let mut count = 0;
+        for _ in 0..3 {
+            let updates = live.batches(&observers, &changes, &data, 128.).unwrap();
+            assert_eq!(updates.len(), 5000);
+            count += updates.iter().map(|(_, _, b)| b.len()).sum::<usize>();
+        }
+        println!(
+            "5000 observers 250 mobs spawn={spawn:?} sync={sync:?} three_updates={:?} packets={count}",
+            start.elapsed()
+        );
+        assert_eq!(count, 320280);
+    }
+
     fn shape_view(state: &str, properties: &[(&str, &str)]) -> ChunkView {
         static BLOCKS: std::sync::OnceLock<Arc<zerqon_blocks::Catalog>> =
             std::sync::OnceLock::new();
@@ -1533,6 +1990,48 @@ mod tests {
             .unwrap();
         chunks.push(Arc::new(center));
         ChunkView::new(chunks, blocks)
+    }
+
+    #[test]
+    fn hazardous_ground_checks_support_and_properties() {
+        assert!(shape_view("minecraft:magma_block", &[]).hazardous_ground(1, 65, 1));
+        assert!(!shape_view("minecraft:stone", &[]).hazardous_ground(1, 65, 1));
+        for lit in ["true", "false"] {
+            assert_eq!(
+                shape_view("minecraft:campfire", &[("lit", lit)]).hazardous_ground(1, 64, 1),
+                lit == "true"
+            );
+        }
+    }
+
+    #[test]
+    fn zombie_detours_around_open_fire_on_a_flat_chunk() {
+        let view = shape_view("minecraft:fire", &[]);
+        let mut engine = EntityWorld::new(1, 1).unwrap();
+        engine
+            .spawn(
+                9,
+                Uuid::from_u128(9),
+                MobKind::Zombie,
+                [4.5, 64., 1.5],
+                &view,
+            )
+            .unwrap();
+        let player = PlayerTarget {
+            id: 11,
+            position: [-2.5, 64., 1.5],
+            attackable: true,
+        };
+        let mut attacked = false;
+        for _ in 0..160 {
+            let changes = engine.tick(&view, &[player]);
+            let [x, _, z] = engine.get(9).unwrap().position;
+            assert!(!(x.floor() == 1.0 && z.floor() == 1.0), "walked into fire");
+            attacked |= changes
+                .iter()
+                .any(|change| matches!(change, EntityChange::AttackPlayer { .. }));
+        }
+        assert!(attacked);
     }
 
     #[test]

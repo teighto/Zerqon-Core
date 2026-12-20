@@ -3,6 +3,9 @@ package io.github.teighto.zerqon.paper;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import org.bukkit.Bukkit;
 import org.bukkit.event.HandlerList;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -18,12 +21,63 @@ public final class PaperBridgeTest {
             check("true".equals(System.getProperty("zerqon.probe.loaded")), "onLoad invoked");
             bridge.enable(plugin);
             check(plugin.isEnabled(), "plugin enabled");
+            var console = Bukkit.getConsoleSender();
+            check(console == Bukkit.getConsoleSender() && console.isOp() && console.getName().equals("CONSOLE"), "console identity");
+            var logMessages = new java.util.ArrayList<String>();
+            var listener = new java.util.logging.Handler() {
+                @Override public void publish(java.util.logging.LogRecord record) { logMessages.add(record.getMessage()); }
+                @Override public void flush() {}
+                @Override public void close() {}
+            };
+            Bukkit.getLogger().addHandler(listener);
+            try {
+                console.sendMessage("console output");
+                console.sendMessage(net.kyori.adventure.text.Component.text("component output"));
+            } finally { Bukkit.getLogger().removeHandler(listener); }
+            check(logMessages.equals(List.of("console output", "component output")), "console messages reach the logger");
             check(Files.readString(plugin.getDataFolder().toPath().resolve("config.yml")).contains("enabled: true"), "real configuration persisted");
             check(bridge.execute("CONSOLE", false, false, "probe").equals(List.of("Permission denied")), "player named CONSOLE is not privileged");
             check(bridge.execute("Operator", true, false, "probe").equals(List.of("hello:0:0:Operator:probe")), "command executed with config");
+            check(!bridge.hasPermission("zerqon.inherited", false), "non-op does not inherit from op-only root");
+            check(console.hasPermission("zerqon.inherited") && console.isPermissionSet("ZERQON.inherited"), "nested permission granted");
+            check(!console.hasPermission("zerqon.denied") && console.isPermissionSet("zerqon.denied"), "negative edge overrides default op permission");
+            var global = Bukkit.getGlobalRegionScheduler();
+            var async = Bukkit.getAsyncScheduler();
+            int[] callbacks = {0};
+            var timer = global.runAtFixedRate(plugin, task -> {
+                if (++callbacks[0] == 2) task.cancel();
+            }, 1, 1);
+            check(timer.isRepeatingTask() && timer.getOwningPlugin() == plugin, "global task ownership");
+            var delayed = global.runDelayed(plugin, task -> callbacks[0] += 100, 4);
+            check(delayed.cancel() == ScheduledTask.CancelledState.CANCELLED_BY_CALLER &&
+                    delayed.cancel() == ScheduledTask.CancelledState.CANCELLED_ALREADY, "delayed cancellation is idempotent");
+            var completed = new CompletableFuture<ScheduledTask>();
+            async.runNow(plugin, task -> {
+                try {
+                    if (Bukkit.isPrimaryThread() || Thread.currentThread().getContextClassLoader() != plugin.getClass().getClassLoader()) {
+                        throw new AssertionError("incorrect async callback context");
+                    }
+                    try {
+                        Bukkit.getWorlds();
+                        throw new AssertionError("async native read allowed");
+                    } catch (IllegalStateException expected) {
+                        completed.complete(Bukkit.getGlobalRegionScheduler().run(plugin,
+                                sync -> plugin.getConfig().set("async-back-on-host", Bukkit.isPrimaryThread())));
+                    }
+                } catch (Throwable failure) { completed.completeExceptionally(failure); }
+            });
+            ScheduledTask returned = completed.get(5, TimeUnit.SECONDS);
+            check(returned.getExecutionState() == ScheduledTask.ExecutionState.IDLE, "async submission is queued");
+            Bukkit.getScheduler().runTask(plugin, () -> global.run(plugin,
+                    task -> plugin.getConfig().set("cross-scheduled", true)));
             bridge.tick(1);
+            check(plugin.getConfig().getBoolean("async-back-on-host") && returned.cancel() == ScheduledTask.CancelledState.ALREADY_EXECUTED,
+                    "async continuation runs exactly once in synchronous context");
+            check(!plugin.getConfig().getBoolean("cross-scheduled"), "scheduling inside a tick defers to the next tick");
             bridge.tick(2);
+            check(plugin.getConfig().getBoolean("cross-scheduled"), "deferred task executes");
             bridge.tick(3);
+            check(callbacks[0] == 2 && timer.isCancelled(), "repeating task cancels from callback");
             check(bridge.execute("Operator", true, false, "p").equals(List.of("hello:2:1:Operator:p")), "scheduler and command alias work");
             java.util.concurrent.Future<String> cancelled = Bukkit.getScheduler().callSyncMethod(plugin, () -> "unexpected");
             Bukkit.getScheduler().cancelTasks(plugin);
@@ -57,12 +111,28 @@ public final class PaperBridgeTest {
             boolean unsupported = false;
             try { Bukkit.getWorlds(); } catch (UnsupportedOperationException expected) { unsupported = expected.getMessage().contains("getWorlds"); }
             check(unsupported, "unimplemented world API explicitly rejected");
+            var queued = async.runDelayed(plugin, task -> callbacks[0] += 100, 1, TimeUnit.DAYS);
+            var pending = global.run(plugin, task -> callbacks[0] += 100);
             bridge.disable(plugin);
+            check(queued.isCancelled() && pending.isCancelled(), "disable cancels all Paper task types");
+            check(!console.isPermissionSet("zerqon.inherited"), "permission defaults removed on disable");
+            boolean retired = false;
+            try { global.run(plugin, task -> callbacks[0]++); }
+            catch (IllegalStateException expected) { retired = true; }
+            check(retired, "retired plugin cannot submit more Paper tasks");
             check(!plugin.isEnabled() && "true".equals(System.getProperty("zerqon.probe.disabled")), "onDisable invoked");
             check(Bukkit.getScheduler().getPendingTasks().isEmpty(), "disabled plugin tasks removed");
             check(HandlerList.getRegisteredListeners(plugin).isEmpty(), "disabled plugin listeners removed");
             check(bridge.execute("Operator", true, false, "probe").equals(List.of("Unknown command")), "disabled plugin commands removed");
 
+            System.setProperty("zerqon.probe.badConstructor", "true");
+            try {
+                bridge.load(Path.of(args[2]));
+                throw new AssertionError("Expected constructor failure");
+            } catch (IllegalStateException failure) {
+                check(failure.getMessage().contains("getHelpMap") && failure.getCause() instanceof java.lang.reflect.InvocationTargetException,
+                        "loader reports the unsupported API and preserves the constructor error");
+            } finally { System.clearProperty("zerqon.probe.badConstructor"); }
             JavaPlugin failing = bridge.load(Path.of(args[2]));
             boolean failed = false;
             try { bridge.enable(failing); } catch (RuntimeException expected) { failed = true; }

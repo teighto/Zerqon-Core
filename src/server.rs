@@ -32,6 +32,13 @@ enum ConsoleControl {
     Help,
 }
 
+pub(crate) fn console_version() -> String {
+    format!(
+        "Zerqon {} / Minecraft {MINECRAFT_VERSION}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn submit_console_line(
     line: String,
     commands: &mpsc::Sender<String>,
@@ -70,7 +77,7 @@ fn submit_console_line(
 }
 
 pub struct TickStats {
-    samples: VecDeque<(Instant, Duration)>,
+    samples: VecDeque<(Instant, Duration, [Duration; 4])>,
     failures: std::collections::HashMap<String, (Instant, u64)>,
 }
 impl TickStats {
@@ -100,14 +107,46 @@ impl TickStats {
             entry.1 = entry.1.saturating_add(1);
         }
     }
-    pub fn record(&mut self, now: Instant, busy: Duration) {
-        self.samples.push_back((now, busy));
-        while self.samples.len() > 1200 {
+    #[cfg(test)]
+    fn record(&mut self, now: Instant, busy: Duration) {
+        self.record_phases(now, busy, [Duration::ZERO; 4]);
+    }
+
+    fn record_phases(&mut self, now: Instant, busy: Duration, phases: [Duration; 4]) {
+        if self.samples.len() == 1200 {
             self.samples.pop_front();
         }
+        self.samples.push_back((now, busy, phases));
     }
     pub fn report(&self) -> String {
-        self.report_at(Instant::now())
+        let summary = self.report_at(Instant::now());
+        if self.samples.len() < 2 {
+            return summary;
+        }
+        // Compute quantiles on demand only. The per-player boss bar uses
+        // report_at and never sorts the sample window.
+        let mut times: Vec<_> = self.samples.iter().map(|sample| sample.1).collect();
+        times.sort_unstable();
+        let percentile =
+            |p: usize| times[(p * times.len()).div_ceil(100) - 1].as_secs_f64() * 1000.0;
+        let average = |i: usize| {
+            self.samples
+                .iter()
+                .map(|s| s.2[i].as_secs_f64())
+                .sum::<f64>()
+                * 1000.0
+                / times.len() as f64
+        };
+        format!(
+            "{summary} | p50/p95/p99 {:.3}/{:.3}/{:.3} ms | mean ms players {:.3} entities {:.3} world {:.3} plugins {:.3}",
+            percentile(50),
+            percentile(95),
+            percentile(99),
+            average(0),
+            average(1),
+            average(2),
+            average(3)
+        )
     }
     fn tps_at(&self, now: Instant) -> Option<f64> {
         if self.samples.len() < 2 {
@@ -128,7 +167,7 @@ impl TickStats {
         let mspt = self
             .samples
             .iter()
-            .map(|(_, busy)| busy.as_secs_f64() * 1000.0)
+            .map(|(_, busy, _)| busy.as_secs_f64() * 1000.0)
             .sum::<f64>()
             / self.samples.len().max(1) as f64;
         format!(
@@ -244,6 +283,12 @@ pub async fn run(
     if !state.properties.online_mode {
         tracing::warn!("Offline mode: player identities are not authenticated");
     }
+    if state.settings.proxy_protocol {
+        tracing::info!(
+            trusted_networks = state.settings.trusted_proxies.len(),
+            "PROXY protocol v1/v2 required, direct Minecraft connections disabled"
+        );
+    }
     tracing::info!("Listening on {local_address}");
     if local_address.ip().is_loopback() {
         tracing::warn!(
@@ -318,7 +363,8 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         }
     }
     {
-        let _gameplay = state.gameplay.read().await;
+        // Each wear transaction owns a gameplay reader until its blocking
+        // worker settles. A second read can deadlock behind a queued writer.
         if let Some(inventories) = &state.inventories {
             match state.players.take_armor_wear() {
                 Ok(worn) => {
@@ -343,7 +389,8 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
                 Err(error) => failures.push(format!("armor wear: {error}")),
             }
         }
-        if let Err(error) = environment_tick(&state) {
+        let _gameplay = state.gameplay.read().await;
+        if let Err(error) = environment_tick(&state, tick) {
             failures.push(format!("player surroundings: {error}"));
         }
         if let Err(error) = state.players.hunger_tick() {
@@ -353,17 +400,12 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
     if let Err(error) = state.players.tracking_tick() {
         failures.push(format!("player tracking: {error}"));
     }
+    let players_done = Instant::now();
     if !*state.shutdown.borrow()
         && let Some(mobs) = &state.mobs
-        && let Err(error) = async {
-            let food = if let Some(inventories) = &state.inventories {
-                inventories.food_targets(&mobs.players().snapshots()?)?
-            } else {
-                Vec::new()
-            };
-            mobs.tick_with_food(tick, food).await
-        }
-        .await
+        && let Err(error) = mobs
+            .tick_with_inventory(tick, state.inventories.as_deref())
+            .await
     {
         if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
             cancellation = Some(error);
@@ -425,15 +467,9 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             break;
         }
         if let Some(mobs) = &realm.mobs {
-            if let Err(error) = async {
-                let food = if let Some(inventories) = &state.inventories {
-                    inventories.food_targets(&mobs.players().snapshots()?)?
-                } else {
-                    Vec::new()
-                };
-                mobs.tick_with_food(tick, food).await
-            }
-            .await
+            if let Err(error) = mobs
+                .tick_with_inventory(tick, state.inventories.as_deref())
+                .await
             {
                 failures.push(format!("{} mob tick: {error}", realm.world.dimension.key()));
             }
@@ -473,6 +509,7 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             ));
         }
     }
+    let entities_done = Instant::now();
     if !*state.shutdown.borrow()
         && tick.is_multiple_of(5)
         && let Err(error) = state.tick_furnaces(tick).await
@@ -504,20 +541,44 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         }
     }
     if !*state.shutdown.borrow()
-        && tick.is_multiple_of(100)
         && let Some(inventories) = &state.inventories
-        && let Err(error) = inventories.checkpoint_all().await
-        && !*state.shutdown.borrow()
+        && let Err(error) = inventories.checkpoint_tick(tick).await
     {
-        failures.push(format!("player checkpoint: {error}"));
+        if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(&error) {
+            cancellation = Some(error.into());
+        } else {
+            failures.push(format!("player checkpoint: {error}"));
+        }
     }
+    for world in state
+        .world
+        .iter()
+        .chain(state.realms.iter().map(|realm| &realm.world))
+    {
+        if !*state.shutdown.borrow()
+            && let Err(error) = world.schedule_lighting()
+        {
+            failures.push(format!("{} lighting: {error}", world.dimension.key()));
+        }
+    }
+    let world_done = Instant::now();
     if !*state.shutdown.borrow()
         && let Err(error) = state.event(zerqon_plugin_api::Event::Tick { tick }).await
     {
         failures.push(format!("plugin tick: {error}"));
     }
+    let finished = Instant::now();
     if let Ok(mut stats) = state.stats.lock() {
-        stats.record(started, started.elapsed());
+        stats.record_phases(
+            started,
+            finished - started,
+            [
+                players_done - started,
+                entities_done - players_done,
+                world_done - entities_done,
+                finished - world_done,
+            ],
+        );
         for failure in &failures {
             stats.report_failure(Instant::now(), failure);
         }
@@ -593,8 +654,8 @@ async fn accept_loop(
             },
             control=controls.recv(),if controls_open=>{
                 match control {
-                    Some(ConsoleControl::Tps)=>{if let Ok(stats)=state.stats.lock(){tracing::info!("{}",stats.report());}},
-                    Some(ConsoleControl::Version)=>tracing::info!("Zerqon {} / Minecraft {MINECRAFT_VERSION}",env!("CARGO_PKG_VERSION")),
+                    Some(ConsoleControl::Tps)=>tracing::info!("{}", state.tick_report()),
+                    Some(ConsoleControl::Version)=>tracing::info!("{}",console_version()),
                     Some(ConsoleControl::Help)=>tracing::info!("{}",crate::runtime::console_help()),
                     None=>controls_open=false,
                 }
@@ -666,44 +727,39 @@ async fn accept_loop(
     failures
 }
 
-fn environment_tick(state: &State) -> Result<()> {
+fn environment_tick(state: &State, tick: u64) -> Result<()> {
     let Some(blocks) = &state.blocks else {
         return Ok(());
     };
-    type Chunks = std::collections::HashMap<(i32, i32), Arc<zerqon_world::Chunk>>;
-    let mut views: Vec<(zerqon_world::Dimension, Chunks)> = Vec::new();
-    let mut samples = Vec::new();
-    for snapshot in state.players.snapshots()? {
-        let Some(world) = state.world_in(snapshot.dimension) else {
-            continue;
+    let targets = state.players.environment_targets()?;
+    let mut views = std::collections::HashMap::new();
+    let mut samples = Vec::with_capacity(targets.len());
+    for player in &targets {
+        let min_y = player.dimension.min_y();
+        let below_world = player.xyz[1] < f64::from(min_y - 64);
+        let sample = if !player.survival || below_world {
+            crate::players::Surroundings {
+                below_world,
+                ..Default::default()
+            }
+        } else {
+            let Some(world) = state.world_in(player.dimension) else {
+                continue;
+            };
+            let chunks = match views.entry(player.dimension) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(world.environment_view(&targets, tick)?)
+                }
+            };
+            // Missing terrain is not air. Wait for the worker rather than
+            // granting breath or extinguishing fire based on a partial view.
+            if !chunks.contains_key(&crate::world_view::center(player.xyz[0], player.xyz[2])) {
+                continue;
+            }
+            crate::environment::sample(chunks, blocks, player.xyz, min_y)
         };
-        if !views
-            .iter()
-            .any(|(dimension, _)| *dimension == snapshot.dimension)
-        {
-            let chunks = world
-                .cached_chunks()?
-                .into_iter()
-                .map(|chunk| ((chunk.x, chunk.z), chunk))
-                .collect();
-            views.push((snapshot.dimension, chunks));
-        }
-        let Some((_, chunks)) = views
-            .iter()
-            .find(|(dimension, _)| *dimension == snapshot.dimension)
-        else {
-            continue;
-        };
-        samples.push((
-            snapshot.uuid,
-            snapshot.id,
-            crate::environment::sample(
-                chunks,
-                blocks,
-                snapshot.position.xyz,
-                snapshot.dimension.min_y(),
-            ),
-        ));
+        samples.push((player.uuid, player.id, sample));
     }
     state.players.environment_tick(&samples)?;
     Ok(())
@@ -782,6 +838,16 @@ async fn shutdown_components(state: &State) -> Result<()> {
         tracing::error!(%error,"Plugin shutdown failed");
         failures.push(format!("plugins: {error}"));
     }
+    // The dimensions share a single transaction database. Wait for deferred
+    // writes after all shutdown saves, while errors can still reach the caller.
+    if let Some(world) = &state.world {
+        let store = Arc::clone(&world.store);
+        match tokio::task::spawn_blocking(move || store.sync()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => failures.push(format!("final world sync: {error}")),
+            Err(error) => failures.push(format!("final world sync worker: {error}")),
+        }
+    }
     if failures.is_empty() {
         Ok(())
     } else {
@@ -790,14 +856,135 @@ async fn shutdown_components(state: &State) -> Result<()> {
 }
 
 #[cfg(test)]
+mod light_update_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires prepared official Minecraft 26.3 data"]
+    async fn armor_tick_and_queued_world_writer_both_finish() {
+        use crate::players::{ArmorStats, Identity};
+        let directory = tempfile::tempdir().unwrap();
+        crate::config::initialize(directory.path()).unwrap();
+        let settings = Settings {
+            data_directory: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(".cache/vanilla/26.3")
+                .to_string_lossy()
+                .into_owned(),
+            java_plugins: false,
+            update_check: false,
+            spawn_mobs: false,
+            ..Settings::default()
+        };
+        let (shutdown, _) = watch::channel(false);
+        let state = State::new(
+            directory.path(),
+            Properties::parse("online-mode=false\ngamemode=survival\n").unwrap(),
+            settings,
+            false,
+            shutdown,
+            None,
+        )
+        .await
+        .unwrap();
+        let (outbound, _receiver) = mpsc::channel(32);
+        let (disconnect, _closed) = watch::channel(false);
+        let uuid = uuid::Uuid::from_u128(42);
+        let player = state
+            .players
+            .reserve(
+                Identity {
+                    uuid,
+                    name: "Armorer".into(),
+                    properties: vec![],
+                },
+                outbound,
+                disconnect,
+            )
+            .unwrap();
+        let inventory = state
+            .inventories
+            .as_ref()
+            .unwrap()
+            .open(uuid, player.id())
+            .await
+            .unwrap();
+        player.activate().unwrap();
+        state
+            .players
+            .change_game_mode(uuid, player.id(), crate::game_mode::GameMode::Survival)
+            .unwrap();
+        state
+            .players
+            .set_armor(
+                uuid,
+                player.id(),
+                ArmorStats {
+                    worn: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        state
+            .players
+            .mob_attack(player.id(), [1., 64., 1.], 2., (100, "Zombie", false))
+            .unwrap();
+        // Queue the tick's first reader, then a writer, before releasing the
+        // initial barrier. A recursive read would queue behind the writer.
+        let barrier = state.gameplay.write().await;
+        let mut tick = Box::pin(run_tick(Arc::clone(&state), 1));
+        let mut writer = Box::pin(state.gameplay.write());
+        std::future::poll_fn(|cx| {
+            assert!(tick.as_mut().poll(cx).is_pending());
+            assert!(writer.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(barrier);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(tick, async {
+                drop(writer.await);
+            })
+        })
+        .await
+        .expect("armor wear deadlocked with world writer");
+        result.unwrap();
+        assert!(state.players.take_armor_wear().unwrap().is_empty());
+        inventory.close_and_drain().await.unwrap();
+        drop(player);
+        state.lifecycle.stop();
+        shutdown_components(&state).await.unwrap();
+    }
+
     #[test]
     fn tick_report_warms_up_before_any_samples() {
         assert_eq!(
             TickStats::new().report(),
             "TPS warming up (no tick samples)"
         );
+    }
+
+    #[test]
+    fn tick_percentiles_use_nearest_rank_and_drop_the_oldest_sample() {
+        let mut stats = TickStats::new();
+        let start = Instant::now();
+        stats.record(start, Duration::from_secs(60));
+        for i in 1..=1200 {
+            let d = Duration::from_micros(i * 100);
+            stats.record_phases(
+                start,
+                d,
+                [Duration::ZERO, d, Duration::ZERO, Duration::ZERO],
+            );
+        }
+        let report = stats.report();
+        assert!(
+            report.contains("p50/p95/p99 60.000/114.000/118.800 ms"),
+            "{report}"
+        );
+        assert!(report.contains("entities 60.050"), "{report}");
+        assert_eq!(stats.samples.len(), 1200);
     }
     #[test]
     fn tpsbar_reports_half_progress_for_ten_ticks_per_second() {
@@ -839,6 +1026,52 @@ mod tests {
             );
         }
         assert_eq!(stats.bar_at(start + Duration::from_millis(500)).1, 1.0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires prepared official Minecraft 26.3 data"]
+    async fn shutdown_flushes_pending_world_writes_before_reporting_success() {
+        let directory = tempfile::tempdir().unwrap();
+        crate::config::initialize(directory.path()).unwrap();
+        let settings = Settings {
+            data_directory: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(".cache/vanilla/26.3")
+                .to_string_lossy()
+                .into_owned(),
+            java_plugins: false,
+            update_check: false,
+            spawn_mobs: false,
+            // Do not start the periodic sync worker. Enable deferred writes
+            // manually below to isolate the shutdown barrier.
+            world_sync_interval_ms: 0,
+            ..Settings::default()
+        };
+        let (shutdown, _) = watch::channel(false);
+        let state = State::new(
+            directory.path(),
+            Properties::parse("online-mode=false\nlevel-type=flat\nview-distance=1\n").unwrap(),
+            settings,
+            false,
+            shutdown,
+            None,
+        )
+        .await
+        .unwrap();
+        let store = &state.world.as_ref().unwrap().store;
+        store.set_deferred_sync(true);
+        store
+            .save(&zerqon_world::Chunk::flat(
+                2,
+                3,
+                state.data.as_ref().unwrap().flat,
+            ))
+            .unwrap();
+        state.lifecycle.stop();
+        shutdown_components(&state).await.unwrap();
+        assert!(
+            !store.sync().unwrap(),
+            "shutdown left unsynced transactions"
+        );
     }
 
     #[tokio::test]

@@ -83,6 +83,20 @@ class HostTests(unittest.TestCase):
     def load(self):
         return self.host.request(id=1, op="load", directory=str(self.plugins), server_version="0.0.1")
 
+    def test_anvil_listener_can_change_price_and_veto_take(self):
+        self.add_fixture("anvil", "AnvilPlugin")
+        self.assertTrue(self.load()["ok"])
+        request = dict(op="anvil", uuid=str(uuid.uuid4()), item="minecraft:diamond_sword",
+                       cost=100, creative=False, enchantments=100)
+        preview = self.host.request(id=2, take=False, **request)
+        self.assertTrue(preview["ok"], preview)
+        self.assertEqual([(r["name"], r["anvil_cost"]) for r in preview["results"]], [("anvil", 42)])
+        take = self.host.request(id=3, take=True, **request)
+        self.assertEqual(take["results"][0]["anvil_cost"], 0)
+        request["cost"] = -1
+        self.assertFalse(self.host.request(id=4, take=False, **request)["ok"])
+        self.assertTrue(self.host.request(id=5, op="list")["ok"])
+
     def test_protocol_v2_negotiates_without_changing_legacy_plugin_results(self):
         hello = self.host.request(id=1, op="hello", min_protocol=2, max_protocol=2)
         self.assertEqual(hello, {"id": 1, "ok": True, "results": [], "protocol": 2, "capabilities": ["native_queries"]})

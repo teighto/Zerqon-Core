@@ -1,5 +1,21 @@
 # Configuration / Настройки
 
+## Public beta / Публичное тестирование
+
+Use `--init-public-beta --directory beta` to prepare a new online Survival server. It creates files and exits. On the next normal start the listener binds all IPv4 interfaces. The regular `--init` defaults in the tables below are unchanged. [Public test guide](PUBLIC_BETA.md) · [PROXY v1/v2](PROXY_PROTOCOL.md)
+
+Для [публичного профиля](PUBLIC_BETA.md) укажите новую папку. До запуска через TCP-балансировщик прочитайте [настройки PROXY](PROXY_PROTOCOL.md). Поддержка заголовка включается только явно. Настройки в таблицах ниже относятся к обычному `--init`.
+
+## Minecraft 1.21.11
+
+Проверенная сборка PlaceholderAPI использует API 1.13. Инструкции по явному разрешению конкретного JAR и ограничения приведены в [проверках плагинов](PLUGIN_PROBES.md). Разрешать все старые версии по умолчанию не требуется. [Размер установки и отложенная распаковка Java](INSTALL_SIZE.md).
+
+The [local protocol adapter](PROTOCOL_774.md) translates a 1.21.11 client connection to the 26.3 server. It does not convert worlds. The root TOML setting `paper_1_21_11_preview = false` keeps the default Paper API check. Enabling it additionally admits plugins declaring exactly 1.21.11 to the existing Java host. See [runtime tests](PLUGIN_PROBES.md).
+
+В конце `server.settings` доступна секция [наковальни](ANVIL.md) с настройками стоимости, лимитов, несовместимости, собственных чар и сохранения данных. Корневой флаг `paper_1_21_11_preview` по умолчанию выключен. Для проверки плагинов с декларацией 1.21.11 укажите `paper_1_21_11_preview = true` **до** секции `[anvil]`. Флаг не меняет версию сети.
+
+Для [изолированных нагрузочных испытаний](benchmarks/player-load.md) задаются `max-players` в `server.properties` и не меньшее значение `max_connections` в `server.settings`. Второй лимит учитывает также незавершённые подключения. Общая квота отслеживаемых задач равна 4 096 плюс четыре на соединение в пределах `max_connections`. Для групп, разнесённых по карте, важен также `chunk_cache_capacity`. Размер кэша фактически ограничивается первым достигнутым пределом по числу чанков либо по памяти. Диагностика `/tps` показывает фактическую занятость кэша Overworld и показатели [по подсистемам](../PERFORMANCE.md).
+
 The normal source-checkout command is `cargo run --release`. For a packaged build, run `./zerqon` on Linux or `.\zerqon.exe` on Windows. The first run creates missing configuration files and asks you to accept the Minecraft EULA before the server starts. Existing files are preserved.
 
 `cargo run --release -- --init` creates configuration and exits. `cargo run --release -- --check-config` validates it without opening the listener. Port, bind address and thread counts are configured only in the files below. Changes require a restart.
@@ -22,7 +38,7 @@ server/
 ├── .cache/vanilla/26.3/    # locally prepared official data
 ├── config/                # reserved configuration directory
 ├── logs/latest.log
-└── world/
+└── worlds/world/
     ├── chunks.redb        # chunks, inventories and player modes
     └── playerdata/        # preserved inventory files from older builds, if present
 ```
@@ -90,9 +106,11 @@ This file uses TOML. Missing keys use defaults; unknown keys are errors.
 | `java_request_timeout_ms` | `5000` | Time limit for one Java plugin host request, 100–60000 ms |
 | `java_startup_timeout_seconds` | `30` | Java plugin host startup limit, 1–600 seconds |
 | `connection_throttle_ms` | `4000` | Minimum time between logins from one remote IP address; `0` disables it |
+| `proxy_protocol` | `false` | Require a HAProxy v1 or v2 header before the Minecraft handshake, including status queries |
+| `trusted_proxies` | `[]` | Array of trusted TCP peer IPs or CIDR networks. Required in proxy mode, specified before `[anvil]` |
 | `world_container` | `worlds` | Directory that holds the world folders (`world`, later `world_nether`, `world_the_end`); a world in the old location is moved here on startup |
 | `moved_too_quickly_multiplier` | `10` | As in Spigot and Paper: a player who moves more than `10 × √multiplier` blocks in one packet is moved back. `1` is the strict vanilla limit |
-| `world_sync_interval_ms` | `50` | World changes are written at once and flushed to disk together at this interval, so block edits do not wait for the disk. After a power loss or a killed process at most this much time is lost; `stop` and `save-all` flush immediately. `0` flushes every change before it is shown to players |
+| `world_sync_interval_ms` | `50` | Target interval for flushing deferred database writes. Scheduling and disk latency can extend it. `save-all` and `stop` wait for synchronization. `0` uses immediate durability for database transactions |
 | `auto_download_runtime` | `true` | Download a private Java 25 runtime when needed; custom paths are never replaced |
 | `max_entities` | `128` | Maximum mobs, from 1 to 10,000 |
 | `spawn_mobs` | `true` | Natural passive mob spawning near players |
@@ -100,7 +118,7 @@ This file uses TOML. Missing keys use defaults; unknown keys are errors.
 | `update_check` | `true` | Check the public GitHub repository for a newer stable release |
 | `update_check_interval_hours` | `6` | 1–168 hours between successful update checks |
 
-Set the bind address and port in `server.properties`, and thread counts in `server.settings`. These values have no command-line overrides. WASM memory limits cover linear memory, and the chunk byte bound covers the cache; neither is a process-wide RAM cap. The optional Java plugin host has a separate 128 MiB heap limit.
+Set the bind address and port in `server.properties`, and thread counts in `server.settings`. These values have no command-line overrides. WASM memory limits cover linear memory, and the chunk byte bound covers the cache. The optional Java plugin host has its own heap limit configured with `java_heap_mib`. Total process memory also includes other allocations.
 
 The packet-memory limits cover received buffers until those buffers are freed. Queued inventory decoding keeps its buffer counted even if the player disconnects. A connection closes when another packet would exceed either limit. These settings do not limit total process RAM. Incoming frames and decoded payloads are also limited to the smaller of `max_packet_bytes` and 64 KiB.
 

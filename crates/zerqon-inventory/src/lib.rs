@@ -1,14 +1,18 @@
+mod anvil;
 mod catalog;
 mod cooking;
 mod crafting;
+mod enchantments;
 mod food;
 mod inventory;
 mod types;
 mod wire;
 
+pub use anvil::*;
 pub use catalog::{ArmorDef, ComponentDef, EquipSlot, ItemCatalog, ItemDef};
 pub use cooking::*;
 pub use crafting::*;
+pub use enchantments::*;
 pub use food::Food;
 pub use inventory::*;
 pub use types::*;

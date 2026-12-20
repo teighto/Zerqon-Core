@@ -10,6 +10,37 @@ use std::time::Duration;
 use tokio::time::{Instant, timeout};
 
 #[tokio::test]
+async fn configured_capacity_tracks_five_thousand_sessions_and_remains_bounded() {
+    let server = Lifecycle::with_connection_limit(5000);
+    let mut jobs = Vec::new();
+    for _ in 0..5000 {
+        jobs.push(server.register("player session events").unwrap());
+        jobs.push(server.register("prepared chunk packet").unwrap());
+    }
+    while let Ok(job) = server.register("temporary work") {
+        jobs.push(job);
+        assert!(jobs.len() <= 4096 + 4 * 5000);
+    }
+    assert!(matches!(
+        server.register("overflow"),
+        Err(RegistrationError::Capacity)
+    ));
+    jobs.pop().unwrap().finish(Ok(()));
+    server
+        .register_cleanup("released permit")
+        .unwrap()
+        .finish(Ok(()));
+    server.stop();
+    for job in jobs {
+        job.finish(Ok(()));
+    }
+    server
+        .drain(Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn stopping_is_latched_before_waiters_and_children_only_stop_descendants() {
     let root = Lifecycle::new();
     let parent = root.token().child();

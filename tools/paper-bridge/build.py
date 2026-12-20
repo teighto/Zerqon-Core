@@ -78,6 +78,7 @@ def main():
             metadata = f"name: {name}\nversion: 1.0\nmain: io.github.teighto.zerqon.fixtures.{main_class}\napi-version: '26.3'\n"
             if main_class == "PaperProbe":
                 metadata += "commands:\n  probe:\n    aliases: [p]\n    permission: zerqon.probe\npermissions:\n  zerqon.probe:\n    default: op\n"
+                metadata += "    children:\n      zerqon.admin: true\n      zerqon.denied: false\n  zerqon.admin:\n    default: false\n    children:\n      zerqon.inherited: true\n"
             if main_class == "DependentProbe":
                 metadata += "depend: [BaseProbe]\n"
             archive.writestr("plugin.yml", metadata)
@@ -86,7 +87,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zerqon-paper-") as directory:
         run(java, "-cp", os.pathsep.join(map(str, [*libraries, bridge, tests])), "io.github.teighto.zerqon.paper.PaperBridgeTest", directory, probe, failed, base, dependent)
     with tempfile.TemporaryDirectory(prefix="zerqon-paper-reads-") as directory:
-        run(java, "-cp", os.pathsep.join(map(str, [*libraries, bridge, tests])), "io.github.teighto.zerqon.paper.PaperReadModelTest", directory)
+        run(java, "-cp", os.pathsep.join(map(str, [*libraries, bridge, tests])), "io.github.teighto.zerqon.paper.PaperReadModelTest", directory, probe)
     output = ROOT / "dist" / bridge.name
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(bridge, output)

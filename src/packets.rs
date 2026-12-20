@@ -289,12 +289,15 @@ pub fn chunk_in(
 fn split_light(
     layers: Option<&[[u8; 2048]]>,
     sections: usize,
-    all: u64,
+    requested: u64,
 ) -> (u64, u64, Vec<&[u8; 2048]>) {
     let mut mask = 0_u64;
     let mut empty = 0_u64;
     let mut arrays = Vec::new();
     for section in 0..sections + 2 {
+        if requested & (1 << section) == 0 {
+            continue;
+        }
         match layers.and_then(|layers| layers.get(section)) {
             Some(layer) if layer.iter().any(|byte| *byte != 0) => {
                 mask |= 1 << section;
@@ -303,13 +306,38 @@ fn split_light(
             _ => empty |= 1 << section,
         }
     }
-    (mask, empty & all, arrays)
+    (mask, empty, arrays)
 }
 
 pub fn encode_light(light: &LightLayers<'_>, sections: usize, out: &mut Vec<u8>) {
     let all = (1_u64 << (sections + 2)) - 1;
-    let (sky_mask, sky_empty, sky) = split_light(light.sky, sections, all);
-    let (block_mask, block_empty, block) = split_light(Some(light.block), sections, all);
+    encode_light_sections(light, sections, all, all, out);
+}
+
+pub fn light_update(
+    x: i32,
+    z: i32,
+    sections: usize,
+    sky: u64,
+    block: u64,
+    light: LightLayers<'_>,
+) -> Vec<u8> {
+    let mut out = vec![49];
+    put_varint(x, &mut out);
+    put_varint(z, &mut out);
+    encode_light_sections(&light, sections, sky, block, &mut out);
+    out
+}
+
+fn encode_light_sections(
+    light: &LightLayers<'_>,
+    sections: usize,
+    sky: u64,
+    block: u64,
+    out: &mut Vec<u8>,
+) {
+    let (sky_mask, sky_empty, sky) = split_light(light.sky, sections, sky);
+    let (block_mask, block_empty, block) = split_light(Some(light.block), sections, block);
     bitset(sky_mask, out);
     bitset(block_mask, out);
     bitset(sky_empty, out);

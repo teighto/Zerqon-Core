@@ -12,47 +12,156 @@ pub struct ChunkLight {
     pub block: Vec<[u8; LAYER]>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct LightMask {
+    pub sky: u64,
+    pub block: u64,
+}
+
+impl LightMask {
+    pub(crate) fn full(dimension: Dimension) -> Self {
+        let all = (1 << (dimension.section_count() + 2)) - 1;
+        Self {
+            sky: all,
+            block: all,
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.sky |= other.sky;
+        self.block |= other.block;
+    }
+}
+
+/// A direct sky column can change down to the build floor. All other
+/// propagation loses at least one level per step, in any direction.
+pub(crate) fn affected(
+    dimension: Dimension,
+    [x, y, z]: [i32; 3],
+    old: u32,
+    new: u32,
+    mut mark: impl FnMut((i32, i32), LightMask),
+) {
+    let (emission, opacity) = zerqon_blocks::light(old);
+    let (next_emission, next_opacity) = zerqon_blocks::light(new);
+    let transmission_changed = opacity != next_opacity
+        || zerqon_blocks::light_profile(old) != zerqon_blocks::light_profile(new);
+    if !dimension.contains_y(y) || (emission == next_emission && !transmission_changed) {
+        return;
+    }
+    let sky = dimension.has_skylight() && transmission_changed;
+    let range = if transmission_changed {
+        14
+    } else {
+        i32::from(emission.max(next_emission)) - 1
+    };
+    let y = y - dimension.min_y();
+    let distance = |pos: i32, offset: i32| {
+        let local = pos.rem_euclid(16);
+        match offset {
+            -1 => local + 1,
+            1 => 16 - local,
+            _ => 0,
+        }
+    };
+    for dx in [0, -1, 1] {
+        for dz in [0, -1, 1] {
+            let vertical = range - distance(x, dx) - distance(z, dz);
+            if vertical < 0 {
+                continue;
+            }
+            let bottom = 1 + (y - vertical).max(0) / 16;
+            let top = 1 + (y + vertical).min(dimension.height() as i32 - 1) / 16;
+            let below_top = (1_u64 << (top + 1)) - 1;
+            mark(
+                (x.div_euclid(16) + dx, z.div_euclid(16) + dz),
+                LightMask {
+                    sky: if sky { below_top & !1 } else { 0 },
+                    block: below_top & (u64::MAX << bottom),
+                },
+            );
+        }
+    }
+}
+
 struct Region {
     height: usize,
     cells: Vec<u8>,
+    profiles: Option<Vec<u8>>,
 }
 
 impl Region {
     fn index(&self, x: usize, y: usize, z: usize) -> usize {
         (y * WIDTH + z) * WIDTH + x
     }
+
+    fn profiles(&mut self) -> &mut [u8] {
+        self.profiles
+            .get_or_insert_with(|| vec![0; self.cells.len()])
+    }
+
+    fn blocked(&self, from: usize, to: usize, direction: usize) -> bool {
+        if let Some(profiles) = &self.profiles {
+            let source = profiles[from];
+            let destination = profiles[to];
+            return (source | destination) != 0
+                && zerqon_blocks::light_barriers(source, destination) & (1 << direction) != 0;
+        }
+        false
+    }
 }
 
 /// `neighbors[dz + 1][dx + 1]` holds the chunk at offset (dx, dz) from the centre.
 pub fn compute(neighbors: &[[Option<Arc<Chunk>>; 3]; 3], dimension: Dimension) -> ChunkLight {
+    compute_masked(neighbors, dimension, LightMask::full(dimension))
+}
+
+pub(crate) fn compute_masked(
+    neighbors: &[[Option<Arc<Chunk>>; 3]; 3],
+    dimension: Dimension,
+    mask: LightMask,
+) -> ChunkLight {
     let sections = dimension.section_count();
-    let first = dimension.first_section();
-    let height = sections * 16;
+    let include_sky = dimension.has_skylight() && mask.sky != 0;
+    // A one-section halo covers the maximum 14-block reach of adjacent sources.
+    let (start, end) = if include_sky || mask.block == 0 {
+        (0, sections)
+    } else {
+        (
+            (mask.block.trailing_zeros() as usize).saturating_sub(2),
+            ((u64::BITS - mask.block.leading_zeros()) as usize).min(sections),
+        )
+    };
+    let first = dimension.first_section() + start;
+    let height = (end - start) * 16;
     let mut region = Region {
         height,
         cells: vec![15; WIDTH * WIDTH * height],
+        profiles: None,
     };
     for (row, chunks) in neighbors.iter().enumerate() {
         for (column, chunk) in chunks.iter().enumerate() {
             let Some(chunk) = chunk else { continue };
             let origin_x = (column as i32 - 1) * 16 + MARGIN;
             let origin_z = (row as i32 - 1) * 16 + MARGIN;
-            for (offset, section) in chunk.sections()[first..first + sections].iter().enumerate() {
+            let x0 = origin_x.max(0) as usize;
+            let x1 = (origin_x + 16).min(WIDTH as i32) as usize;
+            let z0 = origin_z.max(0) as usize;
+            let z1 = (origin_z + 16).min(WIDTH as i32) as usize;
+            for (offset, section) in chunk.sections()[first..first + end - start]
+                .iter()
+                .enumerate()
+            {
                 let base = offset * 16;
                 if let Some(state) = section.uniform_state() {
                     let value = cell(state);
+                    let profile = zerqon_blocks::light_profile(state);
                     for y in 0..16 {
-                        for z in 0..16 {
-                            let gz = origin_z + z;
-                            if !(0..WIDTH as i32).contains(&gz) {
-                                continue;
-                            }
-                            for x in 0..16 {
-                                let gx = origin_x + x;
-                                if (0..WIDTH as i32).contains(&gx) {
-                                    let i = region.index(gx as usize, base + y, gz as usize);
-                                    region.cells[i] = value;
-                                }
+                        for gz in z0..z1 {
+                            let i = region.index(x0, base + y, gz);
+                            region.cells[i..i + (x1 - x0)].fill(value);
+                            if profile != 0 {
+                                region.profiles()[i..i + (x1 - x0)].fill(profile);
                             }
                         }
                     }
@@ -64,16 +173,26 @@ pub fn compute(neighbors: &[[Option<Arc<Chunk>>; 3]; 3], dimension: Dimension) -
                     if (0..WIDTH as i32).contains(&gx) && (0..WIDTH as i32).contains(&gz) {
                         let i = region.index(gx as usize, base + (index >> 8), gz as usize);
                         region.cells[i] = cell(state);
+                        let profile = zerqon_blocks::light_profile(state);
+                        if profile != 0 {
+                            region.profiles()[i] = profile;
+                        }
                     }
                 }
             }
         }
     }
-    let sky = dimension.has_skylight().then(|| sky_light(&region));
-    let block = block_light(&region);
+    let sky = include_sky.then(|| pack(&region, &sky_light(&region), 15, sections, 0, mask.sky));
     ChunkLight {
-        sky: sky.map(|sky| pack(&region, &sky, 15)),
-        block: pack(&region, &block, 0),
+        sky,
+        block: pack(
+            &region,
+            &block_light(&region),
+            0,
+            sections,
+            start,
+            mask.block,
+        ),
     }
 }
 
@@ -82,18 +201,20 @@ fn cell(state: u32) -> u8 {
     (emission << 4) | opacity
 }
 
-fn neighbors(region: &Region, i: usize) -> impl Iterator<Item = (usize, bool)> {
+const DOWN: usize = 4;
+
+fn neighbors(region: &Region, i: usize) -> impl Iterator<Item = (usize, usize)> {
     let x = i % WIDTH;
     let z = (i / WIDTH) % WIDTH;
     let y = i / (WIDTH * WIDTH);
     let layer = WIDTH * WIDTH;
     [
-        (x > 0).then(|| (i - 1, false)),
-        (x + 1 < WIDTH).then(|| (i + 1, false)),
-        (z > 0).then(|| (i - WIDTH, false)),
-        (z + 1 < WIDTH).then(|| (i + WIDTH, false)),
-        (y > 0).then(|| (i - layer, true)),
-        (y + 1 < region.height).then(|| (i + layer, false)),
+        (x > 0).then(|| (i - 1, 0)),
+        (x + 1 < WIDTH).then(|| (i + 1, 1)),
+        (z > 0).then(|| (i - WIDTH, 2)),
+        (z + 1 < WIDTH).then(|| (i + WIDTH, 3)),
+        (y > 0).then(|| (i - layer, DOWN)),
+        (y + 1 < region.height).then(|| (i + layer, 5)),
     ]
     .into_iter()
     .flatten()
@@ -105,17 +226,17 @@ fn spread(region: &Region, light: &mut [u8], mut queue: VecDeque<usize>, sky: bo
         if level <= 1 {
             continue;
         }
-        for (j, down) in neighbors(region, i) {
+        for (j, direction) in neighbors(region, i) {
             let opacity = region.cells[j] & 15;
             if opacity >= 15 {
                 continue;
             }
-            let next = if sky && down && level == 15 && opacity == 0 {
+            let next = if sky && direction == DOWN && level == 15 && opacity == 0 {
                 15
             } else {
                 level.saturating_sub(opacity.max(1))
             };
-            if next > light[j] {
+            if next > light[j] && !region.blocked(i, j, direction) {
                 light[j] = next;
                 queue.push_back(j);
             }
@@ -129,8 +250,18 @@ fn sky_light(region: &Region) -> Vec<u8> {
     let mut full = vec![region.height; layer];
     for (column, top) in full.iter_mut().enumerate() {
         let mut level = 15u8;
+        let mut above = 0;
         for y in (0..region.height).rev() {
             let i = y * layer + column;
+            if let Some(profiles) = &region.profiles {
+                let here = profiles[i];
+                if (above | here) != 0
+                    && zerqon_blocks::light_barriers(above, here) & (1 << DOWN) != 0
+                {
+                    break;
+                }
+                above = here;
+            }
             let opacity = region.cells[i] & 15;
             if !(level == 15 && opacity == 0) {
                 level = level.saturating_sub(opacity.max(1));
@@ -182,17 +313,32 @@ fn block_light(region: &Region) -> Vec<u8> {
     light
 }
 
-fn pack(region: &Region, light: &[u8], above: u8) -> Vec<[u8; LAYER]> {
-    let sections = region.height / 16;
+fn pack(
+    region: &Region,
+    light: &[u8],
+    above: u8,
+    sections: usize,
+    start: usize,
+    mask: u64,
+) -> Vec<[u8; LAYER]> {
     let mut out = vec![[0u8; LAYER]; sections + 2];
     out[sections + 1] = [above * 17; LAYER];
-    for (section, layer) in out[1..=sections].iter_mut().enumerate() {
-        for index in 0..4096 {
-            let x = MARGIN as usize + (index & 15);
-            let z = MARGIN as usize + ((index >> 4) & 15);
-            let y = section * 16 + (index >> 8);
-            let value = light[region.index(x, y, z)];
-            layer[index / 2] |= value << ((index % 2) * 4);
+    for (section, layer) in out[start + 1..=start + region.height / 16]
+        .iter_mut()
+        .enumerate()
+    {
+        if mask & (1 << (start + section + 1)) == 0 {
+            continue;
+        }
+        for (row, bytes) in layer.chunks_exact_mut(8).enumerate() {
+            let i = region.index(
+                MARGIN as usize,
+                section * 16 + row / 16,
+                MARGIN as usize + row % 16,
+            );
+            for (byte, pair) in bytes.iter_mut().zip(light[i..i + 16].chunks_exact(2)) {
+                *byte = pair[0] | (pair[1] << 4);
+            }
         }
     }
     out
@@ -246,6 +392,161 @@ mod tests {
         assert_eq!(level(sky, 8, 62, 12), 0);
         assert_eq!(shaded, 9);
     }
+
+    #[test]
+    fn slab_faces_block_vertical_shafts_and_complementary_half_blocks() {
+        let blocks = zerqon_blocks::Catalog::embedded().unwrap();
+        let state = |key| blocks.resolve(key, &Default::default()).unwrap().0;
+        let palette = FlatPalette {
+            air: state("minecraft:air"),
+            bedrock: state("minecraft:bedrock"),
+            dirt: state("minecraft:dirt"),
+            grass: state("minecraft:grass_block"),
+            stone: state("minecraft:stone"),
+        };
+        let bottom = state("minecraft:stone_slab");
+        let top = blocks
+            .with_properties(zerqon_blocks::StateId(bottom), [("type", "top")])
+            .unwrap()
+            .0;
+        let torch = state("minecraft:torch");
+        let mut center = Chunk::flat(0, 0, palette);
+        for y in 64..80 {
+            for (x, z) in [(7, 8), (9, 8), (8, 7), (8, 9)] {
+                center.set_block(x, y, z, palette.stone).unwrap();
+            }
+        }
+        center.set_block(8, 80, 8, bottom).unwrap();
+        center.set_block(8, 81, 8, torch).unwrap();
+        for x in 7..=10 {
+            for (y, z) in [(99, 3), (101, 3), (100, 2), (100, 4)] {
+                center.set_block(x, y, z, palette.stone).unwrap();
+            }
+        }
+        center.set_block(7, 100, 3, torch).unwrap();
+        center.set_block(8, 100, 3, bottom).unwrap();
+        center.set_block(9, 100, 3, top).unwrap();
+        center.set_block(10, 100, 3, palette.stone).unwrap();
+        let grid = [
+            [None, None, None],
+            [None, Some(Arc::new(center)), None],
+            [None, None, None],
+        ];
+        let light = compute(&grid, Dimension::Overworld);
+        let sky = light.sky.as_ref().unwrap();
+        assert_eq!(level(sky, 8, 80, 8), 15);
+        assert_eq!(level(sky, 8, 79, 8), 0);
+        assert_eq!(level(&light.block, 8, 79, 8), 0);
+        assert_eq!(level(&light.block, 8, 100, 3), 13);
+        assert_eq!(level(&light.block, 9, 100, 3), 0);
+        let mut local = LightMask::default();
+        affected(
+            Dimension::Overworld,
+            [8, 80, 8],
+            bottom,
+            top,
+            |column, mask| {
+                if column == (0, 0) {
+                    local = mask;
+                }
+            },
+        );
+        assert_ne!(
+            local.sky & 2,
+            0,
+            "flipping a slab can change the entire shaft"
+        );
+    }
+
+    #[test]
+    fn masks_cover_the_sky_column_and_only_reachable_neighbors() {
+        let blocks = zerqon_blocks::Catalog::embedded().unwrap();
+        let state = |key| blocks.resolve(key, &Default::default()).unwrap().0;
+        let air = state("minecraft:air");
+        let stone = state("minecraft:stone");
+        let glass = state("minecraft:glass");
+        let mut columns = std::collections::BTreeMap::new();
+        affected(Dimension::Overworld, [-1, 319, -1], glass, air, |_, _| {
+            panic!("equal light properties must not trigger propagation")
+        });
+        affected(
+            Dimension::Overworld,
+            [-1, 319, -1],
+            stone,
+            air,
+            |key, mask| {
+                columns.insert(key, mask);
+            },
+        );
+        assert_eq!(columns.len(), 4);
+        assert_eq!(columns[&(0, 0)].sky, (1 << 25) - 2);
+        assert_eq!(columns[&(-1, -1)].block, 1 << 24);
+        columns.clear();
+        affected(Dimension::Nether, [8, 0, 8], air, stone, |key, mask| {
+            columns.insert(key, mask);
+        });
+        assert_eq!(columns.len(), 5);
+        assert!(
+            columns
+                .values()
+                .all(|value| value.sky == 0 && value.block == 2)
+        );
+    }
+
+    #[test]
+    fn partial_relight_matches_full_computation_including_halo_sources() {
+        let blocks = zerqon_blocks::Catalog::embedded().unwrap();
+        let state = |key| blocks.resolve(key, &Default::default()).unwrap().0;
+        let air = state("minecraft:air");
+        let palette = FlatPalette {
+            air,
+            bedrock: air,
+            dirt: air,
+            grass: air,
+            stone: air,
+        };
+        let torch = state("minecraft:torch");
+        let mut center = Chunk::flat(0, 0, palette);
+        center.set_block(1, 79, 2, torch).unwrap();
+        center.set_block(12, 63, 13, torch).unwrap();
+        center.set_block(6, 96, 9, torch).unwrap();
+        center
+            .set_block(3, 83, 4, state("minecraft:glass"))
+            .unwrap();
+        center
+            .set_block(2, 83, 4, state("minecraft:oak_leaves"))
+            .unwrap();
+        let grid = [
+            [None, None, None],
+            [None, Some(Arc::new(center)), None],
+            [None, None, None],
+        ];
+        for dimension in Dimension::ALL {
+            let full = compute(&grid, dimension);
+            assert_eq!(full.block.len(), dimension.section_count() + 2);
+            assert_eq!(full.sky.is_some(), dimension != Dimension::Nether);
+            if let Some(sky) = &full.sky {
+                let offset = dimension.min_y() - MIN_Y;
+                assert_eq!(level(sky, 2, 83 - offset, 4), 14);
+                assert_eq!(level(sky, 3, 83 - offset, 4), 15);
+                assert!(sky.last().unwrap().iter().all(|&b| b == 255));
+            }
+            let mut mask = LightMask::default();
+            affected(dimension, [1, 79, 2], air, torch, |key, update| {
+                if key == (0, 0) {
+                    mask = update;
+                }
+            });
+            let update = compute_masked(&grid, dimension, mask);
+            assert!(update.sky.is_none());
+            assert_eq!(mask.block.count_ones(), 2);
+            for (section, layer) in update.block.iter().enumerate() {
+                if mask.block & (1 << section) != 0 {
+                    assert_eq!(*layer, full.block[section]);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -298,5 +599,27 @@ mod timing {
             std::hint::black_box(compute(&grid, Dimension::Overworld));
         }
         eprintln!("light per chunk: {:?}", start.elapsed() / 20);
+        let mut grid = grid;
+        let torch = state("minecraft:torch");
+        Arc::make_mut(grid[1][1].as_mut().unwrap())
+            .set_block(8, 95, 8, torch)
+            .unwrap();
+        let mut mask = LightMask::default();
+        affected(
+            Dimension::Overworld,
+            [8, 95, 8],
+            palette.air,
+            torch,
+            |column, update| {
+                if column == (0, 0) {
+                    mask = update;
+                }
+            },
+        );
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(compute_masked(&grid, Dimension::Overworld, mask));
+        }
+        eprintln!("torch update per chunk: {:?}", start.elapsed() / 20);
     }
 }

@@ -78,6 +78,7 @@ struct DragState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotAccess {
+    Anvil,
     Generic,
     PersonalCrafting,
     Container { top: usize, crafting: bool },
@@ -92,19 +93,20 @@ impl SlotAccess {
         )
     }
     fn result(self, index: usize) -> bool {
-        (index == 0 && self.crafting()) || (self == Self::Cooking && index == 2)
+        (index == 0 && self.crafting())
+            || (matches!(self, Self::Cooking | Self::Anvil) && index == 2)
     }
     fn end(self) -> usize {
         match self {
             Self::Container { top, .. } => top + 36,
-            Self::Cooking => 39,
+            Self::Cooking | Self::Anvil => 39,
             _ => MENU_SLOT_COUNT,
         }
     }
     fn main(self) -> usize {
         match self {
             Self::Container { top, .. } => top,
-            Self::Cooking => 3,
+            Self::Cooking | Self::Anvil => 3,
             _ => 9,
         }
     }
@@ -113,7 +115,7 @@ impl SlotAccess {
     }
     fn offhand(self) -> usize {
         match self {
-            Self::Container { .. } | Self::Cooking => self.end(),
+            Self::Container { .. } | Self::Cooking | Self::Anvil => self.end(),
             _ => 45,
         }
     }
@@ -131,12 +133,14 @@ impl SlotAccess {
                 Self::PersonalCrafting => index >= 1,
                 Self::Container { crafting, .. } => !crafting || index != 0,
                 Self::Cooking => true,
+                Self::Anvil => index != 2,
             }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuLayout {
+    Anvil,
     Storage,
     Crafting,
     Cooking,
@@ -193,19 +197,24 @@ impl PlayerInventory {
             return Err(InventoryError::WrongContainer);
         }
         let crafting = layout == MenuLayout::Crafting;
+        let anvil = layout == MenuLayout::Anvil;
         if (crafting && contents.len() != 9)
+            || (anvil && contents.len() != 2)
             || (layout == MenuLayout::Cooking && contents.len() != 3)
             || (layout == MenuLayout::Storage
                 && (!(9..=54).contains(&contents.len()) || !contents.len().is_multiple_of(9)))
         {
             return Err(InventoryError::WrongContainer);
         }
-        let top = contents.len() + usize::from(crafting);
+        let top = contents.len() + usize::from(crafting || anvil);
         let mut slots = Vec::with_capacity(top + 37);
         if crafting {
             slots.push(None);
         }
         slots.extend_from_slice(contents);
+        if anvil {
+            slots.push(None);
+        }
         slots.extend_from_slice(&self.slots[9..45]);
         slots.push(self.slots[45].clone());
         Ok(Self {
@@ -214,7 +223,9 @@ impl PlayerInventory {
             selected: self.selected,
             state_id: self.state_id,
             drag: view.drag.clone(),
-            access: if layout == MenuLayout::Cooking {
+            access: if anvil {
+                SlotAccess::Anvil
+            } else if layout == MenuLayout::Cooking {
                 SlotAccess::Cooking
             } else {
                 SlotAccess::Container { top, crafting }
@@ -254,6 +265,9 @@ impl PlayerInventory {
         recipes: &CraftingRecipes,
         remainders: &CraftingRemainders,
     ) -> Result<InventoryEffects, InventoryError> {
+        if menu.layout == MenuLayout::Anvil {
+            return Err(InventoryError::WrongContainer);
+        }
         let MenuSlots {
             contents,
             view,
@@ -302,6 +316,19 @@ impl PlayerInventory {
             projected.close_crafting(catalog, policy)?.drops
         } else {
             let mut drops = Vec::new();
+            if layout == MenuLayout::Anvil {
+                for index in 0..2 {
+                    if let Some(input) = projected.slots[index].take() {
+                        projected.return_to_inventory(
+                            catalog,
+                            input,
+                            policy,
+                            &mut drops,
+                            ReturnSource::Closing,
+                        )?;
+                    }
+                }
+            }
             if let Some(cursor) = projected.cursor.take() {
                 projected.return_to_inventory(
                     catalog,
@@ -773,6 +800,11 @@ impl PlayerInventory {
     pub fn state_id(&self) -> u16 {
         self.state_id
     }
+    /// Invalidate a published preview when its underlying data changes without a click.
+    pub fn advance_state_id(&mut self) -> u16 {
+        self.state_id = (self.state_id + 1) & 32767;
+        self.state_id
+    }
     pub fn selected_stack(&self) -> &Slot {
         &self.slots[36 + usize::from(self.selected)]
     }
@@ -1010,7 +1042,7 @@ impl PlayerInventory {
             return Ok(());
         };
         let supported = if source <= 8
-            || matches!(access, SlotAccess::Container { .. })
+            || matches!(access, SlotAccess::Container { .. } | SlotAccess::Anvil)
             || (access == SlotAccess::PersonalCrafting && catalog.armor(stack.item()).is_some())
         {
             catalog.supports_generic_click(&stack)?
@@ -1030,6 +1062,13 @@ impl PlayerInventory {
             return Ok(());
         }
         let destinations: Vec<_> = match access {
+            SlotAccess::Anvil => {
+                if source < 2 {
+                    (3..39).rev().collect()
+                } else {
+                    vec![0, 1]
+                }
+            }
             SlotAccess::Container {
                 top,
                 crafting: false,
@@ -1350,7 +1389,10 @@ impl PlayerInventory {
         }
         let maximum = catalog.effective_max_stack(&cursor)?;
         if cursor.count() < maximum
-            && !matches!(access, SlotAccess::Container { .. } | SlotAccess::Cooking)
+            && !matches!(
+                access,
+                SlotAccess::Container { .. } | SlotAccess::Cooking | SlotAccess::Anvil
+            )
         {
             let first_unsupported = if access == SlotAccess::PersonalCrafting {
                 9
@@ -1499,7 +1541,7 @@ fn validate_request(request: &ClickRequest, access: SlotAccess) -> Result<(), In
     }
     let outside_allowed = request.mode == ClickMode::Pickup
         || (request.mode == ClickMode::QuickCraft && request.button & 3 != 1);
-    if (request.slot != -999 || !outside_allowed) && !(access.crafting() && request.slot == 0) {
+    if (request.slot != -999 || !outside_allowed) && !access.result(request.slot as usize) {
         interactive_index(request.slot, access)?;
     }
     if request.changed_slots.len() > 128 {
@@ -1512,4 +1554,109 @@ fn validate_request(request: &ClickRequest, access: SlotAccess) -> Result<(), In
         }
     }
     Ok(())
+}
+
+impl PlayerInventory {
+    /// Apply a click against a server-derived preview and return the level debit.
+    /// The caller commits inventory, real inputs, drops and XP in one transaction.
+    pub fn click_anvil(
+        &mut self,
+        menu: MenuSlots<'_>,
+        catalog: &ItemCatalog,
+        request: &ClickRequest,
+        policy: InventoryPolicy,
+        offer: Option<&crate::AnvilOffer>,
+        levels: u32,
+    ) -> Result<(InventoryEffects, u32), InventoryError> {
+        if menu.layout != MenuLayout::Anvil {
+            return Err(InventoryError::WrongContainer);
+        }
+        if !policy.can_interact {
+            return Err(InventoryError::InteractionDenied);
+        }
+        if request.state_id != i32::from(self.state_id) {
+            return Err(InventoryError::InvalidStateId);
+        }
+        let MenuSlots {
+            contents,
+            view,
+            layout,
+        } = menu;
+        let mut projected = self.project_menu(contents, layout, view)?;
+        projected.validate_real_contents(catalog)?;
+        let (effects, debit) = if request.slot == 2 {
+            validate_request(request, SlotAccess::Anvil)?;
+            let offer = offer.ok_or(InventoryError::InteractionDenied)?;
+            if projected.drag.is_some()
+                || offer.inputs != contents
+                || offer.creative != policy.creative
+                || (!policy.creative && levels < offer.cost)
+            {
+                return Err(InventoryError::InteractionDenied);
+            }
+            let mut next = projected.clone();
+            let mut drops = Vec::new();
+            catalog.validate_stack(&offer.output)?;
+            match request.mode {
+                ClickMode::Pickup => {
+                    let output = &offer.output;
+                    let count = if let Some(cursor) = &next.cursor {
+                        if !catalog.same_kind(cursor, output)? {
+                            return Err(InventoryError::InteractionDenied);
+                        }
+                        cursor.count() + output.count()
+                    } else {
+                        output.count()
+                    };
+                    if count > catalog.effective_max_stack(output)? {
+                        return Err(InventoryError::InteractionDenied);
+                    }
+                    next.cursor = Some(output.with_count(count)?);
+                }
+                ClickMode::QuickMove => {
+                    let indexes: [usize; 36] = std::array::from_fn(|i| 38 - i);
+                    if next.insert_stack(catalog, &offer.output, &indexes, &indexes)? != 0 {
+                        return Err(InventoryError::InteractionDenied);
+                    }
+                }
+                ClickMode::Swap => {
+                    let target = if request.button == 40 {
+                        next.access.offhand()
+                    } else {
+                        next.access.hotbar() + request.button as usize
+                    };
+                    if next.slots[target].is_some() {
+                        return Err(InventoryError::InteractionDenied);
+                    }
+                    next.slots[target] = Some(offer.output.clone());
+                }
+                ClickMode::Throw if next.cursor.is_none() => {
+                    drop_stack(offer.output.clone(), policy, &mut drops)?;
+                }
+                _ => return Err(InventoryError::InvalidButton),
+            }
+            next.slots[0] = None;
+            if let Some(right) = next.slots[1].take() {
+                let left = right
+                    .count()
+                    .checked_sub(offer.consumed)
+                    .ok_or(InventoryError::InteractionDenied)?;
+                next.slots[1] = quantity(&right, left)?;
+            }
+            (
+                projected.commit(next, drops),
+                if policy.creative { 0 } else { offer.cost },
+            )
+        } else {
+            let mut local = request.clone();
+            local.container_id = 0;
+            (projected.click(catalog, &local, policy)?, 0)
+        };
+        let mut candidate = self.clone();
+        candidate.accept_menu(&projected);
+        contents.clone_from_slice(&projected.slots[..2]);
+        view.drag = projected.drag;
+        self.commit(candidate, Vec::new());
+        Ok((effects, debit))
+    }
 }

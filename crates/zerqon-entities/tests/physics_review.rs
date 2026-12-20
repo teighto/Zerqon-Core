@@ -16,6 +16,51 @@ impl WorldQuery for Empty {
 }
 
 #[test]
+fn vertically_separated_animals_do_not_push_each_other() {
+    let mut world = EntityWorld::new(1, 2).unwrap();
+    for (id, y) in [(1, 64.), (2, 65.)] {
+        world
+            .spawn(
+                id,
+                Uuid::from_u128(id as u128),
+                MobKind::Chicken,
+                [0.5, y, 0.5],
+                &Empty,
+            )
+            .unwrap();
+    }
+    world.tick(&Empty, &[]);
+    for mob in world.entities() {
+        assert_eq!([mob.position[0], mob.position[2]], [0.5, 0.5]);
+    }
+}
+
+#[test]
+fn differently_sized_mobs_share_the_same_contact_distance_across_a_bucket_edge() {
+    let mut world = EntityWorld::new(1, 2).unwrap();
+    world
+        .spawn(
+            1,
+            Uuid::from_u128(1),
+            MobKind::Chicken,
+            [-0.3, 64., 0.5],
+            &Empty,
+        )
+        .unwrap();
+    world
+        .spawn(2, Uuid::from_u128(2), MobKind::Cow, [0.8, 64., 0.5], &Empty)
+        .unwrap();
+    let mut snapshot = world.snapshot();
+    snapshot.entities[1].position[0] = 0.33;
+    let mut world = EntityWorld::restore(snapshot, 2).unwrap();
+    world.tick(&Empty, &[]);
+    let a = world.get(1).unwrap().velocity[0];
+    let b = world.get(2).unwrap().velocity[0];
+    assert!(a < 0. && b > 0.);
+    assert!((a + b).abs() < 1e-10);
+}
+
+#[test]
 fn a_valid_mob_at_the_lower_position_limit_is_removed_by_the_void() {
     let mut world = EntityWorld::new(7, 4).unwrap();
     world

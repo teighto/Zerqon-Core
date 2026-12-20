@@ -24,6 +24,7 @@ final class PaperSupport implements AutoCloseable {
     private final Map<String, Entry> entries = new LinkedHashMap<>();
     private final Map<String, String> metadataNames = new LinkedHashMap<>();
     private boolean closed;
+    private boolean started;
 
     PaperSupport(Path directory, NativeTransport transport) {
         this.transport = transport;
@@ -99,6 +100,10 @@ final class PaperSupport implements AutoCloseable {
                 for (Candidate candidate : pending.values()) { results.add(result(candidate.identity, false, new JsonArray(), "Circular Paper plugin dependency")); }
                 break;
             }
+        }
+        if (!started && !entries.isEmpty()) {
+            started = true;
+            bridge.fire(new org.bukkit.event.server.ServerLoadEvent(org.bukkit.event.server.ServerLoadEvent.LoadType.STARTUP));
         }
         return results;
     }

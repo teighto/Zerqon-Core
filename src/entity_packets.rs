@@ -213,7 +213,7 @@ pub fn head_rotation(id: i32, yaw: f32) -> Vec<u8> {
     packet
 }
 
-fn angle(degrees: f32) -> u8 {
+pub(crate) fn angle(degrees: f32) -> u8 {
     (degrees * 256.0 / 360.0).floor() as i32 as u8
 }
 

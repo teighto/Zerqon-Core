@@ -64,6 +64,7 @@ pub(super) enum ItemAction {
         id: i32,
         body: Vec<u8>,
         can_interact: bool,
+        anvil: Option<Box<crate::player_inventory::AnvilChange>>,
     },
 }
 struct ItemEdit {
@@ -1032,12 +1033,8 @@ impl BlockEdit {
             .changes()
             .iter()
             .map(|change| {
-                bytes::Bytes::from(block_update(
-                    change.position.x,
-                    change.position.y,
-                    change.position.z,
-                    change.replacement.0,
-                ))
+                let p = change.position;
+                crate::edit_packets::block_change([p.x, p.y, p.z], change.replacement.0)
             })
             .collect();
         *phase = Phase::Committing;
@@ -1084,9 +1081,18 @@ impl BlockEdit {
             }
         }
         // Every in-memory projection is now ready; only now may success updates escape.
-        for packet in updates {
-            world.players.broadcast(packet)?;
+        world.players.send_chunk_updates(&updates)?;
+        let mut lighting = super::relight::Changes::default();
+        for change in plan.changes() {
+            let pos = change.position;
+            lighting.record(
+                world.dimension,
+                [pos.x, pos.y, pos.z],
+                change.expected.0,
+                change.replacement.0,
+            );
         }
+        world.light_queue.submit(lighting, &world.players)?;
         if let Some(publication) = inventory_publication {
             publication.enqueue()?;
         }

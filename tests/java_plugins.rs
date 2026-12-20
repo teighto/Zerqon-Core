@@ -668,6 +668,7 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
+            paper_1_21_11_preview: false,
         }
     }
 
@@ -1002,6 +1003,7 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
+            paper_1_21_11_preview: false,
         }
     }
 
@@ -1133,6 +1135,7 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
+            paper_1_21_11_preview: false,
         };
         let mut host = JavaPlugins::spawn(settings).await.unwrap();
         assert!(host.take_startup_results()[0].enabled);
@@ -1255,6 +1258,7 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
+            paper_1_21_11_preview: false,
         };
         let classpath = java_classpath(&settings).unwrap();
         let artifact = PathBuf::from(&classpath.argument);
@@ -1831,6 +1835,7 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
+            paper_1_21_11_preview: false,
         };
         let mut plugins = JavaPlugins::spawn(settings).await.unwrap();
         let startup = plugins.take_startup_results();
@@ -1883,6 +1888,7 @@ mod tests {
             startup_timeout: Duration::from_secs(2),
             queue_capacity: 1,
             heap_mib: 128,
+            paper_1_21_11_preview: false,
         };
         let paths: Vec<_> = std::env::split_paths(&java_classpath(&settings).unwrap()).collect();
         assert_eq!(
@@ -1930,6 +1936,7 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
+            paper_1_21_11_preview: false,
         };
         let mut plugins = JavaPlugins::spawn(settings).await.unwrap();
         let startup = plugins.take_startup_results();

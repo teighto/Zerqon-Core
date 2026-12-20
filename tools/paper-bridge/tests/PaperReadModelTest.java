@@ -31,6 +31,13 @@ public final class PaperReadModelTest {
             check(Bukkit.getPlayer(firstId) == first, "live player proxy is reused");
             check(first.getPlayer() == first && first.hashCode() == 485 + firstId.hashCode(), "Player UUID identity contract");
             check(first.getWorld() == Bukkit.getWorld(worldId), "world proxy is reused");
+            var plugin = bridge.load(Path.of(args[1]));
+            bridge.enable(plugin);
+            int[] region = {0};
+            Bukkit.getRegionScheduler().execute(plugin, first.getLocation(), () -> region[0]++);
+            check(region[0] == 0, "region execution waits for next host tick");
+            bridge.tick(1);
+            check(region[0] == 1, "region execution runs on a real world proxy");
             var location = first.getLocation(); location.setX(500);
             check(first.getLocation().getX() == 1.5, "Location copies do not mutate native state");
             var playerView = Bukkit.getOnlinePlayers();

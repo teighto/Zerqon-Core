@@ -8,12 +8,30 @@ const HEIGHT: f64 = 1.8;
 const EYE: f64 = 1.62;
 const WATER_SURFACE: f64 = 8.0 / 9.0;
 
-pub fn sample(
-    chunks: &HashMap<(i32, i32), Arc<Chunk>>,
-    blocks: &Catalog,
-    xyz: [f64; 3],
-    min_y: i32,
-) -> Surroundings {
+pub(crate) type Columns = HashMap<(i32, i32), Arc<Chunk>>;
+
+fn span(center: f64) -> std::ops::RangeInclusive<i32> {
+    (center - HALF_WIDTH + 1.0e-3).floor() as i32..=(center + HALF_WIDTH - 1.0e-3).floor() as i32
+}
+
+pub(crate) fn columns([x, _, z]: [f64; 3]) -> impl Iterator<Item = (i32, i32)> {
+    let axis = |c| {
+        let blocks = span(c);
+        blocks.start().div_euclid(16)..=blocks.end().div_euclid(16)
+    };
+    axis(x).flat_map(move |cx| axis(z).map(move |cz| (cx, cz)))
+}
+
+#[test]
+fn player_footprint_only_touches_adjacent_columns_at_boundaries() {
+    assert_eq!(columns([-0.5, 65., 16.5]).collect::<Vec<_>>(), [(-1, 1)]);
+    assert_eq!(
+        columns([0., 65., -16.]).collect::<Vec<_>>(),
+        [(-1, -2), (-1, -1), (0, -2), (0, -1)]
+    );
+}
+
+pub fn sample(chunks: &Columns, blocks: &Catalog, xyz: [f64; 3], min_y: i32) -> Surroundings {
     let key = |x: i32, y: i32, z: i32| {
         chunks
             .get(&(x.div_euclid(16), z.div_euclid(16)))
@@ -27,11 +45,8 @@ pub fn sample(
         below_world: xyz[1] < f64::from(min_y - 64),
         ..Surroundings::default()
     };
-    let span = |center: f64, half: f64| {
-        ((center - half + 1.0e-3).floor() as i32)..=((center + half - 1.0e-3).floor() as i32)
-    };
-    for x in span(xyz[0], HALF_WIDTH) {
-        for z in span(xyz[2], HALF_WIDTH) {
+    for x in span(xyz[0]) {
+        for z in span(xyz[2]) {
             for y in (xyz[1] + 1.0e-3).floor() as i32..=(xyz[1] + HEIGHT - 1.0e-3).floor() as i32 {
                 let Some(state) = key(x, y, z) else {
                     continue;

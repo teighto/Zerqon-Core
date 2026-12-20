@@ -124,6 +124,44 @@ fn least_recently_used_chunk_is_returned_to_the_caller_on_eviction() {
 }
 
 #[test]
+fn lighting_versions_follow_exact_world_neighborhood_and_evictions() {
+    let mut cache = ChunkCache::new(4).unwrap();
+    let center = Arc::new(Chunk::flat(-1, -1, PALETTE));
+    cache.insert(center.clone());
+    let first = cache.neighborhood_version(&center).unwrap();
+    cache.insert(Arc::new(Chunk::flat(1, -1, PALETTE)));
+    assert!(first.is_current());
+    cache.insert(Arc::new(Chunk::flat(0, 0, PALETTE)));
+    assert!(!first.is_current());
+    let second = cache.neighborhood_version(&center).unwrap();
+    cache.insert(Arc::new(Chunk::flat(-1, -1, PALETTE)));
+    assert!(!second.is_current());
+    assert!(cache.neighborhood_version(&center).is_none());
+    cache.insert(center.clone());
+    let third = cache.neighborhood_version(&center).unwrap();
+    for x in 3..7 {
+        cache.insert(Arc::new(Chunk::flat(x, 0, PALETTE)));
+    }
+    assert!(!third.is_current());
+}
+
+#[test]
+fn rejected_oversized_replacement_does_not_leave_stale_chunk() {
+    let first = Arc::new(Chunk::flat(0, 0, PALETTE));
+    let size = std::mem::size_of::<Chunk>() + first.heap_bytes();
+    let mut cache = ChunkCache::with_limits(2, size).unwrap();
+    cache.insert(first);
+    let mut large = Chunk::flat(0, 0, PALETTE);
+    for x in 0..16 {
+        large.set_block(x, 64, 0, 500 + x as u32).unwrap();
+    }
+    let removed = cache.insert(Arc::new(large));
+    assert!(cache.get(0, 0).is_none());
+    assert_eq!(removed.len(), 2);
+    assert_eq!(cache.resident_bytes(), 0);
+}
+
+#[test]
 fn cache_accounts_for_replacement_and_refuses_oversized_entries() {
     let first = Arc::new(Chunk::flat(0, 0, PALETTE));
     let size = std::mem::size_of::<Chunk>() + first.heap_bytes();

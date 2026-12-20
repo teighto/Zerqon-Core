@@ -435,15 +435,45 @@ fn move_body(
 }
 
 pub(crate) fn line_clear(first: [f64; 3], second: [f64; 3], world: &impl WorldQuery) -> bool {
+    // A diagonal sight line can exceed the collision query's volume bound even
+    // inside follow range. Keep each subquery small and clip the exact segment.
+    let delta: [f64; 3] = std::array::from_fn(|axis| second[axis] - first[axis]);
+    if delta.iter().any(|d| !d.is_finite() || d.abs() > 128.) {
+        return false;
+    }
+    let span = delta.into_iter().map(f64::abs).fold(0., f64::max);
+    let steps = ((span / 4.).ceil() as usize).max(1);
+    let mut boxes = ShapeBuffer::default();
+    let mut from = first;
+    for step in 1..=steps {
+        let to = if step == steps {
+            second
+        } else {
+            let t = step as f64 / steps as f64;
+            std::array::from_fn(|axis| first[axis] + delta[axis] * t)
+        };
+        if !segment_clear(from, to, world, &mut boxes) {
+            return false;
+        }
+        from = to;
+    }
+    true
+}
+
+fn segment_clear(
+    first: [f64; 3],
+    second: [f64; 3],
+    world: &impl WorldQuery,
+    boxes: &mut ShapeBuffer,
+) -> bool {
     let area = Aabb {
         min: std::array::from_fn(|axis| first[axis].min(second[axis]) - 2.0 * EPSILON),
         max: std::array::from_fn(|axis| first[axis].max(second[axis]) + 2.0 * EPSILON),
     };
-    let mut boxes = ShapeBuffer::default();
-    if collect(area, world, &mut boxes).is_err() {
+    if collect(area, world, boxes).is_err() {
         return false;
     }
-    for bounds in boxes.boxes {
+    for bounds in &boxes.boxes {
         let mut enter = 0.0_f64;
         let mut leave = 1.0_f64;
         for axis in 0..3 {

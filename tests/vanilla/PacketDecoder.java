@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.HolderLookup;
@@ -26,6 +27,7 @@ import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.custom.BrandPayload;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
@@ -53,6 +55,7 @@ import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
@@ -116,6 +119,7 @@ public final class PacketDecoder {
             case "abilities", "abilities_creative_flying", "abilities_survival", "abilities_survival_requested_flight" -> "ClientboundPlayerAbilitiesPacket";
             case "chat" -> "ClientboundSystemChatPacket";
             case "chunk" -> "ClientboundLevelChunkWithLightPacket";
+            case "light_update" -> "ClientboundLightUpdatePacket";
             case "center" -> "ClientboundSetChunkCacheCenterPacket";
             case "batch_start" -> "ClientboundChunkBatchStartPacket";
             case "batch_finish" -> "ClientboundChunkBatchFinishedPacket";
@@ -151,6 +155,19 @@ public final class PacketDecoder {
             require(section.getBlockState(15, 15, 15).is(index == 7 ? Blocks.GRASS_BLOCK : index < 8 ? Blocks.STONE : Blocks.AIR), "Last block in section " + index);
         }
         require(!buffer.isReadable(), "Trailing chunk section bytes");
+    }
+
+    private static void checkLight(ClientboundLightUpdatePacket packet, int id) {
+        require(id == 49 && packet.x() == -3 && packet.z() == 5, "Light packet header");
+        var data = packet.lightData();
+        require(data.skyYMask().cardinality() == 1 && data.skyYMask().get(18), "Sky mask");
+        require(data.blockYMask().cardinality() == 1 && data.blockYMask().get(9), "Block mask");
+        require(data.emptySkyYMask().cardinality() == 1 && data.emptySkyYMask().get(2), "Empty sky mask");
+        require(data.emptyBlockYMask().cardinality() == 1 && data.emptyBlockYMask().get(10), "Empty block mask");
+        require(data.skyUpdates().size() == 1 && data.skyUpdates().getFirst().length == 2048
+            && data.skyUpdates().getFirst()[0] == (byte) 0xfe, "Sky light bytes");
+        require(data.blockUpdates().size() == 1 && data.blockUpdates().getFirst().length == 2048
+            && data.blockUpdates().getFirst()[2047] == (byte) 0xed, "Block light bytes");
     }
 
     private static Vec3 originalVelocity(Vec3 input) {
@@ -210,6 +227,7 @@ public final class PacketDecoder {
                     }
                 }
                 if (packet instanceof ClientboundLevelChunkWithLightPacket chunk) checkChunk(chunk, registries);
+                if (packet instanceof ClientboundLightUpdatePacket light) checkLight(light, id);
                 if (packet instanceof ClientboundLoginPacket login) {
                     require(id == 50, "Login packet ID");
                     require(login.playerId() == 7 && login.maxPlayers() == 20, "Login identity and capacity");
@@ -224,6 +242,14 @@ public final class PacketDecoder {
                     require(login.commonPlayerSpawnInfo().dimensionType().value().height() == 384, "Dimension registry ID");
                     require(login.onlineMode() == name.equals("login_online"), "Configured authentication mode: " + name);
                     require(!login.enforcesSecureChat(), "Secure chat enforcement is independent of authentication");
+                    // Decoding materializes an unordered Set. Verify its contents
+                    // before restoring the fixture order for the byte comparison.
+                    var levels = new LinkedHashSet<>(List.of(Level.OVERWORLD, Level.NETHER, Level.END));
+                    require(login.levels().equals(levels), "Login dimension set: " + name);
+                    packet = new ClientboundLoginPacket(login.playerId(), login.hardcore(), levels,
+                        login.maxPlayers(), login.chunkRadius(), login.simulationDistance(),
+                        login.reducedDebugInfo(), login.showDeathScreen(), login.doLimitedCrafting(),
+                        login.commonPlayerSpawnInfo(), login.onlineMode(), login.enforcesSecureChat());
                 }
                 if (packet instanceof ClientboundPlayerAbilitiesPacket abilities) {
                     require(id == 65, "Abilities packet ID");
@@ -247,7 +273,8 @@ public final class PacketDecoder {
                 }
                 if (packet instanceof ClientboundLoginPacket || packet instanceof ClientboundPlayerAbilitiesPacket || packet instanceof ClientboundPlayerInfoUpdatePacket
                     || packet instanceof ClientboundAddEntityPacket || packet instanceof ClientboundSetEntityMotionPacket || packet instanceof ClientboundTakeItemEntityPacket
-                    || packet instanceof ClientboundSetEntityDataPacket || packet instanceof ClientboundEntityPositionSyncPacket) {
+                    || packet instanceof ClientboundSetEntityDataPacket || packet instanceof ClientboundEntityPositionSyncPacket
+                    || packet instanceof ClientboundLightUpdatePacket) {
                     var encoded = new RegistryFriendlyByteBuf(Unpooled.buffer(), registries);
                     try {
                         encoded.writeVarInt(id);

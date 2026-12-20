@@ -114,6 +114,22 @@ impl Server {
     fn command(&mut self, command: &str) {
         writeln!(self.child.stdin.as_mut().unwrap(), "{command}").unwrap();
     }
+    async fn confirmed(&mut self, command: &str, expected: &str) {
+        self.command(command);
+        timeout(Duration::from_secs(8), async {
+            loop {
+                while let Ok(line) = self.lines.try_recv() {
+                    assert!(!line.contains("Command failed"), "{line}");
+                    if line.contains(expected) {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("No console confirmation for {command}"));
+    }
     async fn stop(&mut self) {
         self.command("stop");
         let status = timeout(Duration::from_secs(10), async {
@@ -151,6 +167,8 @@ struct Stack {
     count: i32,
     name: Option<String>,
     damage: u32,
+    enchantments: BTreeMap<i32, i32>,
+    lore: Vec<String>,
 }
 #[derive(Debug, Clone)]
 struct Snapshot {
@@ -190,6 +208,7 @@ struct Client {
     container: i32,
     menu_type: Option<i32>,
     menu_data: BTreeMap<i16, i16>,
+    anvil_message: Option<String>,
     experience: i32,
     position: [f64; 3],
     socket: TcpStream,
@@ -235,8 +254,32 @@ fn read_stack(data: &mut &[u8]) -> Option<Stack> {
     assert_eq!(removed, 0);
     let mut name = None;
     let mut damage = 0;
+    let mut enchantments = BTreeMap::new();
+    let mut lore = Vec::new();
     for _ in 0..added {
         let kind = get_varint(data).unwrap();
+        if kind == 11 {
+            let size = get_varint(data).unwrap();
+            assert!((0..=256).contains(&size));
+            for _ in 0..size {
+                assert_eq!(take(data, 1).unwrap(), [8]);
+                let length =
+                    u16::from_be_bytes(take(data, 2).unwrap().try_into().unwrap()) as usize;
+                lore.push(String::from_utf8(take(data, length).unwrap().to_vec()).unwrap());
+            }
+            continue;
+        }
+        if matches!(kind, 13 | 45) {
+            let size = get_varint(data).unwrap();
+            assert!((1..=1024).contains(&size));
+            for _ in 0..size {
+                let id = get_varint(data).unwrap();
+                let level = get_varint(data).unwrap();
+                assert!((1..=255).contains(&level));
+                assert!(enchantments.insert(id, level).is_none());
+            }
+            continue;
+        }
         if kind == 3 {
             damage = u32::try_from(get_varint(data).unwrap()).unwrap();
             continue;
@@ -251,6 +294,8 @@ fn read_stack(data: &mut &[u8]) -> Option<Stack> {
         count,
         name,
         damage,
+        enchantments,
+        lore,
     })
 }
 
@@ -335,6 +380,7 @@ impl Client {
             container: 0,
             menu_type: None,
             menu_data: BTreeMap::new(),
+            anvil_message: None,
             experience: 0,
             position: [0.0; 3],
             socket,
@@ -427,10 +473,17 @@ impl Client {
                 }
             }
             60 => {
+                self.anvil_message = None;
                 self.menu_data.clear();
                 self.container = get_varint(&mut view).unwrap();
                 self.menu_type = Some(get_varint(&mut view).unwrap());
                 assert!(self.container > 0);
+            }
+            124 if self.menu_type == Some(8) => {
+                let text = String::from_utf8_lossy(body);
+                if text.contains("Anvil cost:") || text.contains("Inventory action rejected:") {
+                    self.anvil_message = Some(text.into_owned());
+                }
             }
             17 => {
                 let closed = get_varint(&mut view).unwrap();
@@ -630,7 +683,7 @@ impl Client {
                         Some(2) => 63,
                         Some(5) => 90,
                         Some(12) | None => 46,
-                        Some(14 | 10 | 22) => 39,
+                        Some(8 | 14 | 10 | 22) => 39,
                         other => panic!("unexpected menu type {other:?}"),
                     }
                 );
@@ -882,6 +935,8 @@ fn place_body(block: [i32; 3], sequence: i32) -> Vec<u8> {
 
 fn stone(count: i32) -> Option<Stack> {
     Some(Stack {
+        lore: vec![],
+        enchantments: BTreeMap::new(),
         item: 1,
         count,
         name: None,
@@ -899,6 +954,8 @@ const GLASS_BOTTLE: i32 = 1270;
 
 fn item_stack(item: i32, count: i32) -> Option<Stack> {
     Some(Stack {
+        lore: vec![],
+        enchantments: BTreeMap::new(),
         item,
         count,
         name: None,
@@ -1128,7 +1185,9 @@ async fn native_inventory_emits_original_codec_fixtures_and_preserves_typed_name
             item: 1,
             count: 1,
             name: Some("Safe".into()),
+            lore: vec![],
             damage: 0,
+            enchantments: BTreeMap::new(),
         })
     );
     let stack_json = |stack: &Option<Stack>| match stack {
@@ -2448,24 +2507,16 @@ async fn animals_breed_and_keep_baby_age_and_food_after_restart() {
     .expect("animal breeding scenario timed out");
 }
 
+mod anvil {
+    use super::*;
+    include!("fixtures/anvil_session.rs");
+}
+
 #[tokio::test]
 #[ignore = "requires prepared official Minecraft26.3 data"]
 async fn normal_world_building_interaction_and_real_item_pickup_persist() {
     async fn console(server: &mut Server, command: &str, expected: &str) {
-        server.command(command);
-        timeout(Duration::from_secs(8), async {
-            loop {
-                while let Ok(line) = server.lines.try_recv() {
-                    assert!(!line.contains("Command failed"), "{line}");
-                    if line.contains(expected) {
-                        return;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        server.confirmed(command, expected).await;
     }
     async fn ack(client: &mut Client, sequence: i32) {
         loop {
@@ -2572,7 +2623,15 @@ async fn normal_world_building_interaction_and_real_item_pickup_persist() {
         collector.send(41,&destroy_body(3,dirt,609)).await;ack(&mut collector,609).await;
         let dirt_item=items.item_id("minecraft:dirt").unwrap().0 as i32;
         assert_eq!(real_count(&collector.snapshot,dirt_item),0,"mining granted loot without a world item");
-        loop {let (id,body)=collector.read().await;collector.inspect(id,&body).await;if real_count(&collector.snapshot,dirt_item)==1{break;}}
+        // A mined stack has a randomized launch velocity and a ten-tick
+        // pickup delay. Approach its block before checking actual ownership.
+        move_to(&mut collector,[f64::from(dirt[0])+0.5,f64::from(y),f64::from(dirt[2])+0.5]).await;
+        timeout(Duration::from_secs(8),async {
+            while real_count(&collector.snapshot,dirt_item)!=1 {
+                let (id,body)=collector.read().await;collector.inspect(id,&body).await;
+            }
+        }).await.expect("mined dirt was not picked up at its block");
+        move_to(&mut collector,[f64::from(x)+0.5,f64::from(y),f64::from(z)+4.0]).await;
         collector.send(54,&1_i16.to_be_bytes()).await;collector.sync().await;
         place(&mut collector,[dirt[0],y-1,dirt[2]],610).await;assert_eq!(real_count(&collector.snapshot,dirt_item),0);
         let snapshot=full.ordered_snapshot().await;
@@ -3298,15 +3357,31 @@ async fn nether_portal_lights_links_both_ways_and_restores_dimension_after_resta
             ["protocol_id"]
             .as_i64()
             .unwrap() as i32;
-        server.command("op Traveler");
-        client.command("tps").await;
-        client.chat_containing("TPS").await;
+        server
+            .confirmed("op Traveler", "Made Traveler a server operator")
+            .await;
+        // The physics query also visits the one-block border for protruding
+        // shapes. A random portal may stand right above lava. Prepare the
+        // whole query volume and center the piglin inside the cleared area.
+        let [sx, sy, sz] = arrival.map(|c| c.floor() as i32);
+        for (bottom, top, block) in [(sy - 1, sy - 1, "stone"), (sy, sy + 2, "air")] {
+            client
+                .command(&format!(
+                    "fill {} {bottom} {} {} {top} {} {block}",
+                    sx - 1,
+                    sz + 1,
+                    sx + 1,
+                    sz + 3
+                ))
+                .await;
+            client.chat_containing("Successfully filled").await;
+        }
         client
             .command(&format!(
                 "summon zombified_piglin {} {} {}",
-                arrival[0],
-                arrival[1],
-                arrival[2] + 2.0
+                f64::from(sx) + 0.5,
+                sy,
+                f64::from(sz) + 2.5
             ))
             .await;
         let (mut piglin, mut sword) = (None, false);
@@ -3324,6 +3399,14 @@ async fn nether_portal_lights_links_both_ways_and_restores_dimension_after_resta
                         }
                     }
                     104 => sword |= Some(get_varint(&mut data).unwrap()) == piglin,
+                    124 => {
+                        let reply = String::from_utf8_lossy(&body);
+                        assert!(
+                            !reply.contains("Command failed")
+                                && !reply.contains("Permission denied"),
+                            "{reply}"
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -3602,9 +3685,15 @@ async fn players_fight_with_weapon_damage_and_death_is_announced() {
         let mut server = Server::start_in_mode(directory.path(), "survival");
         let mut attacker = Client::join(&server.address, "Duelist").await;
         let mut victim = Client::join(&server.address, "Target").await;
-        server.command("give Duelist minecraft:diamond_sword");
-        attacker.command("tps").await;
-        attacker.chat_containing("TPS").await;
+        server
+            .confirmed(
+                "give Duelist minecraft:diamond_sword",
+                "Gave 1 minecraft:diamond_sword to Duelist",
+            )
+            .await;
+        let equipped = attacker.sync().await;
+        assert!(equipped.hands[0].is_some());
+        assert_eq!(equipped.hands[0], equipped.slots[36]);
         let mut attack = Vec::new();
         put_varint(victim.entity, &mut attack);
         attacker.send(1, &attack).await;

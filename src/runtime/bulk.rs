@@ -89,6 +89,8 @@ impl World {
         let generator = self.generator;
         let stripes = Arc::clone(&self.stripes);
         let players = self.players.clone();
+        let light_queue = Arc::clone(&self.light_queue);
+        let dimension = self.dimension;
         let failed = Arc::clone(&self.failed);
         let shutdown = self.shutdown.clone();
         let ticket = self.workers.try_submit(move || {
@@ -107,10 +109,10 @@ impl World {
                     .iter()
                     .map(|index| stripes[*index].lock().map_err(|_| "chunk lock poisoned"))
                     .collect::<std::result::Result<_, _>>()?;
-                let recipients = players.snapshots()?;
                 let reads = store.snapshot(&keys)?;
                 let mut writes = Vec::new();
                 let mut changed = Vec::new();
+                let mut lighting = super::relight::Changes::default();
                 for snapshot in &reads {
                     let key = snapshot.key();
                     let mut chunk = match snapshot.chunk() {
@@ -159,6 +161,7 @@ impl World {
                                 replacement,
                             )?;
                             changed.push(([x, y, z], replacement));
+                            lighting.record(dimension, [x, y, z], old, replacement);
                         }
                     }
                     if changed.len() != before {
@@ -198,12 +201,8 @@ impl World {
                         cache.insert(write.replacement);
                     }
                 }
-                players.dispatch_batches(
-                    recipients
-                        .into_iter()
-                        .map(|player| (player.uuid, player.id, packets.clone()))
-                        .collect(),
-                )?;
+                players.send_chunk_updates(&packets)?;
+                light_queue.submit(lighting, &players)?;
                 publication.committed = false;
                 Ok(changed.len())
             })();

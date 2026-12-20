@@ -1,0 +1,161 @@
+{
+  "schema": 1,
+  "minecraft": "26.3",
+  "protocol": 777,
+  "created_utc": "2026-12-20T11:38:22.898223+00:00",
+  "python": "3.13.15",
+  "scenario": "spread",
+  "requested_clients": 5000,
+  "requested_workload_seconds": 60.0,
+  "elapsed_seconds_including_join_and_close": 316.076,
+  "movement_hz": 5,
+  "edit_interval_seconds": 1,
+  "interrupted": false,
+  "client_processes": 16,
+  "joined": 5000,
+  "failed_clients": 0,
+  "unexpected_disconnects": 0,
+  "all_connections_closed": true,
+  "connection_close_errors": 0,
+  "foreign_player_observed": false,
+  "workload_incomplete_clients": [],
+  "wire_bytes_received": 25674285152,
+  "wire_bytes_sent": 55061665,
+  "measurement_scope": "Synthetic loopback workload; not a player-capacity claim. Keepalive latency is client turnaround, not network RTT. Block success requires a matching update before its ACK.",
+  "spread": {
+    "view_distance": 8,
+    "chunks_per_client": 289,
+    "loaded_clients": 5000,
+    "required_cached_chunks": 5833,
+    "require_mobs": true,
+    "mob_observers_at_start": 5000,
+    "visible_mobs_at_start": 128,
+    "mob_spawn_packets": 68778,
+    "cache_before_movement": 5833,
+    "cache_probe_text": "TPS 16.90 | tick work 31.727 ms | samples 1200 | p50/p95/p99 27.765/57.417/74.305 ms | mean ms players 8.935 entities 20.981 world 1.806 plugins 0.006 | light queued 0 | packet bytes live/peak/limit 5/146/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128 | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+    "movement_start_utc": "2026-12-20T11:37:22.726105+00:00",
+    "warmup_seconds": 5.0,
+    "unexpected_chunk_packets": 0,
+    "movement_packets": 1481660,
+    "measurement_wire_bytes_received": 18067325019,
+    "measurement_wire_bytes_sent": 53648790,
+    "aborted": false,
+    "errors": []
+  },
+  "process": {
+    "clients": 5000,
+    "scenario": "spread",
+    "view_distance": 8,
+    "spawn_mobs": true,
+    "initial_mobs": 100,
+    "build": "release",
+    "server_sha256": "A7FDF3141421F17D2887922C396F2A450DE50D6C694B35365B692983830F3F36",
+    "client_exit": 0,
+    "seconds": 316.955,
+    "server_cpu_pct_one_core": 345.94,
+    "server_peak_working_set_mib": 384.61,
+    "minimum_system_free_mib": 12493
+  },
+  "join_percentiles_ms": {
+    "50": 37.229,
+    "95": 256.9186,
+    "99": 409.6885
+  },
+  "movement_packets": 1481660,
+  "keepalive_replies": 87537,
+  "received_position_sync": 434558482,
+  "received_head_rotation": 15476640,
+  "min_moves_per_session": 292,
+  "max_moves_per_session": 300,
+  "min_max_excursion_blocks": 4.9939,
+  "total_chunks": 1445000,
+  "ready": {
+    "event": "terrain_ready",
+    "clients": 5000,
+    "chunks_per_client": 289,
+    "view_distance": 8,
+    "mob_observers": 5000,
+    "cached_chunks": 5833,
+    "warmup_seconds": 5.0,
+    "created_utc": "2026-12-20T11:37:17.523836+00:00"
+  },
+  "n_points": 250,
+  "tick_samples": [
+    "TPS 17.17 | tick work 30.510 ms | samples 1200 | p50/p95/p99 26.847/54.849/69.910 ms | mean ms players 8.589 entities 20.157 world 1.758 plugins 0.006 | light queued 0 | packet bytes live/peak/limit 0/146/67108864 | overworld cache 5742 chunks 16835544 bytes | chunk frames 1391694/17707 hits/misses 2944130 bytes | mobs 128",
+    "TPS 16.92 | tick work 31.415 ms | samples 1200 | p50/p95/p99 27.230/57.417/74.305 ms | mean ms players 8.907 entities 20.738 world 1.763 plugins 0.006 | light queued 0 | packet bytes live/peak/limit 18/146/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1422824/18130 hits/misses 2991250 bytes | mobs 128",
+    "TPS 16.89 | tick work 31.734 ms | samples 1200 | p50/p95/p99 27.808/57.417/74.305 ms | mean ms players 8.946 entities 20.982 world 1.800 plugins 0.006 | light queued 0 | packet bytes live/peak/limit 0/146/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128",
+    "TPS 16.18 | tick work 34.450 ms | samples 1200 | p50/p95/p99 28.100/63.310/175.841 ms | mean ms players 11.309 entities 20.825 world 2.311 plugins 0.006 | light queued 0 | packet bytes live/peak/limit 0/13883/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128",
+    "TPS 15.37 | tick work 37.728 ms | samples 1200 | p50/p95/p99 28.278/75.996/187.370 ms | mean ms players 14.177 entities 20.669 world 2.877 plugins 0.006 | light queued 0 | packet bytes live/peak/limit 102/13883/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128",
+    "TPS 14.61 | tick work 41.017 ms | samples 1200 | p50/p95/p99 28.671/149.576/197.549 ms | mean ms players 17.068 entities 20.485 world 3.458 plugins 0.006 | light queued 0 | packet bytes live/peak/limit 0/13883/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128",
+    "TPS 13.94 | tick work 44.130 ms | samples 1200 | p50/p95/p99 29.058/165.056/200.867 ms | mean ms players 19.813 entities 20.290 world 4.021 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 0/13883/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128",
+    "TPS 13.33 | tick work 47.353 ms | samples 1200 | p50/p95/p99 29.573/175.994/204.516 ms | mean ms players 22.623 entities 20.094 world 4.630 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 0/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128",
+    "TPS 12.79 | tick work 50.587 ms | samples 1200 | p50/p95/p99 30.018/180.665/205.056 ms | mean ms players 25.439 entities 19.879 world 5.263 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 12784/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128",
+    "TPS 12.29 | tick work 53.873 ms | samples 1200 | p50/p95/p99 31.119/184.632/205.056 ms | mean ms players 28.336 entities 19.630 world 5.901 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 4438/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128",
+    "TPS 11.82 | tick work 57.008 ms | samples 1200 | p50/p95/p99 31.905/186.742/210.293 ms | mean ms players 31.165 entities 19.389 world 6.448 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 136/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128",
+    "TPS 11.40 | tick work 60.143 ms | samples 1200 | p50/p95/p99 32.606/188.078/212.253 ms | mean ms players 33.915 entities 19.155 world 7.068 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 0/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128",
+    "TPS 11.02 | tick work 63.189 ms | samples 1200 | p50/p95/p99 33.336/188.729/213.380 ms | mean ms players 36.665 entities 18.877 world 7.642 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 0/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128",
+    "TPS 10.66 | tick work 66.345 ms | samples 1200 | p50/p95/p99 34.143/189.014/213.380 ms | mean ms players 39.497 entities 18.657 world 8.185 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 68/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128"
+  ],
+  "tps_replies": [
+    {
+      "elapsed_seconds": 0.006,
+      "text": "TPS 16.90 | tick work 31.734 ms | samples 1200 | p50/p95/p99 27.793/57.417/74.305 ms | mean ms players 8.934 entities 20.988 world 1.806 plugins 0.006 | light queued 0 | packet bytes live/peak/limit 23/146/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128 | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+      "round_trip_ms": 1.333
+    },
+    {
+      "elapsed_seconds": 5.03,
+      "text": "TPS 16.08 | tick work 34.814 ms | samples 1200 | p50/p95/p99 28.128/64.494/177.249 ms | mean ms players 11.641 entities 20.803 world 2.365 plugins 0.006 | light queued 0 | packet bytes live/peak/limit 5/13883/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128 | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+      "round_trip_ms": 8.443
+    },
+    {
+      "elapsed_seconds": 10.047,
+      "text": "TPS 15.31 | tick work 37.875 ms | samples 1200 | p50/p95/p99 28.278/77.422/188.078 ms | mean ms players 14.311 entities 20.659 world 2.899 plugins 0.006 | light queued 0 | packet bytes live/peak/limit 107/13883/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128 | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+      "round_trip_ms": 22.09
+    },
+    {
+      "elapsed_seconds": 15.026,
+      "text": "TPS 14.60 | tick work 41.017 ms | samples 1200 | p50/p95/p99 28.671/149.576/197.549 ms | mean ms players 17.068 entities 20.485 world 3.458 plugins 0.006 | light queued 0 | packet bytes live/peak/limit 5/13883/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128 | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+      "round_trip_ms": 0.835
+    },
+    {
+      "elapsed_seconds": 20.031,
+      "text": "TPS 13.98 | tick work 43.891 ms | samples 1200 | p50/p95/p99 29.006/164.061/200.867 ms | mean ms players 19.598 entities 20.311 world 3.977 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 5/13883/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs busy | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+      "round_trip_ms": 1.438
+    },
+    {
+      "elapsed_seconds": 25.119,
+      "text": "TPS 13.40 | tick work 47.061 ms | samples 1200 | p50/p95/p99 29.553/175.841/204.106 ms | mean ms players 22.373 entities 20.108 world 4.575 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 5/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128 | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+      "round_trip_ms": 7.227
+    },
+    {
+      "elapsed_seconds": 30.126,
+      "text": "TPS 12.88 | tick work 50.042 ms | samples 1200 | p50/p95/p99 30.014/179.440/205.056 ms | mean ms players 24.959 entities 19.916 world 5.162 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 39/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128 | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+      "round_trip_ms": 2.247
+    },
+    {
+      "elapsed_seconds": 35.151,
+      "text": "TPS 12.40 | tick work 53.210 ms | samples 1200 | p50/p95/p99 30.668/184.632/205.056 ms | mean ms players 27.774 entities 19.661 world 5.769 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 5/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128 | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+      "round_trip_ms": 0.844
+    },
+    {
+      "elapsed_seconds": 40.331,
+      "text": "TPS 11.94 | tick work 56.137 ms | samples 1200 | p50/p95/p99 31.669/185.589/205.056 ms | mean ms players 30.386 entities 19.423 world 6.323 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 5/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128 | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+      "round_trip_ms": 71.41
+    },
+    {
+      "elapsed_seconds": 45.276,
+      "text": "TPS 11.52 | tick work 59.195 ms | samples 1200 | p50/p95/p99 32.397/187.370/212.253 ms | mean ms players 33.074 entities 19.234 world 6.882 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 5/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128 | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+      "round_trip_ms": 5.939
+    },
+    {
+      "elapsed_seconds": 50.295,
+      "text": "TPS 11.15 | tick work 62.099 ms | samples 1200 | p50/p95/p99 32.892/188.729/213.380 ms | mean ms players 35.687 entities 19.001 world 7.406 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 5/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128 | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+      "round_trip_ms": 3.021
+    },
+    {
+      "elapsed_seconds": 55.307,
+      "text": "TPS 10.80 | tick work 65.007 ms | samples 1200 | p50/p95/p99 33.731/188.804/213.380 ms | mean ms players 38.311 entities 18.752 world 7.939 plugins 0.005 | light queued 0 | packet bytes live/peak/limit 5/19772/67108864 | overworld cache 5833 chunks 17102356 bytes | chunk frames 1426870/18130 hits/misses 2991250 bytes | mobs 128 | items 0 | TNT: active=0 ready=0 detonated=0 per_tick=32 blocks_changed=0 paused=0 capacity=4096",
+      "round_trip_ms": 5.943
+    }
+  ]
+}

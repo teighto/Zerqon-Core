@@ -28,5 +28,11 @@
 /.idea/
 /.vscode/
 __pycache__/
-/AUDIT.md
+*.py[cod]
+*.pdb
+node_modules/
+.env
+.env.*
+!.env.example
+/beta/
 /scripts/installer/

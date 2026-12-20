@@ -13,6 +13,7 @@ pub use physics::{
 
 pub const TICKS_PER_SECOND: u32 = 20;
 const MAX_ENTITIES: usize = 10_000;
+const ROUTES_PER_TICK: usize = 16;
 const BORDER: f64 = 29_999_984.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +364,11 @@ pub struct PlayerTarget {
 }
 
 pub trait WorldQuery {
+    /// True if standing in this cell or on its support would harm a ground mob.
+    fn hazardous_ground(&self, _x: i32, _feet_y: i32, _z: i32) -> bool {
+        false
+    }
+
     fn water_at(&self, _x: i32, _y: i32, _z: i32) -> bool {
         false
     }
@@ -514,6 +520,7 @@ pub struct EntityWorld {
     identities: HashSet<Uuid>,
     buckets: BTreeMap<(i32, i32), BTreeSet<i32>>,
     physics: physics::Scratch,
+    search: navigation::Search,
     blocked: BTreeMap<i32, PhysicsError>,
     brains: BTreeMap<i32, navigation::Brain>,
     pending_loot: BTreeMap<Uuid, AnimalDrop>,
@@ -550,6 +557,7 @@ impl EntityWorld {
             identities: HashSet::new(),
             buckets: BTreeMap::new(),
             physics: physics::Scratch::default(),
+            search: navigation::Search::default(),
             blocked: BTreeMap::new(),
             brains: BTreeMap::new(),
             pending_loot: BTreeMap::new(),
@@ -604,10 +612,10 @@ impl EntityWorld {
         let mut despawned = Vec::new();
         let mut falls = Vec::new();
         let mut moved_buckets = Vec::new();
-        let mut path_budget = 16usize;
+        let mut path_budget = ROUTES_PER_TICK;
         let mut teleports: Vec<(i32, Option<[f64; 3]>)> =
             std::mem::take(&mut self.teleports).into_iter().collect();
-        let mut neighbors = BTreeMap::<(i32, i32), Vec<(i32, [f64; 3])>>::new();
+        let neighbors = ContactGrid::snapshot(self.entities.values().filter(|mob| mob.alive()));
         let mut mates = BTreeMap::<i32, (i32, [f64; 3])>::new();
         let mut parents = BTreeMap::<i32, [f64; 3]>::new();
         for mob in self
@@ -648,13 +656,17 @@ impl EntityWorld {
                 }
             }
         }
-        for mob in self.entities.values().filter(|mob| mob.alive()) {
-            neighbors
-                .entry(bucket(mob.position))
-                .or_default()
-                .push((mob.id, mob.position));
-        }
-        for mob in self.entities.values_mut() {
+        // Rotate the first opportunity to spend the path budget. Deriving the
+        // cursor from the persisted tick keeps snapshot replay deterministic.
+        let offset = if self.entities.len() > ROUTES_PER_TICK {
+            ((self.tick.wrapping_sub(1) % self.entities.len() as u64) as usize * ROUTES_PER_TICK)
+                % self.entities.len()
+        } else {
+            0
+        };
+        let mut mobs = self.entities.values_mut();
+        let deferred: Vec<_> = mobs.by_ref().take(offset).collect();
+        for mob in mobs.chain(deferred) {
             if !world.loaded_at(
                 mob.position[0].floor() as i32,
                 mob.position[2].floor() as i32,
@@ -723,7 +735,6 @@ impl EntityWorld {
             let before = mob.clone();
             let random_before = self.random_state;
             let brain_before = self.brains.get(&mob.id).cloned();
-            let path_budget_before = path_budget;
             let changes_before = changes.len();
             let brain = self.brains.entry(mob.id).or_default();
             mob.attack_cooldown = mob.attack_cooldown.saturating_sub(1);
@@ -763,9 +774,15 @@ impl EntityWorld {
             if brain.anger_until <= self.tick {
                 brain.anger_target = None;
             }
-            let target = if mob.kind.neutral() && !dying {
+            let previous_target = brain.target;
+            let target = if mob.kind.hostile() && !dying {
                 let range = mob.kind.follow_range();
-                let found = brain.anger_target.and_then(|id| {
+                let locked = if mob.kind.neutral() {
+                    brain.anger_target
+                } else {
+                    previous_target
+                };
+                let mut found = locked.and_then(|id| {
                     players.iter().find(|player| {
                         player.id == id
                             && player.attackable
@@ -773,35 +790,42 @@ impl EntityWorld {
                             && distance_squared(mob.position, player.position) <= range * range
                     })
                 });
-                if found.is_none() && brain.anger_target.is_some() && brain.target.is_some() {
-                    brain.anger_target = None;
-                    brain.anger_until = 0;
+                if mob.kind.neutral() {
+                    if found.is_none() && previous_target.is_some() {
+                        brain.anger_target = None;
+                        brain.anger_until = 0;
+                    }
+                } else {
+                    // Retain a target behind temporary cover, but allow another
+                    // visible player to take priority after three seconds.
+                    if brain.see_time <= -60 {
+                        found = None;
+                    }
+                    if found.is_none() && self.tick.wrapping_add(mob.id as u64).is_multiple_of(10) {
+                        found = nearest_player(mob.position, &targets, range, |player| {
+                            physics::line_clear(eye, player_eye(player), world)
+                        });
+                    }
                 }
-                brain.target = found.map(|player| player.id);
-                found
-            } else if mob.kind.hostile() && !dying {
-                let range = mob.kind.follow_range();
-                let mut found = brain.target.and_then(|id| {
-                    players.iter().find(|player| {
-                        player.id == id
-                            && player.attackable
-                            && valid_position(player.position)
-                            && distance_squared(mob.position, player.position) <= range * range
-                    })
-                });
-                if found.is_none()
-                    && (self.tick + mob.id as u64).is_multiple_of(10)
-                    && let Some(player) = nearest_player(mob.position, &targets, range)
-                    && physics::line_clear(eye, player_eye(player), world)
-                {
-                    found = Some(player);
-                }
-                brain.target = found.map(|player| player.id);
                 found
             } else {
-                brain.target = None;
                 None
             };
+            brain.target = target.map(|player| player.id);
+            if previous_target != brain.target {
+                brain.see_time = 0;
+                brain.teleport_time = 0;
+                brain.path.clear();
+                brain.goal = None;
+                brain.next_path = 0;
+                if mob.draw_ticks > 0 {
+                    mob.draw_ticks = 0;
+                    changes.push(EntityChange::Drawing {
+                        id: mob.id,
+                        active: false,
+                    });
+                }
+            }
             let aggressive = target.is_some();
             if aggressive != mob.aggressive {
                 mob.aggressive = aggressive;
@@ -871,6 +895,11 @@ impl EntityWorld {
             } else if let Some(player) = target {
                 let distance = distance_squared(mob.position, player.position);
                 let sees = physics::line_clear(eye, player_eye(player), world);
+                brain.see_time = if sees {
+                    brain.see_time.max(0).saturating_add(1).min(200)
+                } else {
+                    brain.see_time.min(0).saturating_sub(1).max(-200)
+                };
                 look = Some((player_eye(player), 30.0, 30.0));
                 match mob.kind {
                     MobKind::Creeper => {
@@ -881,11 +910,6 @@ impl EntityWorld {
                         }
                     }
                     MobKind::Skeleton => {
-                        if sees {
-                            brain.see_time = brain.see_time.max(0).saturating_add(1).min(200);
-                        } else {
-                            brain.see_time = brain.see_time.min(0).saturating_sub(1).max(-200);
-                        }
                         if distance > 225.0 || brain.see_time < 20 {
                             goal = Some((player.position, 1.0, 0.0));
                         } else if distance < 225.0 * 0.25 {
@@ -903,13 +927,7 @@ impl EntityWorld {
                             ));
                         }
                         if mob.draw_ticks > 0 {
-                            if !sees && brain.see_time < -60 {
-                                mob.draw_ticks = 0;
-                                changes.push(EntityChange::Drawing {
-                                    id: mob.id,
-                                    active: false,
-                                });
-                            } else if sees && mob.draw_ticks >= 20 {
+                            if sees && mob.draw_ticks >= 20 {
                                 mob.draw_ticks = 0;
                                 mob.attack_cooldown = 40;
                                 changes.push(EntityChange::Drawing {
@@ -1022,9 +1040,15 @@ impl EntityWorld {
                 let dz = (random(&mut self.random_state) % 21) as i32 - 10;
                 let x = mob.position[0].floor() as i32 + dx;
                 let z = mob.position[2].floor() as i32 + dz;
-                if let Some(spot) =
-                    navigation::standing(world, mob.kind, mob.scale(), x, z, mob.position[1])
-                    && !world.water_at(x, spot[1].floor() as i32, z)
+                if let Some(spot) = navigation::standing(
+                    world,
+                    mob.kind,
+                    mob.scale(),
+                    x,
+                    z,
+                    mob.position[1],
+                    &mut self.physics,
+                ) && !world.water_at(x, spot[1].floor() as i32, z)
                 {
                     mob.wander_target = [
                         spot[0].clamp(-BORDER, BORDER),
@@ -1100,23 +1124,31 @@ impl EntityWorld {
             }
             let mut waypoint = None;
             let mut modifier = 0.0;
-            if let Some((point, speed, stop)) = goal {
+            if let Some((point, speed, stop)) = goal
+                && (stop == 0.0 || distance_squared(mob.position, point) >= stop * stop)
+            {
                 let goal_cell = [
                     point[0].floor() as i32,
                     point[1].floor() as i32,
                     point[2].floor() as i32,
                 ];
-                let interval = if target.is_some() {
-                    4 + random(&mut self.random_state) % 7
-                } else {
-                    20
-                };
                 if path_budget > 0
                     && self.tick >= brain.next_path
                     && (brain.goal != Some(goal_cell) || brain.path.is_empty())
                 {
-                    brain.path =
-                        navigation::route(world, mob.kind, mob.scale(), mob.position, point);
+                    let interval = if target.is_some() {
+                        4 + random(&mut self.random_state) % 7
+                    } else {
+                        20
+                    };
+                    brain.path = navigation::route(
+                        &mut self.search,
+                        world,
+                        mob.kind,
+                        mob.scale(),
+                        mob.position,
+                        point,
+                    );
                     brain.goal = Some(goal_cell);
                     brain.next_path = self.tick + interval;
                     path_budget -= 1;
@@ -1132,15 +1164,13 @@ impl EntityWorld {
                 }) {
                     brain.path.pop_front();
                 }
-                let close = stop > 0.0 && distance_squared(mob.position, point) < stop * stop;
-                if !close {
-                    waypoint = brain.path.front().copied().or_else(|| {
-                        ((point[1] - mob.position[1]).abs() < 0.6
-                            && distance_xz(mob.position, [point[0], point[2]]) < 2.0)
-                            .then_some(point)
-                    });
-                    modifier = speed;
-                }
+                waypoint = brain.path.front().copied().or_else(|| {
+                    ((point[1] - mob.position[1]).abs() < 0.6
+                        && distance_xz(mob.position, [point[0], point[2]]) < 2.0
+                        && !world.hazardous_ground(goal_cell[0], goal_cell[1], goal_cell[2]))
+                    .then_some(point)
+                });
+                modifier = speed;
             } else {
                 brain.path.clear();
                 brain.goal = None;
@@ -1220,30 +1250,7 @@ impl EntityWorld {
                 mob.velocity[2] += yaw.cos() * acceleration;
             }
             if !dying {
-                let at = bucket(mob.position);
-                for x in at.0 - 1..=at.0 + 1 {
-                    for z in at.1 - 1..=at.1 + 1 {
-                        if let Some(near) = neighbors.get(&(x, z)) {
-                            for &(id, position) in near {
-                                if id == mob.id || (position[1] - mob.position[1]).abs() > 1.5 {
-                                    continue;
-                                }
-                                let dx = mob.position[0] - position[0];
-                                let dz = mob.position[2] - position[2];
-                                let distance = dx.hypot(dz);
-                                if distance < width.max(0.6) {
-                                    let [x, z] = if distance > 0.01 {
-                                        [dx / distance, dz / distance]
-                                    } else {
-                                        DIRECTIONS[mob.id as usize % 8]
-                                    };
-                                    mob.velocity[0] += x * 0.025;
-                                    mob.velocity[2] += z * 0.025;
-                                }
-                            }
-                        }
-                    }
-                }
+                neighbors.push_apart(mob);
             }
             let grounded = mob.on_ground;
             let failure = match physics::move_scaled_with_scratch(
@@ -1326,7 +1333,6 @@ impl EntityWorld {
             if let Some(reason) = failure {
                 *mob = before;
                 self.random_state = random_before;
-                path_budget = path_budget_before;
                 changes.truncate(changes_before);
                 match brain_before {
                     Some(previous) => *brain = previous,
@@ -2252,6 +2258,88 @@ fn reach_squared(kind: MobKind) -> f64 {
     (reach * reach + 0.6).max(3.24)
 }
 
+struct ContactBody {
+    id: i32,
+    position: [f64; 3],
+    dimensions: [f64; 2],
+}
+
+/// Short-range contacts use much smaller cells than tracking or target selection.
+/// All comparisons see the same start-of-tick positions.
+struct ContactGrid {
+    cells: BTreeMap<(i32, i32), Vec<ContactBody>>,
+    max_width: f64,
+}
+
+impl ContactGrid {
+    fn cell(value: f64) -> i32 {
+        (value.floor() as i32).div_euclid(4)
+    }
+
+    fn snapshot<'a>(mobs: impl Iterator<Item = &'a Mob>) -> Self {
+        let mut cells = BTreeMap::<_, Vec<_>>::new();
+        let mut max_width = 0.0_f64;
+        for mob in mobs {
+            let [x, _, z] = mob.position;
+            let dimensions = mob.dimensions();
+            max_width = max_width.max(dimensions[0]);
+            cells
+                .entry((Self::cell(x), Self::cell(z)))
+                .or_default()
+                .push(ContactBody {
+                    id: mob.id,
+                    position: mob.position,
+                    dimensions,
+                });
+        }
+        Self { cells, max_width }
+    }
+
+    fn push_apart(&self, mob: &mut Mob) {
+        let [x, y, z] = mob.position;
+        let [width, height] = mob.dimensions();
+        let reach = (width + self.max_width) / 2.0;
+        for ix in Self::cell(x - reach)..=Self::cell(x + reach) {
+            for iz in Self::cell(z - reach)..=Self::cell(z + reach) {
+                let Some(neighbors) = self.cells.get(&(ix, iz)) else {
+                    continue;
+                };
+                for other in neighbors {
+                    if mob.id == other.id
+                        || y >= other.position[1] + other.dimensions[1]
+                        || y + height <= other.position[1]
+                    {
+                        continue;
+                    }
+                    let dx = x - other.position[0];
+                    let dz = z - other.position[2];
+                    let contact = (width + other.dimensions[0]) / 2.0;
+                    let squared = dx * dx + dz * dz;
+                    if squared >= contact * contact {
+                        continue;
+                    }
+                    let [nx, nz] = if squared > 1e-4 {
+                        let distance = squared.sqrt();
+                        [dx / distance, dz / distance]
+                    } else {
+                        let direction = DIRECTIONS[(mob.id ^ other.id) as usize % DIRECTIONS.len()];
+                        if mob.id < other.id {
+                            direction
+                        } else {
+                            direction.map(|value| -value)
+                        }
+                    };
+                    mob.velocity[0] += nx * 0.025;
+                    mob.velocity[2] += nz * 0.025;
+                }
+            }
+        }
+        // Even a very dense group must remain inside the snapshot velocity bound.
+        mob.velocity[0] = mob.velocity[0].clamp(-4.0, 4.0);
+        mob.velocity[2] = mob.velocity[2].clamp(-4.0, 4.0);
+    }
+}
+
 const DIRECTIONS: [[f64; 2]; 8] = [
     [1.0, 0.0],
     [FRAC_1_SQRT_2, FRAC_1_SQRT_2],
@@ -2308,6 +2396,7 @@ fn nearest_player<'a>(
     position: [f64; 3],
     players: &BTreeMap<(i32, i32), Vec<&'a PlayerTarget>>,
     range: f64,
+    visible: impl Fn(&PlayerTarget) -> bool,
 ) -> Option<&'a PlayerTarget> {
     let at = bucket(position);
     let span = (range / 16.0).ceil() as i32;
@@ -2318,10 +2407,11 @@ fn nearest_player<'a>(
             if let Some(candidates) = players.get(&(x, z)) {
                 for &player in candidates {
                     let distance = distance_squared(position, player.position);
-                    if distance < best
+                    if (distance < best
                         || (distance == best
                             && nearest
-                                .is_none_or(|previous: &PlayerTarget| player.id < previous.id))
+                                .is_none_or(|previous: &PlayerTarget| player.id < previous.id)))
+                        && visible(player)
                     {
                         best = distance;
                         nearest = Some(player);

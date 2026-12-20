@@ -1,0 +1,65 @@
+{
+  "deluxemenus": {
+    "version": "1.14.1-Release",
+    "slug": "deluxemenus",
+    "release": "PNKQ6RMs",
+    "url": "https://cdn.modrinth.com/data/kKZkPgJ7/versions/PNKQ6RMs/DeluxeMenus-1.14.1-Release.jar",
+    "sha512": "c6f01e85ee5b96bba4e65571db133c45fbf157baec4160ecc83eb9f744cbc914e31079bb70cecd9b64fa329564b2e8c842e43c9976a365a54ccc5eb719ff8b65"
+  },
+  "essentialsx": {
+    "version": "2.22.0",
+    "slug": "essentialsx",
+    "release": "nY6VN1XH",
+    "url": "https://cdn.modrinth.com/data/hXiIvTyT/versions/nY6VN1XH/EssentialsX-2.22.0.jar",
+    "sha512": "472ecf71924801723643ca6e1f9931297de5aa0874a544f8a719e2e2f7c81af81ef7bcbd38b6e43f0260a9dae6abe42c97907e70e2430e326ff8cff12ebd61cf"
+  },
+  "luckperms": {
+    "version": "v5.5.95-bukkit",
+    "slug": "luckperms",
+    "release": "kDV5uNjT",
+    "url": "https://cdn.modrinth.com/data/Vebnzrzj/versions/kDV5uNjT/LuckPerms-Bukkit-5.5.95.jar",
+    "sha512": "4d9fab157dafa710fb3277b2b5ade1d01590e14cef17e0210acc36360aa3d5a0987d5878424c8c4f643ea1922870c63e2026180092a49cf33d6eaa0db111648f"
+  },
+  "placeholderapi": {
+    "version": "2.12.3",
+    "slug": "placeholderapi",
+    "release": "pIvQcXW8",
+    "url": "https://cdn.modrinth.com/data/lKEzGugV/versions/pIvQcXW8/PlaceholderAPI-2.12.3.jar",
+    "sha512": "f048d55b633fd816c08e2e4472bd54a75fc4d13534682e6e7745408253d2f393706efdc389d12ca2cf28d4dc035a9afdda3eed9ecde51c7e332831391d9b6479"
+  },
+  "tab-was-taken": {
+    "version": "6.3.0",
+    "slug": "tab-was-taken",
+    "release": "mhcHVbI0",
+    "url": "https://cdn.modrinth.com/data/gG7VFbG0/versions/mhcHVbI0/TAB%20v6.3.0.jar",
+    "sha512": "dd2c7a13341760c362af382fa14015118fdff51766bbc8866977a432421c95ecc07432ce4f0294eecdc0d8b5bd567473d0c3faa732b4ba272dab3d022d99504b"
+  },
+  "viabackwards": {
+    "version": "5.13.2",
+    "slug": "viabackwards",
+    "release": "dEwi3U1a",
+    "url": "https://cdn.modrinth.com/data/NpvuJQoq/versions/dEwi3U1a/ViaBackwards-5.13.2.jar",
+    "sha512": "6ac2e023ece0e9b2d4a5400fe2ca48a899a5049b5a446e2bdcc0b4e3b9d5f7167b47e546f5ca755e54dbb3ae1265ecf85f75350c5da915bd7ff38fde3749c33b"
+  },
+  "viaversion": {
+    "version": "5.13.2",
+    "slug": "viaversion",
+    "release": "kKCCUxhD",
+    "url": "https://cdn.modrinth.com/data/P1OZGk5p/versions/kKCCUxhD/ViaVersion-5.13.2.jar",
+    "sha512": "0d296ca31012ebe50d35c34a218be10291d1f670c7ae2b63a5adcb817fdb2607b0a6e3a880c6c7da3ce59e6ebfae5e8fc0649a0e5a8953046ecba3a4e1da0db2"
+  },
+  "worldedit": {
+    "version": "7.4.6",
+    "slug": "worldedit",
+    "release": "YFnqiUlL",
+    "url": "https://cdn.modrinth.com/data/1u6JkXh5/versions/YFnqiUlL/worldedit-bukkit-7.4.6.jar",
+    "sha512": "1fe3975132857093f971fed9efc601299bfa76fa7885f52a542fee41e7a0165ca9cb3cbcf5ae244474887d774d650b0db6f8f79aa80f98b245dea44f1c1b4152"
+  },
+  "worldguard": {
+    "version": "7.0.17",
+    "slug": "worldguard",
+    "release": "pI4UHLJL",
+    "url": "https://cdn.modrinth.com/data/DKY9btbd/versions/pI4UHLJL/worldguard-bukkit-7.0.17.jar",
+    "sha512": "5da539cf8618079f9e7f5a0ab578c62d31ebd88e35b39ca047a2f9115e397e0d4dd781a94ca373e93333fce3371f7eaf503cd0b6abb6363085e3f4968ea51e4b"
+  }
+}

@@ -1,5 +1,7 @@
 # Zerqon Java API / Java API Zerqon
 
+The optional [AnvilListener](ANVIL.md) extension lets a Zerqon plugin change a proposed price or cancel a purchase. The [Paper 1.21.11 preview and release probes](PLUGIN_PROBES.md) document which host APIs have been exercised.
+
 Zerqon has its own Java plugin API alongside its Rust plugin API. The server engine and world remain Rust. Java plugins run in one optional Java 25 process and communicate with the Rust core through bounded JSON requests. The same host can load an experimental subset of original Paper 26.3 plugins when the libraries in `libraries/paper/` are on its classpath. The [Paper compatibility matrix](../tools/paper-bridge/README.md) lists what is implemented.
 
 ## Build and install

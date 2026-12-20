@@ -141,15 +141,9 @@ pub async fn tick(state: &State, tick: u64) -> Result<()> {
     let (Some(world), Some(rules)) = (&state.world, &state.blocks) else {
         return Ok(());
     };
-    let players = state.players.snapshots()?;
-    if players.is_empty() {
+    let Some(area) = super::cooking::SimulationArea::for_world(world)? else {
         return Ok(());
-    }
-    let centers: Vec<_> = players
-        .into_iter()
-        .map(|p| crate::world_view::center(p.position.xyz[0], p.position.xyz[2]))
-        .collect();
-    let radius = i32::from(state.properties.view_distance);
+    };
     let chunks: Chunks = world
         .cached_chunks()?
         .into_iter()
@@ -163,10 +157,7 @@ pub async fn tick(state: &State, tick: u64) -> Result<()> {
         .execute(move || {
             let mut plans = Vec::new();
             for (&(cx, cz), chunk) in &chunks {
-                if !centers
-                    .iter()
-                    .any(|(x, z)| (cx - x).abs() <= radius && (cz - z).abs() <= radius)
-                {
+                if !area.contains(cx, cz) {
                     continue;
                 }
                 let mut rng = epoch

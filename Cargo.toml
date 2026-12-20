@@ -55,6 +55,7 @@ aes = { version = "0.9", features = ["zeroize"] }
 cfb8 = { version = "0.9", features = ["zeroize"] }
 zeroize = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "query"] }
+ipnet = "2"
 md-5 = "0.10"
 tempfile = "3"
 semver = "1"
@@ -67,6 +68,11 @@ wat = "1"
 
 [lints]
 workspace = true
+
+# The test profile inherits this setting. Enable symbols for a debugging
+# session with CARGO_PROFILE_DEV_DEBUG=2 or CARGO_PROFILE_TEST_DEBUG=2.
+[profile.dev]
+debug = 0
 
 [profile.release]
 lto = "thin"

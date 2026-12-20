@@ -9,6 +9,17 @@ spec.loader.exec_module(client)
 
 
 class ClientPreparationTests(unittest.TestCase):
+    def test_selected_version_is_used_for_offline_loopback(self):
+        for version in ("26.3", "1.21.11"):
+            metadata = {
+                "id": version, "assetIndex": {"id": "test"}, "mainClass": "client",
+                "arguments": {"jvm": [], "game": ["${version_name}", "${quickPlayMultiplayer}"]},
+                "logging": {"client": {"argument": "${path}"}},
+            }
+            command = client.command(metadata, "windows", [], Path("log"), Path("cache"),
+                                     Path("game"), "java", 25568, "Test")
+            self.assertEqual(command[-2:], [version, "127.0.0.1:25568"])
+
     def test_rules_select_host_and_last_matching_action(self):
         self.assertTrue(client.allowed([]))
         self.assertFalse(client.allowed([{"action": "allow", "os": {"name": "linux"}}]))

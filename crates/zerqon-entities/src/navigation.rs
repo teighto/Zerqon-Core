@@ -1,7 +1,122 @@
 use crate::{MobKind, WorldQuery, physics};
-use std::collections::{BTreeMap, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 type Cell = [i32; 3];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Barriers;
+    impl WorldQuery for Barriers {
+        fn block_solid(&self, x: i32, y: i32, z: i32) -> bool {
+            y < 64 || (y < 67 && (x == -8 || (x == 8 && z.abs() < 5)))
+        }
+
+        fn surface_y(&self, _: i32, _: i32) -> Option<i32> {
+            Some(64)
+        }
+    }
+
+    #[test]
+    fn pathfinder_can_descend_three_blocks_but_not_four() {
+        struct Ledge(i32);
+        impl WorldQuery for Ledge {
+            fn block_solid(&self, x: i32, y: i32, _: i32) -> bool {
+                y < self.surface_y(x, 0).unwrap()
+            }
+            fn surface_y(&self, x: i32, _: i32) -> Option<i32> {
+                Some(if x <= 0 { 64 } else { 64 - self.0 })
+            }
+        }
+        for depth in [3, 4] {
+            let goal = [4.5, 64. - f64::from(depth), 0.5];
+            let path = route(
+                &mut Search::default(),
+                &Ledge(depth),
+                MobKind::Zombie,
+                1.,
+                [0.5, 64., 0.5],
+                goal,
+            );
+            assert_eq!(path.back() == Some(&goal), depth == 3);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release timing of ground routes in synthetic terrain"]
+    fn measure_ground_routes() {
+        let start = [0.5, 64.0, 0.5];
+        for (case, goal) in [
+            ("straight", [0.5, 64., 16.5]),
+            ("detour", [16.5, 64., 0.5]),
+            ("unreachable", [-16.5, 64., 0.5]),
+        ] {
+            let mut timings = Vec::new();
+            let mut search = Search::default();
+            for _ in 0..100 {
+                let begin = std::time::Instant::now();
+                let path = route(&mut search, &Barriers, MobKind::Zombie, 1., start, goal);
+                timings.push(begin.elapsed().as_secs_f64() * 1e6);
+                assert_eq!(path.back() == Some(&goal), case != "unreachable");
+                assert!(!path.is_empty() && path.iter().all(|node| node[0] > -8.));
+            }
+            timings.sort_by(f64::total_cmp);
+            println!(
+                "path={case} p50_us={:.2} p95_us={:.2} p99_us={:.2}",
+                timings[49], timings[94], timings[98]
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Search {
+    ground: HashMap<Cell, Option<[f64; 3]>>,
+    nodes: HashMap<Cell, Node>,
+    open: BinaryHeap<Candidate>,
+    support: physics::Scratch,
+    motion: physics::Scratch,
+}
+
+struct Node {
+    position: [f64; 3],
+    parent: Option<Cell>,
+    cost: f64,
+    closed: bool,
+}
+
+struct Candidate {
+    key: Cell,
+    estimate: f64,
+    remaining: f64,
+}
+
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // BinaryHeap pops the greatest element. Prefer low f, then low h.
+        other
+            .estimate
+            .total_cmp(&self.estimate)
+            .then_with(|| other.remaining.total_cmp(&self.remaining))
+            .then_with(|| other.key.cmp(&self.key))
+    }
+}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Candidate {}
 
 pub(crate) fn standing(
     world: &impl WorldQuery,
@@ -10,11 +125,12 @@ pub(crate) fn standing(
     x: i32,
     z: i32,
     y: f64,
+    scratch: &mut physics::Scratch,
 ) -> Option<[f64; 3]> {
     if !world.loaded_at(x, z) {
         return None;
     }
-    for offset in [1.0, 0.5, 0.0, -0.5, -1.0, -1.5, -2.0] {
+    for offset in [0.0, 0.5, 1.0, -0.5, -1.0, -1.5, -2.0, -2.5] {
         let start = [f64::from(x) + 0.5, y + offset + 0.01, f64::from(z) + 0.5];
         if let Ok(movement) = physics::move_scaled_with_scratch(
             start,
@@ -23,16 +139,18 @@ pub(crate) fn standing(
             [0.0, -0.55, 0.0],
             false,
             world,
-            &mut physics::Scratch::default(),
+            scratch,
         ) && movement.on_ground
         {
-            return Some(movement.position);
+            return (!world.hazardous_ground(x, movement.position[1].floor() as i32, z))
+                .then_some(movement.position);
         }
     }
     None
 }
 
 pub(crate) fn route(
+    search: &mut Search,
     world: &impl WorldQuery,
     kind: MobKind,
     scale: f64,
@@ -52,34 +170,53 @@ pub(crate) fn route(
         let dz = (p[2] - goal[2]).abs();
         dx.max(dz) + (std::f64::consts::SQRT_2 - 1.0) * dx.min(dz) + (p[1] - goal[1]).abs() * 0.5
     };
-    let mut ground = BTreeMap::<Cell, Option<[f64; 3]>>::new();
+    // Keep allocation capacity, never terrain or routes from a previous query.
+    let Search {
+        ground,
+        nodes,
+        open,
+        support,
+        motion,
+    } = search;
+    ground.clear();
+    nodes.clear();
+    open.clear();
     let mut stand = |x: i32, z: i32, y: f64| {
         *ground
             .entry([x, (y * 2.0).round() as i32, z])
-            .or_insert_with(|| standing(world, kind, scale, x, z, y))
+            .or_insert_with(|| standing(world, kind, scale, x, z, y, support))
     };
-    let mut nodes =
-        BTreeMap::<Cell, ([f64; 3], Option<Cell>, f64)>::from([(origin, (start, None, 0.0))]);
-    let mut open = vec![origin];
-    let mut closed = std::collections::BTreeSet::new();
+    nodes.insert(
+        origin,
+        Node {
+            position: start,
+            parent: None,
+            cost: 0.,
+            closed: false,
+        },
+    );
+    open.push(Candidate {
+        key: origin,
+        estimate: distance(start),
+        remaining: distance(start),
+    });
     let mut best = origin;
-    for _ in 0..256 {
-        if open.is_empty() {
+    let mut expanded = 0;
+    while let Some(candidate) = open.pop() {
+        if expanded == 256 {
             break;
         }
-        let index = (0..open.len())
-            .min_by(|&a, &b| {
-                let (pa, _, ca) = nodes[&open[a]];
-                let (pb, _, cb) = nodes[&open[b]];
-                (ca + distance(pa)).total_cmp(&(cb + distance(pb)))
-            })
-            .unwrap_or(0);
-        let current = open.swap_remove(index);
-        if !closed.insert(current) {
+        let current = candidate.key;
+        let Some(node) = nodes.get_mut(&current) else {
+            continue;
+        };
+        if node.closed || candidate.estimate > node.cost + distance(node.position) {
             continue;
         }
-        let (position, _, cost) = nodes[&current];
-        if distance(position) < distance(nodes[&best].0) {
+        node.closed = true;
+        expanded += 1;
+        let (position, cost) = (node.position, node.cost);
+        if distance(position) < distance(nodes[&best].position) {
             best = current;
         }
         if distance(position) < 0.8 {
@@ -119,6 +256,21 @@ pub(crate) fn route(
             {
                 continue;
             }
+            let key = cell(next);
+            let step = if diagonal {
+                std::f64::consts::SQRT_2
+            } else {
+                1.0
+            };
+            let next_cost = cost
+                + step
+                + (next[1] - position[1]).abs() * 0.5
+                + f64::from(u8::from(position[1] - next[1] > 1.01)) * 2.0;
+            match nodes.get(&key) {
+                Some(old) if old.closed || old.cost <= next_cost => continue,
+                None if nodes.len() >= 1024 => continue,
+                _ => {}
+            }
             if world.water_at(x, next[1].floor() as i32, z)
                 && !world.water_at(current[0], position[1].floor() as i32, current[2])
             {
@@ -133,7 +285,7 @@ pub(crate) fn route(
                 [next[0] - position[0], 0.0, next[2] - position[2]],
                 false,
                 world,
-                &mut physics::Scratch::default(),
+                motion,
             ) else {
                 continue;
             };
@@ -142,37 +294,35 @@ pub(crate) fn route(
             {
                 continue;
             }
-            let key = cell(next);
-            let step = if diagonal {
-                std::f64::consts::SQRT_2
-            } else {
-                1.0
-            };
-            let next_cost = cost
-                + step
-                + (next[1] - position[1]).abs() * 0.5
-                + f64::from(u8::from(position[1] - next[1] > 1.01)) * 2.0;
-            if nodes.get(&key).is_some_and(|(_, _, old)| *old <= next_cost) {
-                continue;
-            }
-            if nodes.len() >= 1024 {
-                continue;
-            }
-            nodes.insert(key, (next, Some(current), next_cost));
-            open.push(key);
+            nodes.insert(
+                key,
+                Node {
+                    position: next,
+                    parent: Some(current),
+                    cost: next_cost,
+                    closed: false,
+                },
+            );
+            let remaining = distance(next);
+            open.push(Candidate {
+                key,
+                estimate: next_cost + remaining,
+                remaining,
+            });
         }
     }
     let mut result = VecDeque::new();
     let mut at = best;
-    while at != origin && result.len() < 128 {
-        let (position, parent, _) = nodes[&at];
-        result.push_front(position);
-        let Some(parent) = parent else {
+    while at != origin {
+        let node = &nodes[&at];
+        result.push_front(node.position);
+        let Some(parent) = node.parent else {
             break;
         };
         at = parent;
     }
-    smooth(world, kind, scale, start, result, &mut stand)
+    result.truncate(128);
+    smooth(world, kind, scale, start, result, &mut stand, motion)
 }
 
 fn smooth(
@@ -182,25 +332,24 @@ fn smooth(
     start: [f64; 3],
     path: VecDeque<[f64; 3]>,
     stand: &mut impl FnMut(i32, i32, f64) -> Option<[f64; 3]>,
+    motion: &mut physics::Scratch,
 ) -> VecDeque<[f64; 3]> {
     if path.len() < 2 {
         return path;
     }
-    let points: Vec<_> = path.into_iter().collect();
     let mut result = VecDeque::new();
     let mut from = start;
     let mut index = 0;
-    while index < points.len() {
+    while index < path.len() {
         let mut furthest = index;
-        for candidate in (index + 1..points.len()).take(10) {
-            if straight(world, kind, scale, from, points[candidate], stand) {
+        for candidate in (index + 1..path.len().min(index + 11)).rev() {
+            if straight(world, kind, scale, from, path[candidate], stand, motion) {
                 furthest = candidate;
-            } else {
                 break;
             }
         }
-        result.push_back(points[furthest]);
-        from = points[furthest];
+        result.push_back(path[furthest]);
+        from = path[furthest];
         index = furthest + 1;
     }
     result
@@ -213,6 +362,7 @@ fn straight(
     from: [f64; 3],
     to: [f64; 3],
     stand: &mut impl FnMut(i32, i32, f64) -> Option<[f64; 3]>,
+    motion: &mut physics::Scratch,
 ) -> bool {
     if (to[1] - from[1]).abs() > 0.01 {
         return false;
@@ -237,18 +387,10 @@ fn straight(
             }
         }
     }
-    physics::move_scaled_with_scratch(
-        from,
-        kind,
-        scale,
-        [dx, 0.0, dz],
-        false,
-        world,
-        &mut physics::Scratch::default(),
-    )
-    .is_ok_and(|movement| {
-        (movement.position[0] - to[0]).abs() + (movement.position[2] - to[2]).abs() < 0.05
-    })
+    physics::move_scaled_with_scratch(from, kind, scale, [dx, 0.0, dz], false, world, motion)
+        .is_ok_and(|movement| {
+            (movement.position[0] - to[0]).abs() + (movement.position[2] - to[2]).abs() < 0.05
+        })
 }
 
 #[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

@@ -87,6 +87,7 @@ pub struct GameData {
     pub block_bits: u8,
     pub max_block_state: u32,
     configuration: Vec<Vec<u8>>,
+    full_configuration: Option<Vec<Vec<u8>>>,
     block_flags: Vec<u8>,
     entity_types: BTreeMap<String, i32>,
     block_defaults: BTreeMap<String, u32>,
@@ -129,6 +130,13 @@ impl GameData {
     }
 
     pub fn load(path: &Path) -> Result<Self, DataError> {
+        Self::load_with_custom(path, &[])
+    }
+
+    pub fn load_with_custom(
+        path: &Path,
+        custom: &[zerqon_inventory::CustomEnchantment],
+    ) -> Result<Self, DataError> {
         let prepared: Identity = read_json(&path.join("prepared.json"))?;
         prepared.validate()?;
         let registry_data: RegistryFile = read_json(&path.join("registries-sync.json"))?;
@@ -285,7 +293,18 @@ impl GameData {
             registry_id(&registry_data.registries, "minecraft:dimension_type", name)
                 .unwrap_or(overworld_dimension)
         });
-        let configuration = configuration_packets(&registry_data.registries, &tags.registries)?;
+        let packets = |network| {
+            configuration_packets(&registry_data.registries, &tags.registries, custom, network)
+        };
+        let configuration = packets(None)?;
+        let network_file = path.join("registries-network.json");
+        let full_configuration = if network_file.try_exists()? {
+            let network: NetworkRegistryFile = read_json(&network_file)?;
+            network.identity.validate()?;
+            Some(packets(Some(&network.registries))?)
+        } else {
+            None
+        };
         let normal = normal_palette(&blocks, &registry_data.registries, flat)?;
         let (nether, end) = dimension_palettes(&blocks, &registry_data.registries, flat);
         let block_defaults = blocks
@@ -312,6 +331,7 @@ impl GameData {
             block_bits: (u32::BITS - max_block_state.leading_zeros()).max(1) as u8,
             max_block_state,
             configuration,
+            full_configuration,
             block_flags,
             entity_types,
             block_defaults,
@@ -320,6 +340,10 @@ impl GameData {
 
     pub fn configuration_packets(&self) -> &[Vec<u8>] {
         &self.configuration
+    }
+
+    pub fn full_configuration_packets(&self) -> Option<&[Vec<u8>]> {
+        self.full_configuration.as_deref()
     }
 
     pub fn is_valid_state(&self, state: u32) -> bool {
@@ -559,6 +583,14 @@ struct RegistryFile {
     identity: Identity,
     registries: Vec<Registry>,
 }
+type NetworkRegistries = BTreeMap<String, BTreeMap<String, Vec<u8>>>;
+
+#[derive(Deserialize)]
+struct NetworkRegistryFile {
+    #[serde(flatten)]
+    identity: Identity,
+    registries: NetworkRegistries,
+}
 #[derive(Deserialize)]
 struct Registry {
     name: String,
@@ -641,7 +673,12 @@ fn registry_id(registries: &[Registry], registry: &str, name: &str) -> Result<i3
 fn configuration_packets(
     registries: &[Registry],
     tag_registries: &[RegistryTags],
+    custom: &[zerqon_inventory::CustomEnchantment],
+    network: Option<&NetworkRegistries>,
 ) -> Result<Vec<Vec<u8>>, DataError> {
+    if network.is_some_and(|snapshot| snapshot.len() != registries.len()) {
+        return Err(invalid("network registry count mismatch"));
+    }
     if registries.len() > 1024 || tag_registries.len() > 1024 {
         return Err(invalid("too many registries"));
     }
@@ -655,8 +692,27 @@ fn configuration_packets(
             return Err(invalid("duplicate or oversized registry"));
         }
         let mut packet = vec![7];
+        let network_entries = match network {
+            Some(snapshot) => Some(
+                snapshot
+                    .get(&registry.name)
+                    .filter(|entries| entries.len() == registry.entries.len())
+                    .ok_or_else(|| {
+                        invalid(format!("network registry mismatch: {}", registry.name))
+                    })?,
+            ),
+            None => None,
+        };
         put_string(&registry.name, &mut packet);
-        put_varint(registry.entries.len() as i32, &mut packet);
+        let extra = if registry.name == "minecraft:enchantment" {
+            custom
+        } else {
+            &[]
+        };
+        if extra.len() > 65536 - registry.entries.len() {
+            return Err(invalid("enchantment registry exceeds entry limit"));
+        }
+        put_varint((registry.entries.len() + extra.len()) as i32, &mut packet);
         let mut entries = HashSet::new();
         for entry in &registry.entries {
             identifier(&entry.id)?;
@@ -664,12 +720,47 @@ fn configuration_packets(
                 return Err(invalid("duplicate registry entry"));
             }
             put_string(&entry.id, &mut packet);
-            packet.push(0);
+            if let Some(network_entries) = network_entries {
+                let nbt = network_entries.get(&entry.id).ok_or_else(|| {
+                    invalid(format!("missing network registry entry {}", entry.id))
+                })?;
+                if packet.len() + 1 + nbt.len() > 2_097_151 {
+                    return Err(invalid("network registry exceeds frame limit"));
+                }
+                zerqon_world::anvil::validate_network_nbt(nbt).map_err(|error| {
+                    invalid(format!("invalid registry NBT for {}: {error}", entry.id))
+                })?;
+                packet.push(1);
+                packet.extend_from_slice(nbt);
+            } else {
+                packet.push(0);
+            }
+        }
+        for entry in extra {
+            identifier(&entry.id)?;
+            if !entries.insert(&entry.id) {
+                return Err(invalid("duplicate custom enchantment"));
+            }
+            put_string(&entry.id, &mut packet);
+            packet.push(1);
+            entry
+                .write_network_nbt(&mut packet)
+                .map_err(|e| invalid(e.to_string()))?;
+            if packet.len() > 2_097_151 {
+                return Err(invalid("custom enchantments exceed registry frame limit"));
+            }
         }
         if packet.len() > 2_097_151 {
             return Err(invalid("registry packet exceeds frame limit"));
         }
         packets.push(packet);
+    }
+    if !custom.is_empty()
+        && !names
+            .iter()
+            .any(|name| name.as_str() == "minecraft:enchantment")
+    {
+        return Err(invalid("missing enchantment registry"));
     }
     let mut tags_packet = vec![14];
     put_varint(tag_registries.len() as i32, &mut tags_packet);

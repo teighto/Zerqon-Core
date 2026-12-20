@@ -1,0 +1,112 @@
+[
+  {
+    "stagger_ms": 50,
+    "server_sha256": "80E723E3B263899D92167F267F653862DA3411F1679CBAAF2B72CBE28B333F72",
+    "finished_utc": "2026-12-20T10:55:57.541598+00:00",
+    "clients": 5000,
+    "joined": 4907,
+    "loaded": 4907,
+    "failed_clients": 2,
+    "disconnects": 5,
+    "movement_packets": 0,
+    "view": 8,
+    "spawn_mobs": true,
+    "initial_mobs": 100,
+    "server_queue_errors": 10,
+    "socket_10055": 0,
+    "chunks_at_failure": [
+      289,
+      257,
+      69,
+      289,
+      289,
+      289,
+      289
+    ],
+    "clean_shutdown": true
+  },
+  {
+    "stagger_ms": 50,
+    "server_sha256": "A197464D49FEFAE45E5F52A0B30A25DD2076415E6AE1A64256A5373263376ABC",
+    "finished_utc": "2026-12-20T11:07:37.551104+00:00",
+    "clients": 5000,
+    "joined": 3529,
+    "loaded": 3529,
+    "failed_clients": 2,
+    "disconnects": 0,
+    "movement_packets": 0,
+    "view": 8,
+    "spawn_mobs": true,
+    "initial_mobs": 100,
+    "server_queue_errors": 9,
+    "socket_10055": 0,
+    "chunks_at_failure": [
+      1,
+      0
+    ],
+    "clean_shutdown": true
+  },
+  {
+    "stagger_ms": 50,
+    "server_sha256": "DE8D86667E70862666C10D88FDDDB02FD3FF327344F0D4ABC2D4588F28311F9B",
+    "finished_utc": "2026-12-20T11:14:21.896529+00:00",
+    "clients": 5000,
+    "joined": 2478,
+    "loaded": 2478,
+    "failed_clients": 1,
+    "disconnects": 0,
+    "movement_packets": 0,
+    "view": 8,
+    "spawn_mobs": true,
+    "initial_mobs": 100,
+    "server_queue_errors": 0,
+    "socket_10055": 1,
+    "chunks_at_failure": [
+      0
+    ],
+    "clean_shutdown": true
+  },
+  {
+    "stagger_ms": 50,
+    "server_sha256": "DE8D86667E70862666C10D88FDDDB02FD3FF327344F0D4ABC2D4588F28311F9B",
+    "finished_utc": "2026-12-20T11:21:10.524039+00:00",
+    "clients": 5000,
+    "joined": 4736,
+    "loaded": 4736,
+    "failed_clients": 0,
+    "disconnects": 2,
+    "movement_packets": 0,
+    "view": 8,
+    "spawn_mobs": true,
+    "initial_mobs": 100,
+    "server_queue_errors": 2,
+    "socket_10055": 0,
+    "chunks_at_failure": [
+      289,
+      289
+    ],
+    "clean_shutdown": true
+  },
+  {
+    "stagger_ms": 85,
+    "server_sha256": "DE8D86667E70862666C10D88FDDDB02FD3FF327344F0D4ABC2D4588F28311F9B",
+    "finished_utc": "2026-12-20T11:28:12.182038+00:00",
+    "clients": 5000,
+    "joined": 4624,
+    "loaded": 4624,
+    "failed_clients": 0,
+    "disconnects": 3,
+    "movement_packets": 0,
+    "view": 8,
+    "spawn_mobs": true,
+    "initial_mobs": 100,
+    "server_queue_errors": 3,
+    "socket_10055": 0,
+    "chunks_at_failure": [
+      289,
+      289,
+      289
+    ],
+    "clean_shutdown": true
+  }
+]

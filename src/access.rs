@@ -157,8 +157,14 @@ impl AccessLists {
         if self.users.get(&uuid).is_some_and(|user| user.name == name) {
             return Ok(());
         }
-        self.users
-            .retain(|_, user| !user.name.eq_ignore_ascii_case(name));
+        // Keep only displaced records for rollback. The caller holds the
+        // access lock until remember returns, including on persistence errors.
+        let mut displaced: Vec<_> = self
+            .users
+            .extract_if(.., |id, user| {
+                *id == uuid || user.name.eq_ignore_ascii_case(name)
+            })
+            .collect();
         self.users.insert(
             uuid,
             CachedUser {
@@ -173,12 +179,20 @@ impl AccessLists {
                 .values()
                 .min_by(|left, right| left.expires_on.cmp(&right.expires_on))
                 .map(|user| user.uuid);
-            match oldest {
-                Some(uuid) => self.users.remove(&uuid),
-                None => break,
+            let Some(entry) = oldest.and_then(|id| self.users.remove_entry(&id)) else {
+                break;
             };
+            if entry.0 != uuid {
+                displaced.push(entry);
+            }
         }
-        write_list(&self.directory.join("usercache.json"), self.users.values())
+        if let Err(error) = write_list(&self.directory.join("usercache.json"), self.users.values())
+        {
+            self.users.remove(&uuid);
+            self.users.extend(displaced);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn known(&self, name: &str) -> Option<(Uuid, String)> {
@@ -202,20 +216,20 @@ impl AccessLists {
         source: &str,
         reason: Option<&str>,
     ) -> Result<bool, AccessError> {
-        let fresh = !self.players.contains_key(&uuid);
-        self.players.insert(
+        let previous = persist_entry(
+            &self.directory.join("banned-players.json"),
+            &mut self.players,
             uuid,
-            PlayerBan {
+            Some(PlayerBan {
                 uuid,
                 name: name.into(),
                 created: now_text(),
                 source: source.into(),
                 expires: forever(),
                 reason: reason.map_or_else(default_reason, str::to_owned),
-            },
-        );
-        self.save_players()?;
-        Ok(fresh)
+            }),
+        )?;
+        Ok(previous.is_none())
     }
 
     pub fn pardon(&mut self, name: &str) -> Result<Option<String>, AccessError> {
@@ -227,9 +241,13 @@ impl AccessLists {
         else {
             return Ok(None);
         };
-        let removed = self.players.remove(&uuid).map(|ban| ban.name);
-        self.save_players()?;
-        Ok(removed)
+        let removed = persist_entry(
+            &self.directory.join("banned-players.json"),
+            &mut self.players,
+            uuid,
+            None,
+        )?;
+        Ok(removed.map(|ban| ban.name))
     }
 
     pub fn ban_ip(
@@ -239,42 +257,42 @@ impl AccessLists {
         reason: Option<&str>,
     ) -> Result<bool, AccessError> {
         let key = ip.to_string();
-        let fresh = !self.ips.contains_key(&key);
-        self.ips.insert(
+        let previous = persist_entry(
+            &self.directory.join("banned-ips.json"),
+            &mut self.ips,
             key.clone(),
-            IpBan {
+            Some(IpBan {
                 ip: key,
                 created: now_text(),
                 source: source.into(),
                 expires: forever(),
                 reason: reason.map_or_else(default_reason, str::to_owned),
-            },
-        );
-        self.save_ips()?;
-        Ok(fresh)
+            }),
+        )?;
+        Ok(previous.is_none())
     }
 
     pub fn pardon_ip(&mut self, ip: IpAddr) -> Result<bool, AccessError> {
-        let removed = self.ips.remove(&ip.to_string()).is_some();
-        if removed {
-            self.save_ips()?;
-        }
-        Ok(removed)
+        let removed = persist_entry(
+            &self.directory.join("banned-ips.json"),
+            &mut self.ips,
+            ip.to_string(),
+            None,
+        )?;
+        Ok(removed.is_some())
     }
 
     pub fn whitelist_add(&mut self, uuid: Uuid, name: &str) -> Result<bool, AccessError> {
-        let fresh = self
-            .whitelist
-            .insert(
+        let previous = persist_entry(
+            &self.directory.join("whitelist.json"),
+            &mut self.whitelist,
+            uuid,
+            Some(Listed {
                 uuid,
-                Listed {
-                    uuid,
-                    name: name.into(),
-                },
-            )
-            .is_none();
-        self.save_whitelist()?;
-        Ok(fresh)
+                name: name.into(),
+            }),
+        )?;
+        Ok(previous.is_none())
     }
 
     pub fn whitelist_remove(&mut self, name: &str) -> Result<Option<String>, AccessError> {
@@ -286,9 +304,13 @@ impl AccessLists {
         else {
             return Ok(None);
         };
-        let removed = self.whitelist.remove(&uuid).map(|entry| entry.name);
-        self.save_whitelist()?;
-        Ok(removed)
+        let removed = persist_entry(
+            &self.directory.join("whitelist.json"),
+            &mut self.whitelist,
+            uuid,
+            None,
+        )?;
+        Ok(removed.map(|entry| entry.name))
     }
 
     pub fn banned_players(&self) -> Vec<&PlayerBan> {
@@ -308,24 +330,31 @@ impl AccessLists {
     pub fn whitelisted(&self) -> Vec<&Listed> {
         self.whitelist.values().collect()
     }
+}
 
-    fn save_players(&self) -> Result<(), AccessError> {
-        write_list(
-            &self.directory.join("banned-players.json"),
-            self.players.values(),
-        )
+/// Serialize in the original key order without cloning the whole map.
+/// Readers must only see a change once its file has been published.
+fn persist_entry<K: Ord, V: Serialize>(
+    path: &Path,
+    entries: &mut BTreeMap<K, V>,
+    key: K,
+    next: Option<V>,
+) -> Result<Option<V>, AccessError> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    if next.is_none() && !entries.contains_key(&key) {
+        return Ok(None);
     }
-
-    fn save_ips(&self) -> Result<(), AccessError> {
-        write_list(&self.directory.join("banned-ips.json"), self.ips.values())
-    }
-
-    fn save_whitelist(&self) -> Result<(), AccessError> {
-        write_list(
-            &self.directory.join("whitelist.json"),
-            self.whitelist.values(),
-        )
-    }
+    let before = entries
+        .range::<K, _>((Unbounded, Excluded(&key)))
+        .map(|(_, v)| v);
+    let after = entries
+        .range::<K, _>((Excluded(&key), Unbounded))
+        .map(|(_, v)| v);
+    write_list(path, before.chain(next.iter()).chain(after))?;
+    Ok(match next {
+        Some(entry) => entries.insert(key, entry),
+        None => entries.remove(&key),
+    })
 }
 
 pub struct ConnectionThrottle {
@@ -380,6 +409,9 @@ fn write_list<'a, T: Serialize + 'a>(
     let entries: Vec<&T> = entries.collect();
     let mut bytes = serde_json::to_vec_pretty(&entries)?;
     bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(AccessError::TooLarge(path.display().to_string()));
+    }
     let parent = path.parent().unwrap_or(Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(&bytes)?;
@@ -533,6 +565,158 @@ mod tests {
         lists.reload().unwrap();
         assert!(lists.banned_players().is_empty() && lists.banned_ips().is_empty());
         assert!(lists.whitelisted().is_empty());
+    }
+
+    #[test]
+    fn failed_whitelist_edit_keeps_the_last_durable_membership() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut lists = AccessLists::load(directory.path(), true).unwrap();
+        let alice = Uuid::from_u128(1);
+        let bob = Uuid::from_u128(2);
+        lists.whitelist_add(alice, "Alice").unwrap();
+        let path = directory.path().join("whitelist.json");
+        let previous = directory.path().join("previous.json");
+        fs::rename(&path, &previous).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(lists.whitelist_add(bob, "Bob").is_err());
+        assert!(lists.whitelist_add(alice, "Renamed").is_err());
+        assert!(lists.whitelist_remove("Alice").is_err());
+        assert!(lists.check(alice, None, false).is_ok());
+        assert!(matches!(
+            lists.check(bob, None, false),
+            Err(Denial::NotWhitelisted)
+        ));
+        assert_eq!(lists.whitelisted().len(), 1);
+        assert_eq!(lists.whitelisted()[0].name, "Alice");
+        fs::remove_dir(&path).unwrap();
+        fs::rename(previous, path).unwrap();
+        assert!(lists.whitelist_add(bob, "Bob").unwrap());
+        lists.reload().unwrap();
+        assert!(lists.check(alice, None, false).is_ok());
+        assert!(lists.check(bob, None, false).is_ok());
+    }
+
+    #[test]
+    fn failed_player_bans_and_pardons_do_not_change_login_decisions() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut lists = AccessLists::load(directory.path(), false).unwrap();
+        let alice = Uuid::from_u128(1);
+        let bob = Uuid::from_u128(2);
+        lists.ban(alice, "Alice", "Console", Some("prior")).unwrap();
+        let path = directory.path().join("banned-players.json");
+        fs::rename(&path, directory.path().join("previous.json")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(lists.ban(alice, "Alice", "Console", Some("later")).is_err());
+        assert!(lists.ban(bob, "Bob", "Console", None).is_err());
+        assert!(lists.pardon("Alice").is_err());
+        assert!(
+            matches!(lists.check(alice, None, true), Err(Denial::Banned(reason)) if reason == "prior")
+        );
+        assert!(lists.check(bob, None, false).is_ok());
+    }
+
+    #[test]
+    fn failed_ip_bans_and_pardons_do_not_change_login_decisions() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut lists = AccessLists::load(directory.path(), false).unwrap();
+        let user = Uuid::from_u128(3);
+        let blocked = "203.0.113.1".parse().unwrap();
+        let open = "203.0.113.2".parse().unwrap();
+        lists.ban_ip(blocked, "Console", Some("prior")).unwrap();
+        let path = directory.path().join("banned-ips.json");
+        fs::rename(&path, directory.path().join("previous.json")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(lists.ban_ip(blocked, "Console", Some("later")).is_err());
+        assert!(lists.ban_ip(open, "Console", None).is_err());
+        assert!(lists.pardon_ip(blocked).is_err());
+        assert!(
+            matches!(lists.check(user, Some(blocked), false), Err(Denial::IpBanned(reason)) if reason == "prior")
+        );
+        assert!(lists.check(user, Some(open), false).is_ok());
+    }
+
+    #[test]
+    fn failed_user_cache_write_restores_displaced_profiles_and_allows_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut lists = AccessLists::load(directory.path(), false).unwrap();
+        for index in 1..=USER_CACHE_LIMIT {
+            let uuid = Uuid::from_u128(index as u128);
+            lists.users.insert(
+                uuid,
+                CachedUser {
+                    uuid,
+                    name: format!("Player{index}"),
+                    expires_on: "2000-01-01 00:00:00 +0000".into(),
+                },
+            );
+        }
+        let prior = lists.users.clone();
+        let path = directory.path().join("usercache.json");
+        fs::create_dir(&path).unwrap();
+        let newcomer = Uuid::from_u128(42_000);
+        assert!(lists.remember(newcomer, "NewPlayer").is_err());
+        assert!(lists.users == prior, "evicted cached identities changed");
+        assert!(lists.remember(Uuid::from_u128(1), "Player2").is_err());
+        assert!(lists.users == prior, "renamed cached identities changed");
+        fs::remove_dir(&path).unwrap();
+        lists.remember(newcomer, "NewPlayer").unwrap();
+        lists.reload().unwrap();
+        assert_eq!(lists.users.len(), USER_CACHE_LIMIT);
+        assert_eq!(
+            lists.known("NewPlayer"),
+            Some((newcomer, "NewPlayer".into()))
+        );
+    }
+
+    #[test]
+    fn oversized_ban_cannot_publish_an_unreadable_list() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut lists = AccessLists::load(directory.path(), false).unwrap();
+        let user = Uuid::from_u128(42);
+        lists.ban(user, "Alice", "Console", Some("prior")).unwrap();
+        let path = directory.path().join("banned-players.json");
+        let committed = fs::read(&path).unwrap();
+        let reason = "x".repeat(MAX_FILE_BYTES as usize);
+        assert!(matches!(
+            lists.ban(user, "Alice", "Console", Some(&reason)),
+            Err(AccessError::TooLarge(_))
+        ));
+        assert_eq!(fs::read(path).unwrap(), committed);
+        lists.reload().unwrap();
+        assert!(
+            matches!(lists.check(user, None, false), Err(Denial::Banned(reason)) if reason == "prior")
+        );
+    }
+
+    #[test]
+    fn access_updates_preserve_order_and_replace_an_existing_reason_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut lists = AccessLists::load(directory.path(), false).unwrap();
+        for id in [3, 1, 2] {
+            assert!(
+                lists
+                    .ban(Uuid::from_u128(id), &format!("User{id}"), "Console", None)
+                    .unwrap()
+            );
+        }
+        assert!(
+            !lists
+                .ban(Uuid::from_u128(2), "User2", "Console", Some("updated"))
+                .unwrap()
+        );
+        let path = directory.path().join("banned-players.json");
+        let bans = read_list::<PlayerBan>(&path).unwrap();
+        assert_eq!(
+            bans.iter()
+                .map(|ban| ban.uuid.as_u128())
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(bans[1].reason, "updated");
+        assert_eq!(lists.pardon("User2").unwrap().as_deref(), Some("User2"));
+        lists.reload().unwrap();
+        assert_eq!(lists.banned_players().len(), 2);
+        assert!(lists.check(Uuid::from_u128(2), None, false).is_ok());
     }
 
     #[test]

@@ -665,6 +665,15 @@ fn palette_entry(value: fastnbt::Value) -> Result<PaletteEntry, ImportError> {
 }
 
 pub(crate) fn validate_nbt(data: &[u8]) -> Result<Vec<String>, ImportError> {
+    validate_root(data, true)
+}
+
+/// Check a single unnamed network NBT value with the same bounds as world data.
+pub fn validate_network_nbt(data: &[u8]) -> Result<(), ImportError> {
+    validate_root(data, false).map(|_| ())
+}
+
+fn validate_root(data: &[u8], named: bool) -> Result<Vec<String>, ImportError> {
     if data.len() > MAX_NBT {
         return Err(invalid("NBT exceeds 8 MiB"));
     }
@@ -674,11 +683,14 @@ pub(crate) fn validate_nbt(data: &[u8]) -> Result<Vec<String>, ImportError> {
         nodes: 0,
         root_fields: Vec::new(),
     };
-    if scan.byte()? != 10 {
-        return Err(invalid("NBT root must be a compound"));
+    let tag = scan.byte()?;
+    if named {
+        if tag != 10 {
+            return Err(invalid("NBT root must be a compound"));
+        }
+        scan.string()?;
     }
-    scan.string()?;
-    scan.payload(10, 0)?;
+    scan.payload(tag, 0)?;
     if scan.position != data.len() {
         return Err(invalid("trailing NBT data"));
     }

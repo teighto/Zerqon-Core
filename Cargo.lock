@@ -2688,6 +2688,7 @@ dependencies = [
  "cfb8",
  "clap",
  "flate2",
+ "ipnet",
  "md-5",
  "reqwest",
  "semver",

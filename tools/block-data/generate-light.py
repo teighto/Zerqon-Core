@@ -21,17 +21,21 @@ def main():
         stage = Path(temporary)
         classpath = os.pathsep.join(map(str, [stage, server, *sorted((data / "libraries").rglob("*.jar"))]))
         subprocess.run([args.javac, "--release", "25", "-cp", classpath, "-d", temporary, str(Path(__file__).with_name("LightFacts.java"))], check=True)
-        subprocess.run([args.java, "-cp", classpath, "LightFacts", str(stage / "light.bin")], check=True)
+        subprocess.run([args.java, "-cp", classpath, "LightFacts", str(stage / "light.bin"), str(stage / "faces.bin")], check=True)
         result = (stage / "light.bin").read_bytes()
+        faces = (stage / "faces.bin").read_bytes()
     if len(result) != 35723:
         raise ValueError("Unexpected block state count")
-    target = ROOT / "crates/zerqon-blocks/assets/light-26.3.bin"
-    if args.check:
-        if target.read_bytes() != result:
-            raise ValueError("Embedded light data differs from the official server")
-    else:
-        target.write_bytes(result)
-    print(f"Exported light data for {len(result)} states")
+    if not faces or len(faces) != 1 + len(result) + faces[0] ** 2 or max(faces[1:1+len(result)]) >= faces[0]:
+        raise ValueError("Invalid light occlusion table")
+    for name, payload in [('light', result), ('light-faces', faces)]:
+        target = ROOT / f"crates/zerqon-blocks/assets/{name}-26.3.bin"
+        if args.check:
+            if target.read_bytes() != payload:
+                raise ValueError(f"{target.name} differs from the official server")
+        else:
+            target.write_bytes(payload)
+    print(f"Exported light data for {len(result)} states and {faces[0]} face profiles")
 
 
 if __name__ == "__main__":

@@ -42,6 +42,46 @@ pub struct PlayerStorage {
 }
 
 impl PlayerStorage {
+    /// One checkpoint transaction for a set of independently locked sessions.
+    /// A failed preflight publishes nothing. The caller then checks individual
+    /// participants so a bad record cannot prevent unrelated saves.
+    pub(crate) fn save_batch(
+        &self,
+        changes: &[(Uuid, PersistedPlayer)],
+    ) -> Result<Option<u64>, PlayerStorageError> {
+        let keys: Vec<_> = changes.iter().map(|(id, _)| PlayerKey::new(*id)).collect();
+        let reads = self.world.snapshot_domain(&[], &keys, &[])?;
+        if reads.players.len() != changes.len() {
+            return Err(PlayerStorageError::Invalid(
+                "incomplete player checkpoint read",
+            ));
+        }
+        let mut writes = Vec::with_capacity(changes.len());
+        for ((uuid, candidate), snapshot) in changes.iter().zip(&reads.players) {
+            let current = match self.decode_existing_snapshot(*uuid, snapshot) {
+                Ok(player) => player,
+                Err(error) => {
+                    tracing::warn!(%error, "Checking invalid checkpoint record individually");
+                    return Ok(None);
+                }
+            };
+            if candidate.revision == 0 || current.revision != candidate.revision {
+                return Ok(None);
+            }
+            match self.encode_write(*uuid, &candidate.record) {
+                Ok(write) => writes.push(write),
+                Err(error) => {
+                    tracing::warn!(%error,"Checking unencodable checkpoint individually");
+                    return Ok(None);
+                }
+            }
+        }
+        let receipt = self
+            .world
+            .commit_domain(Uuid::new_v4(), &reads, &[], &writes, &[])?;
+        Ok(Some(receipt.revision))
+    }
+
     pub fn new(
         world: Arc<WorldStore>,
         catalog: Arc<ItemCatalog>,

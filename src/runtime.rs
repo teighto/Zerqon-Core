@@ -35,6 +35,7 @@ use zerqon_world::{
 
 mod admin;
 mod bulk;
+mod chunk_frames;
 mod commands;
 mod cooking;
 pub(crate) mod farming;
@@ -44,6 +45,8 @@ pub use commands::console_help;
 use commands::is_builtin;
 pub(crate) mod daylight;
 mod mixed;
+mod portal_read;
+mod relight;
 #[cfg(test)]
 mod review_tests;
 #[cfg(test)]
@@ -289,6 +292,22 @@ impl State {
         body: Vec<u8>,
         can_interact: bool,
     ) -> Result<()> {
+        let anvil = if matches!(packet_id, 18 | 49) {
+            inventory
+                .prepare_anvil_change(
+                    packet_id,
+                    &body,
+                    can_interact,
+                    &self.settings.anvil,
+                    self.java.current(),
+                )
+                .await?
+        } else {
+            None
+        };
+        if packet_id == 49 && anvil.is_none() {
+            return Ok(());
+        }
         mixed::edit_item(
             self,
             uuid,
@@ -298,6 +317,7 @@ impl State {
                 id: packet_id,
                 body,
                 can_interact,
+                anvil,
             },
         )
         .await
@@ -401,6 +421,7 @@ impl State {
                         .await;
                     }
                     if block.key() == "minecraft:crafting_table"
+                        || crate::menus::anvil_block(block.key())
                         || crate::menus::container_block(block.key())
                     {
                         return mixed::edit_item(
@@ -489,24 +510,32 @@ impl State {
             zerqon_profiler::ProfileConfig::default(),
         )?;
         let gameplay = Arc::new(RwLock::new(()));
-        let data = if status_only {
-            None
-        } else {
-            let path = directory.join(&settings.data_directory);
-            Some(Arc::new(
-                startup_work(lifecycle, stop, "load game data", move || {
-                    Ok(GameData::load(&path)?)
-                })
-                .await?,
-            ))
-        };
         let items = if status_only {
             None
         } else {
             let path = directory.join(&settings.data_directory);
+            let custom = settings.anvil.custom_enchantments.clone();
             Some(Arc::new(
                 startup_work(lifecycle, stop, "load item catalog", move || {
-                    Ok(ItemCatalog::load(&path)?)
+                    let mut catalog = ItemCatalog::load(&path)?;
+                    catalog.register_custom_enchantments(&custom)?;
+                    Ok(catalog)
+                })
+                .await?,
+            ))
+        };
+        let data = if status_only {
+            None
+        } else {
+            let path = directory.join(&settings.data_directory);
+            let custom = settings.anvil.custom_enchantments.clone();
+            Some(Arc::new(
+                startup_work(lifecycle, stop, "load game data", move || {
+                    Ok(if custom.is_empty() {
+                        GameData::load(&path)?
+                    } else {
+                        GameData::load_with_custom(&path, &custom)?
+                    })
                 })
                 .await?,
             ))
@@ -880,6 +909,7 @@ impl State {
                 startup_timeout: Duration::from_secs(settings.java_startup_timeout_seconds),
                 queue_capacity: 32,
                 heap_mib: settings.java_heap_mib,
+                paper_1_21_11_preview: settings.paper_1_21_11_preview,
             })
         } else {
             None
@@ -1022,11 +1052,46 @@ impl State {
         self.players.count()
     }
 
-    pub fn report(&self) -> String {
+    pub fn tick_report(&self) -> String {
         let report = self.stats.lock().map_or_else(
             |_| "Tick metrics unavailable".into(),
             |stats| stats.report(),
         );
+        let packets = self.packet_budget.snapshot();
+        let light = self
+            .world
+            .iter()
+            .chain(self.realms.iter().map(|r| &r.world))
+            .map(|w| w.light_queue.pending_columns())
+            .sum::<Option<usize>>();
+        let waiting = light.map_or_else(|| "busy".to_owned(), |columns| columns.to_string());
+        let cached = self.world.as_ref().map_or_else(
+            || "offline".to_owned(),
+            |world| {
+                world.cache.try_lock().map_or_else(
+                    |_| "busy".to_owned(),
+                    |cache| format!("{} chunks {} bytes", cache.len(), cache.resident_bytes()),
+                )
+            },
+        );
+        let frames = self
+            .world
+            .as_ref()
+            .and_then(|w| w.frames.try_lock().ok().map(|f| f.status()))
+            .unwrap_or_else(|| "busy".into());
+        let mobs = self
+            .mobs
+            .as_ref()
+            .and_then(|m| m.active_count())
+            .map_or_else(|| "busy".to_owned(), |count| count.to_string());
+        format!(
+            "{report} | light queued {waiting} | packet bytes live/peak/limit {}/{}/{} | overworld cache {cached} | chunk frames {frames} | mobs {mobs}",
+            packets.used_bytes, packets.peak_bytes, packets.limit_bytes
+        )
+    }
+
+    pub fn report(&self) -> String {
+        let report = self.tick_report();
         let tnt = self
             .tnt
             .as_ref()
@@ -1477,7 +1542,9 @@ pub fn block_update(x: i32, y: i32, z: i32, state: u32) -> Vec<u8> {
 }
 
 pub struct PreparedChunk {
-    bytes: Vec<u8>,
+    bytes: bytes::Bytes,
+    pub(crate) framed: bool,
+    version: Option<zerqon_world::NeighborhoodVersion>,
     _output: tokio::sync::OwnedSemaphorePermit,
     _completion: PreparedChunkCompletion,
 }
@@ -1540,6 +1607,9 @@ pub struct World {
     gameplay: Arc<RwLock<()>>,
     pub(crate) store: Arc<WorldStore>,
     cache: Arc<Mutex<ChunkCache>>,
+    frames: Mutex<chunk_frames::Frames>,
+    light_queue: Arc<relight::Queue>,
+    environment_loading: AtomicBool,
     workers: ChunkWorkers,
     inflight: Arc<Semaphore>,
     packet_output: Arc<Semaphore>,
@@ -1639,6 +1709,70 @@ impl World {
             .map_err(|_| "chunk cache lock poisoned")?
             .snapshot())
     }
+    /// Sample only the columns occupied by survival players. A column might
+    /// have been evicted after delivery. Refill from the world worker without
+    /// waiting on disk in the tick or keeping a second, unbounded cache.
+    pub(crate) fn environment_view(
+        self: &Arc<Self>,
+        targets: &[crate::players::EnvironmentTarget],
+        tick: u64,
+    ) -> Result<crate::environment::Columns> {
+        self.check_available()?;
+        let mut chunks = crate::environment::Columns::new();
+        let mut missing = std::collections::BTreeSet::new();
+        {
+            let mut cache = self.cache.lock().map_err(|_| "chunk cache lock poisoned")?;
+            for player in targets
+                .iter()
+                .filter(|p| p.survival && p.dimension == self.dimension)
+            {
+                for (x, z) in crate::environment::columns(player.xyz) {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = chunks.entry((x, z))
+                        && !missing.contains(&(x, z))
+                    {
+                        if let Some(chunk) = cache.get(x, z) {
+                            slot.insert(chunk);
+                        } else {
+                            missing.insert((x, z));
+                        }
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() && !self.environment_loading.load(Ordering::Acquire) {
+            let job = self.lifecycle.register("refresh player surroundings")?;
+            if self.environment_loading.swap(true, Ordering::AcqRel) {
+                job.finish(Ok(()));
+                return Ok(chunks);
+            }
+            let world = Arc::clone(self);
+            let offset = tick as usize % missing.len();
+            let limit = missing.len().min(8);
+            let missing: Vec<_> = missing
+                .iter()
+                .copied()
+                .cycle()
+                .skip(offset)
+                .take(limit)
+                .collect();
+            tokio::spawn(async move {
+                for (x, z) in missing {
+                    if *world.shutdown.borrow() {
+                        break;
+                    }
+                    if let Err(error) = world.chunk(x, z).await
+                        && !World::missing_imported_chunk(error.as_ref())
+                    {
+                        tracing::warn!(x,z,%error,"Could not restore player surroundings");
+                    }
+                }
+                world.environment_loading.store(false, Ordering::Release);
+                job.finish(Ok(()));
+            });
+        }
+        Ok(chunks)
+    }
+
     pub async fn chunk(&self, x: i32, z: i32) -> Result<Arc<Chunk>> {
         self.check_available()?;
         let store = Arc::clone(&self.store);
@@ -1720,6 +1854,9 @@ impl World {
                 settings.chunk_cache_capacity,
                 256 * 1024 * 1024,
             )?)),
+            light_queue: Arc::default(),
+            frames: Mutex::default(),
+            environment_loading: AtomicBool::new(false),
             workers: ChunkWorkers::new(settings.world_threads, settings.work_queue_capacity)?,
             inflight: Arc::new(Semaphore::new(settings.work_queue_capacity)),
             packet_output: Arc::new(Semaphore::new(32 * 1024 * 1024)),
@@ -1737,7 +1874,7 @@ impl World {
                 tokio::time::Instant::now() + Duration::from_secs(30),
             )
             .await?;
-        Ok(prepared.bytes)
+        Ok(prepared.bytes.to_vec())
     }
 
     pub async fn prepare_packet(
@@ -1832,22 +1969,26 @@ impl World {
                                 .insert(Arc::clone(&chunk));
                             chunk
                         };
-                        let neighbors = std::array::from_fn(|row| {
-                            std::array::from_fn(|column| {
-                                let (dx, dz) = (column as i32 - 1, row as i32 - 1);
-                                if dx == 0 && dz == 0 {
-                                    return Some(Arc::clone(&chunk));
-                                }
-                                light_neighbor(&store, &cache, x + dx, z + dz, &data, generator)
-                            })
-                        });
+                        let version = cache
+                            .lock()
+                            .map_err(|_| zerqon_world::WorldError::Corrupt("cache lock poisoned"))?
+                            .neighborhood_version(&chunk);
+                        let neighbors = relight::neighborhood(x, z, |nx, nz| {
+                            if (nx, nz) == (x, z) {
+                                Ok(Some(Arc::clone(&chunk)))
+                            } else {
+                                light_neighbor(&store, &cache, nx, nz, &data, generator)
+                            }
+                        })?;
                         let light = crate::lighting::compute(&neighbors, dimension);
                         let packet = generator.encode(&chunk, &data, dimension, Some(&light));
-                        packet.map_err(|_| zerqon_world::WorldError::Corrupt("unknown block state"))
+                        packet
+                            .map(|bytes| (bytes, version))
+                            .map_err(|_| zerqon_world::WorldError::Corrupt("unknown block state"))
                     })?;
                     let result = ticket.wait();
                     drop(work_permit);
-                    let bytes = match result {
+                    let (bytes, version) = match result {
                         Ok(bytes) => bytes,
                         Err(zerqon_world::WorldError::MissingImportedChunk { .. }) => {
                             return Ok(ChunkPreparation::Missing);
@@ -1859,7 +2000,9 @@ impl World {
                     }
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>(ChunkPreparation::Ready(
                         PreparedChunk {
-                            bytes,
+                            bytes: bytes.into(),
+                            framed: false,
+                            version,
                             _output: output,
                             _completion: completion,
                         },
@@ -1890,6 +2033,8 @@ impl World {
             return Err("invalid block position or state".into());
         }
         let players = self.players.clone();
+        let light_queue = Arc::clone(&self.light_queue);
+        let dimension = self.dimension;
         let shutdown = self.shutdown.clone();
         let failed = Arc::clone(&self.failed);
         let permit = Arc::clone(&self.inflight).acquire_owned().await?;
@@ -1925,7 +2070,10 @@ impl World {
                     .unwrap_or_else(|| generate_chunk(cx, cz, &data, generator))
             };
             validate_chunk(&chunk, &data)?;
-            if chunk.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8) != Some(block)
+            let old = chunk
+                .get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)
+                .ok_or(zerqon_world::WorldError::OutOfBounds)?;
+            if old != block
                 && chunk
                     .block_entity(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)
                     .is_some()
@@ -1964,9 +2112,12 @@ impl World {
                     return Err(zerqon_world::WorldError::StorageUnavailable);
                 }
             }
+            let mut changes = relight::Changes::default();
+            changes.record(dimension, [x, y, z], old, block);
             if players
-                .broadcast(block_update(x, y, z, block).into())
+                .send_chunk_updates(&[((cx, cz), block_update(x, y, z, block).into())])
                 .is_err()
+                || light_queue.submit(changes, &players).is_err()
             {
                 fail_world(&failed, &shutdown);
                 return Err(zerqon_world::WorldError::StorageUnavailable);
@@ -2071,15 +2222,26 @@ fn light_neighbor(
     z: i32,
     data: &GameData,
     generator: Generator,
-) -> Option<Arc<Chunk>> {
-    if let Some(chunk) = cache.lock().ok()?.get(x, z) {
-        return Some(chunk);
+) -> std::result::Result<Option<Arc<Chunk>>, zerqon_world::WorldError> {
+    use zerqon_world::WorldError;
+    if let Some(chunk) = cache
+        .lock()
+        .map_err(|_| WorldError::Corrupt("cache lock poisoned"))?
+        .get(x, z)
+    {
+        return Ok(Some(chunk));
     }
-    if let Ok(Some(chunk)) = store.load(x, z) {
-        return Some(Arc::new(chunk));
+    match store.load(x, z) {
+        Ok(Some(chunk)) => {
+            validate_chunk(&chunk, data)?;
+            Ok(Some(Arc::new(chunk)))
+        }
+        Ok(None) if store.generation_policy() != GenerationPolicy::ExistingOnly => {
+            Ok(Some(Arc::new(generate_chunk(x, z, data, generator))))
+        }
+        Ok(None) | Err(WorldError::MissingImportedChunk { .. }) => Ok(None),
+        Err(error) => Err(error),
     }
-    (store.generation_policy() != GenerationPolicy::ExistingOnly)
-        .then(|| Arc::new(generate_chunk(x, z, data, generator)))
 }
 
 fn load_or_generate(

@@ -259,6 +259,10 @@ enum StoredComponent {
     ItemModel(String),
     Rarity(u8),
     EnchantmentGlint(bool),
+    Enchantments(#[serde(deserialize_with = "enchantments")] BTreeMap<String, u8>),
+    StoredEnchantments(#[serde(deserialize_with = "enchantments")] BTreeMap<String, u8>),
+    CustomData(#[serde(deserialize_with = "custom_data")] Vec<u8>),
+    Lore(#[serde(deserialize_with = "lore")] Vec<String>),
     BlockState(#[serde(deserialize_with = "properties")] BTreeMap<String, String>),
 }
 
@@ -275,6 +279,10 @@ impl From<&ComponentValue> for StoredComponent {
             ComponentValue::ItemModel(value) => Self::ItemModel(value.clone()),
             ComponentValue::Rarity(value) => Self::Rarity(*value),
             ComponentValue::EnchantmentGlint(value) => Self::EnchantmentGlint(*value),
+            ComponentValue::Enchantments(value) => Self::Enchantments(value.clone()),
+            ComponentValue::StoredEnchantments(value) => Self::StoredEnchantments(value.clone()),
+            ComponentValue::CustomData(value) => Self::CustomData(value.clone()),
+            ComponentValue::Lore(value) => Self::Lore(value.clone()),
             ComponentValue::BlockState(value) => Self::BlockState(value.clone()),
         }
     }
@@ -292,6 +300,10 @@ impl From<StoredComponent> for ComponentValue {
             StoredComponent::ItemModel(value) => Self::ItemModel(value),
             StoredComponent::Rarity(value) => Self::Rarity(value),
             StoredComponent::EnchantmentGlint(value) => Self::EnchantmentGlint(value),
+            StoredComponent::Enchantments(value) => Self::Enchantments(value),
+            StoredComponent::StoredEnchantments(value) => Self::StoredEnchantments(value),
+            StoredComponent::CustomData(value) => Self::CustomData(value),
+            StoredComponent::Lore(value) => Self::Lore(value),
             StoredComponent::BlockState(value) => Self::BlockState(value),
         }
     }
@@ -408,26 +420,48 @@ where
     deserializer.deserialize_seq(Bounded::<T, MAX>(std::marker::PhantomData))
 }
 
+fn custom_data<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+    bounded_vec::<_, _, 16384>(deserializer)
+}
+
+fn lore<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    bounded_vec::<_, _, { zerqon_inventory::MAX_LORE_LINES }>(deserializer)
+}
+
+fn enchantments<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, u8>, D::Error> {
+    bounded_map::<_, _, { zerqon_inventory::MAX_ENCHANTMENTS }>(deserializer)
+}
+
 fn properties<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, String>, D::Error> {
-    struct Properties;
-    impl<'de> Visitor<'de> for Properties {
-        type Value = BTreeMap<String, String>;
+    bounded_map::<_, _, 32>(deserializer)
+}
+
+fn bounded_map<'de, D: serde::Deserializer<'de>, V: Deserialize<'de>, const MAX: usize>(
+    deserializer: D,
+) -> Result<BTreeMap<String, V>, D::Error> {
+    struct Entries<V, const MAX: usize>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>, const MAX: usize> Visitor<'de> for Entries<V, MAX> {
+        type Value = BTreeMap<String, V>;
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("at most 32 unique block properties")
+            write!(formatter, "at most {MAX} unique component entries")
         }
         fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut properties = BTreeMap::new();
-            while let Some((key, value)) = map.next_entry::<String, String>()? {
-                if properties.len() == 32 || properties.insert(key, value).is_some() {
-                    return Err(de::Error::custom("duplicate or excessive block properties"));
+            while let Some((key, value)) = map.next_entry::<String, V>()? {
+                if properties.len() == MAX || properties.insert(key, value).is_some() {
+                    return Err(de::Error::custom(
+                        "duplicate or excessive component entries",
+                    ));
                 }
             }
             Ok(properties)
         }
     }
-    deserializer.deserialize_map(Properties)
+    deserializer.deserialize_map(Entries::<V, MAX>(std::marker::PhantomData))
 }
 
 fn read_file(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
@@ -533,6 +567,47 @@ fn write_file(writer: &mut impl Write, payload: &[u8]) -> Result<(), StoreError>
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn lore_roundtrips_with_unicode_and_rejects_too_many_lines() {
+        let catalog = ItemCatalog::from_definitions(
+            vec![ItemDef {
+                id: ItemId(1),
+                key: "minecraft:diamond_sword".into(),
+                max_stack: 1,
+                max_damage: Some(1561),
+            }],
+            vec![ComponentDef {
+                id: ComponentId(11),
+                key: "minecraft:lore".into(),
+            }],
+        )
+        .unwrap();
+        let original = ComponentValue::Lore(vec!["Клинок 💎".into(), "".into()]);
+        let patch = ValidatedPatch::new(
+            BTreeMap::from([(ComponentId(11), original)]),
+            BTreeSet::new(),
+            &catalog,
+        )
+        .unwrap();
+        let stack = Some(ItemStack::new(ItemId(1), 1, patch).unwrap());
+        let stored = encode_stack(&stack, &catalog).unwrap();
+        let json = serde_json::to_vec(&stored).unwrap();
+        let decoded = decode_stack(serde_json::from_slice(&json).unwrap(), &catalog).unwrap();
+        assert_eq!(decoded, stack);
+        let large = serde_json::json!({"type": "lore", "value": vec!["x";257]});
+        assert!(serde_json::from_value::<StoredComponent>(large).is_err());
+    }
+
+    #[test]
+    fn stored_enchantments_reject_duplicate_keys_and_large_data() {
+        for kind in ["enchantments", "stored_enchantments"] {
+            let json = format!(r#"{{"type":"{kind}","value":{{"test:a":1,"test:a":2}}}}"#);
+            assert!(serde_json::from_str::<StoredComponent>(&json).is_err());
+        }
+        let large = serde_json::json!({"type": "custom_data", "value": vec![0;16385]});
+        assert!(serde_json::from_value::<StoredComponent>(large).is_err());
+    }
 
     fn directory_link(target: &Path, path: &Path) {
         #[cfg(windows)]
