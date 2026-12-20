@@ -219,6 +219,7 @@ struct Client {
     abilities: Option<Abilities>,
     tab: BTreeMap<Uuid, TabEntry>,
     block_updates: BTreeMap<[i32; 3], i32>,
+    picked_up: BTreeMap<i32, i32>,
     health: Option<f32>,
     food: Option<(i32, f32)>,
     dimension: String,
@@ -392,6 +393,7 @@ impl Client {
             tab: BTreeMap::new(),
             others_worn: BTreeMap::new(),
             block_updates: BTreeMap::new(),
+            picked_up: BTreeMap::new(),
             health: None,
             food: None,
             dimension: String::new(),
@@ -438,6 +440,15 @@ impl Client {
     async fn inspect(&mut self, id: i32, body: &[u8]) {
         let mut view = body;
         match id {
+            // A pickup can arrive while a different operation is reading
+            // packets, including the chat reply used as a movement barrier.
+            127 => {
+                let item = get_varint(&mut view).unwrap();
+                let collector = get_varint(&mut view).unwrap();
+                let count = get_varint(&mut view).unwrap();
+                assert!(item > 0 && collector > 0 && count > 0 && view.is_empty());
+                *self.picked_up.entry(collector).or_default() += count;
+            }
             115 => {
                 let game = i64::from_be_bytes(take(&mut view, 8).unwrap().try_into().unwrap());
                 assert!(game >= 0);
@@ -2515,6 +2526,29 @@ mod anvil {
 #[tokio::test]
 #[ignore = "requires prepared official Minecraft26.3 data"]
 async fn normal_world_building_interaction_and_real_item_pickup_persist() {
+    async fn confirm_pickup(client: &mut Client, item: i32, previous: i32, amount: i32) {
+        let expected = BTreeMap::from([(client.entity, amount)]);
+        let result = timeout(Duration::from_secs(12), async {
+            while client.picked_up != expected
+                || real_count(&client.snapshot, item) != previous + amount
+            {
+                for (&recipient, &count) in &client.picked_up {
+                    assert_eq!(recipient, client.entity, "wrong player collected the drop");
+                    assert!(count <= amount, "duplicate pickup notification");
+                }
+                let (id, body) = client.read().await;
+                client.inspect(id, &body).await;
+            }
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "pickup timed out: expected {expected:?}, received {:?}, inventory {}",
+            client.picked_up,
+            real_count(&client.snapshot, item)
+        );
+    }
+
     async fn console(server: &mut Server, command: &str, expected: &str) {
         server.confirmed(command, expected).await;
     }
@@ -2576,8 +2610,8 @@ async fn normal_world_building_interaction_and_real_item_pickup_persist() {
         let stack=|key:&str,count|item_stack(items.item_id(key).unwrap().0 as i32,count);
         let mut server=Server::start_in_mode(directory.path(),"creative");let mut client=Client::join(&server.address,"Builder").await;
         let [x,y,z]=client.position.map(|value|value.floor() as i32);
-        console(&mut server,&format!("fill {} {} {} {} {} {} air",x-3,y,z-3,x+6,y+5,z+6),"Successfully filled").await;
-        console(&mut server,&format!("fill {} {} {} {} {} {} stone",x-3,y-1,z-3,x+6,y-1,z+6),"Successfully filled").await;
+        console(&mut server,&format!("fill {} {} {} {} {} {} air",x-3,y,z-3,x+6,y+5,z+9),"Successfully filled").await;
+        console(&mut server,&format!("fill {} {} {} {} {} {} stone",x-3,y-1,z-3,x+6,y-1,z+9),"Successfully filled").await;
         console(&mut server,&format!("setblock {} {} {} {}",x+3,y,z,block_id("minecraft:water")),"Block set at").await;
         console(&mut server,&format!("setblock {} {} {} {}",x+1,y,z,block_id("minecraft:chest")),"Block set at").await;
         client.creative_stack(36,stack("minecraft:stone",1)).await;
@@ -2600,7 +2634,7 @@ async fn normal_world_building_interaction_and_real_item_pickup_persist() {
         drop(client);server.stop().await;drop(server);
 
         let mut server=Server::start_in_mode(directory.path(),"survival");let mut dropper=Client::join(&server.address,"Dropper").await;let dropper_uuid=dropper.uuid;
-        server.command("give Dropper cobblestone 3");dropper.sync().await;
+        server.confirmed("give Dropper cobblestone 3", "Gave 3 cobblestone to Dropper").await;dropper.sync().await;
         for action in [5,4] {dropper.action(action).await;}
         assert!(dropper.snapshot.slots[36].is_none());
         drop(dropper);server.stop().await;drop(server);
@@ -2608,15 +2642,12 @@ async fn normal_world_building_interaction_and_real_item_pickup_persist() {
         let total:i64=drops.iter().map(|drop|{let record:serde_json::Value=serde_json::from_slice(drop.data().unwrap()).unwrap();assert_eq!(record["thrower"],dropper_uuid.to_string());assert!(record["owner"].is_null());record["stack"]["count"].as_i64().unwrap()}).sum();assert_eq!(total,3);
 
         let mut server=Server::start_in_mode(directory.path(),"survival");let mut full=Client::join(&server.address,"Full2").await;let mut collector=Client::join(&server.address,"Collector").await;let full_uuid=full.uuid;assert!(full_uuid<collector.uuid);
-        server.command("give Full2 cobblestone 2304");full.sync().await;
-        move_to(&mut full,[f64::from(x)+0.5,f64::from(y),f64::from(z)+4.0]).await;
-        move_to(&mut collector,[f64::from(x)+0.5,f64::from(y),f64::from(z)+4.0]).await;
+        server.confirmed("give Full2 cobblestone 2304", "Gave 2304 cobblestone to Full2").await;full.sync().await;
+        let drop_origin = [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 4.0];
+        move_to(&mut full, drop_origin).await;
+        move_to(&mut collector, drop_origin).await;
         let cobble=items.item_id("minecraft:cobblestone").unwrap().0 as i32;
-        let mut taken=0;
-        loop {let (id,body)=collector.read().await;collector.inspect(id,&body).await;
-            if id==127 {let mut data=body.as_slice();get_varint(&mut data).unwrap();assert_eq!(get_varint(&mut data).unwrap(),collector.entity);taken+=get_varint(&mut data).unwrap();}
-            if real_count(&collector.snapshot,cobble)==3&&taken==3{break;}
-        }
+        confirm_pickup(&mut collector,cobble,0,3).await;
         assert_eq!(real_count(&full.snapshot,cobble),2304);
         let dirt=[x+1,y,z+4];console(&mut server,&format!("setblock {} {} {} {}",dirt[0],dirt[1],dirt[2],block_id("minecraft:dirt")),"Block set at").await;
         collector.send(41,&destroy_body(0,dirt,608)).await;ack(&mut collector,608).await;tokio::time::sleep(Duration::from_millis(850)).await;
@@ -2637,17 +2668,20 @@ async fn normal_world_building_interaction_and_real_item_pickup_persist() {
         let snapshot=full.ordered_snapshot().await;
         let carried=full.crafting_click(36,0,0,snapshot.state,false).await;
         assert_eq!(carried.cursor.as_ref().unwrap().count,64);
-        server.command("give Full2 cobblestone 64");full.sync().await;
+        server.confirmed("give Full2 cobblestone 64", "Gave 64 cobblestone to Full2").await;full.sync().await;
         assert_eq!(real_count(&full.snapshot,cobble),2368);
         drop(full);server.player_left("Full2").await;
         drop(collector);server.stop().await;drop(server);
         let saved_full=saved_inventory_in_mode(directory.path(),full_uuid,"survival");assert_eq!(saved_count(&saved_full,"minecraft:cobblestone"),2304);assert!(saved_full.inventory["cursor"].is_null());
         let overflow=live_drops(directory.path());assert_eq!(overflow.len(),1,"disconnect overflow duplicated or lost a stack");
         let record:serde_json::Value=serde_json::from_slice(overflow[0].data().unwrap()).unwrap();assert_eq!(record["stack"]["count"],64);
-        let p=record["position_bits"].as_array().unwrap();let pickup=[f64::from_bits(p[0].as_u64().unwrap()),f64::from(y),f64::from_bits(p[2].as_u64().unwrap())+3.5];
+        // Full2 throws from z+4. The saved position may already include
+        // several physics ticks of that throw by the time stop completes.
+        let mut pickup = drop_origin;
+        pickup[2] += 3.5;
         let mut server=Server::start_in_mode(directory.path(),"survival");let mut collector=Client::join(&server.address,"Collector").await;
         move_to(&mut collector,pickup).await;
-        loop {let (id,body)=collector.read().await;collector.inspect(id,&body).await;if real_count(&collector.snapshot,cobble)==67{break;}}
+        confirm_pickup(&mut collector,cobble,3,64).await;
         drop(collector);server.stop().await;drop(server);
         assert!(live_drops(directory.path()).is_empty(),"picked overflow returned after stop");
         let world=WorldStore::open(directory.path().join("worlds/world")).unwrap();assert_eq!(world.load(dirt[0].div_euclid(16),dirt[2].div_euclid(16)).unwrap().unwrap().get_block(dirt[0].rem_euclid(16) as u8,y,dirt[2].rem_euclid(16) as u8),Some(block_id("minecraft:dirt") as u32));
