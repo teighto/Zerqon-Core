@@ -156,7 +156,97 @@ struct Player {
     sprinting: bool,
     hunger: crate::hunger::Hunger,
     use_flags: u8,
+    last_attack: Option<std::time::Instant>,
+    armor: ArmorStats,
+    armor_wear: u32,
+    air: i32,
+    air_shown: i32,
+    fire_ticks: i32,
+    flags_shown: u8,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Surroundings {
+    pub eyes_in_water: bool,
+    pub in_water: bool,
+    pub in_lava: bool,
+    pub fire: u8,
+    pub cactus: bool,
+    pub hot_floor: bool,
+    pub in_wall: bool,
+    pub below_world: bool,
+}
+
+const MAX_AIR: i32 = 300;
+
+fn air_packet(id: i32, air: i32) -> Bytes {
+    let mut packet = vec![101];
+    zerqon_protocol::codec::put_varint(id, &mut packet);
+    packet.extend_from_slice(&[1, 1]);
+    zerqon_protocol::codec::put_varint(air, &mut packet);
+    packet.push(255);
+    packet.into()
+}
+
+fn shared_flags(player: &Player) -> u8 {
+    u8::from(player.fire_ticks > 0)
+        | if player.sneaking { 0x02 } else { 0 }
+        | if player.sprinting { 0x08 } else { 0 }
+}
+
+fn flags_packets(player: &Player) -> Vec<Bytes> {
+    let mut flags = vec![101];
+    zerqon_protocol::codec::put_varint(player.id, &mut flags);
+    flags.extend_from_slice(&[0, 0, shared_flags(player), 255]);
+    let mut pose = vec![101];
+    zerqon_protocol::codec::put_varint(player.id, &mut pose);
+    pose.extend_from_slice(&[6, 21, if player.sneaking { 5 } else { 0 }, 255]);
+    vec![flags.into(), pose.into()]
+}
+
+fn environment_death(kind: &str, name: &str) -> String {
+    match kind {
+        "drown" => format!("{name} drowned"),
+        "lava" => format!("{name} tried to swim in lava"),
+        "in_fire" => format!("{name} went up in flames"),
+        "on_fire" => format!("{name} burned to death"),
+        "cactus" => format!("{name} was pricked to death"),
+        "hot_floor" => format!("{name} discovered the floor was lava"),
+        "in_wall" => format!("{name} suffocated in a wall"),
+        _ => format!("{name} fell out of the world"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ArmorStats {
+    pub defense: f32,
+    pub toughness: f32,
+    pub knockback_resistance: f32,
+    pub worn: bool,
+}
+
+impl ArmorStats {
+    pub fn absorb(self, amount: f32) -> f32 {
+        let defense = self.defense.clamp(0.0, 30.0);
+        if defense <= 0.0 {
+            return amount;
+        }
+        let toughness = self.toughness.clamp(0.0, 20.0);
+        let protection = (defense - amount / (2.0 + toughness / 4.0)).clamp(defense * 0.2, 20.0);
+        amount * (1.0 - protection / 25.0)
+    }
+    pub fn knockback(self) -> f64 {
+        f64::from(1.0 - self.knockback_resistance.clamp(0.0, 1.0))
+    }
+}
+
+fn wear_armor(player: &mut Player, amount: f32) -> f32 {
+    if player.armor.worn {
+        let wear = ((amount / 4.0).floor() as u32).max(1);
+        player.armor_wear = player.armor_wear.saturating_add(wear).min(4096);
+    }
+    player.armor.absorb(amount)
+}
+
 #[derive(Clone)]
 struct ReplicatedPlayer {
     dimension: Dimension,
@@ -356,6 +446,127 @@ impl Players {
         }
         Ok(())
     }
+    pub fn environment_tick(
+        &self,
+        samples: &[(Uuid, i32, Surroundings)],
+    ) -> Result<(), PlayerError> {
+        let now = std::time::Instant::now();
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let mut seen = Vec::new();
+        let mut deaths = Vec::new();
+        for &(uuid, id, around) in samples {
+            let Some(player) = inner
+                .get_mut(&uuid)
+                .filter(|p| p.id == id && p.active && p.health > 0.0)
+            else {
+                continue;
+            };
+            let survival = player.game_mode == GameMode::Survival;
+            let mut hurts: Vec<(f32, &str, bool)> = Vec::new();
+            if around.below_world {
+                hurts.push((4.0, "out_of_world", false));
+            }
+            if survival {
+                if around.eyes_in_water {
+                    player.air -= 1;
+                    if player.air <= -20 {
+                        player.air = 0;
+                        hurts.push((2.0, "drown", false));
+                    }
+                } else {
+                    player.air = (player.air + 4).min(MAX_AIR);
+                }
+                if around.in_water {
+                    player.fire_ticks = 0;
+                }
+                if around.in_lava {
+                    player.fire_ticks = player.fire_ticks.max(300);
+                    hurts.push((4.0, "lava", true));
+                }
+                if around.fire > 0 && !around.in_water {
+                    player.fire_ticks = player.fire_ticks.max(160);
+                    hurts.push((f32::from(around.fire), "in_fire", true));
+                }
+                if player.fire_ticks > 0 {
+                    if player.fire_ticks % 20 == 0 {
+                        hurts.push((1.0, "on_fire", false));
+                    }
+                    player.fire_ticks -= 1;
+                }
+                if around.cactus {
+                    hurts.push((1.0, "cactus", true));
+                }
+                if around.hot_floor && player.position.on_ground && !player.sneaking {
+                    hurts.push((1.0, "hot_floor", true));
+                }
+                if around.in_wall {
+                    hurts.push((1.0, "in_wall", false));
+                }
+            } else {
+                player.air = MAX_AIR;
+                player.fire_ticks = 0;
+            }
+            let mut own: Vec<Bytes> = Vec::new();
+            let mut others: Vec<Bytes> = Vec::new();
+            if player.air != player.air_shown {
+                player.air_shown = player.air;
+                own.push(air_packet(player.id, player.air));
+            }
+            if shared_flags(player) != player.flags_shown {
+                player.flags_shown = shared_flags(player);
+                let flags = flags_packets(player);
+                own.push(flags[0].clone());
+                others.extend(flags);
+            }
+            if let Some(&(amount, kind, armored)) = hurts.first()
+                && now >= player.invulnerable_until
+            {
+                let amount = if armored {
+                    wear_armor(player, amount)
+                } else {
+                    amount
+                };
+                player.health = (player.health - amount).max(0.0);
+                player.invulnerable_until = now + std::time::Duration::from_millis(500);
+                player.hunger.exhaust(0.1);
+                let hurt = Bytes::from(entity_packets::hurt(
+                    player.id,
+                    &format!("minecraft:{kind}"),
+                    None,
+                ));
+                own.push(player.health_packet());
+                own.push(hurt.clone());
+                others.push(entity_packets::mob_health(player.id, player.health).into());
+                others.push(hurt);
+                if player.health == 0.0 {
+                    let message = environment_death(kind, &player.identity.name);
+                    own.push(crate::blast_packets::combat_kill(player.id, &message).into());
+                    deaths.push(message);
+                }
+            }
+            if !own.is_empty() {
+                enqueue(player, own);
+            }
+            if !others.is_empty() {
+                seen.push((player.id, player.position, PacketBatch::from(others)));
+            }
+        }
+        for (id, position, batch) in seen {
+            for observer in inner
+                .values()
+                .filter(|p| p.id != id && p.active && self.visible(p.position, position))
+            {
+                enqueue(observer, batch.clone());
+            }
+        }
+        drop(inner);
+        for message in deaths {
+            tracing::info!("[Chat] {message}");
+            self.broadcast(crate::packets::system_chat(&message).into())?;
+        }
+        Ok(())
+    }
+
     pub fn exhaust(&self, uuid: Uuid, id: i32, amount: f32) -> Result<(), PlayerError> {
         let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         if let Some(player) = inner.get_mut(&uuid).filter(|p| {
@@ -424,6 +635,146 @@ impl Players {
             .collect())
     }
 
+    /// Resolves a melee hit on another player; returns false when `target` is not a player.
+    pub(crate) fn attack_player(
+        &self,
+        attacker: (Uuid, i32),
+        target: i32,
+        weapon: (f32, f32),
+        pvp: bool,
+    ) -> Result<Option<bool>, PlayerError> {
+        let now = std::time::Instant::now();
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let Some(victim_uuid) = inner
+            .iter()
+            .find(|(_, player)| player.id == target && player.active)
+            .map(|(uuid, _)| *uuid)
+        else {
+            return Ok(None);
+        };
+        let Some(source) = inner
+            .get_mut(&attacker.0)
+            .filter(|player| player.id == attacker.1 && player.active && player.health > 0.0)
+        else {
+            return Ok(Some(false));
+        };
+        let ticks = source
+            .last_attack
+            .map_or(1200.0, |last| (now - last).as_secs_f32() * 20.0);
+        source.last_attack = Some(now);
+        let (dimension, origin, sprinting, name) = (
+            source.dimension,
+            source.position,
+            source.sprinting,
+            source.identity.name.clone(),
+        );
+        let Some(victim) = inner.get_mut(&victim_uuid).filter(|victim| {
+            pvp && victim_uuid != attacker.0
+                && victim.dimension == dimension
+                && victim.health > 0.0
+                && victim.game_mode == GameMode::Survival
+                && now >= victim.invulnerable_until
+        }) else {
+            return Ok(Some(false));
+        };
+        let eye = [origin.xyz[0], origin.xyz[1] + 1.62, origin.xyz[2]];
+        let nearest = [
+            eye[0].clamp(victim.position.xyz[0] - 0.3, victim.position.xyz[0] + 0.3),
+            eye[1].clamp(victim.position.xyz[1], victim.position.xyz[1] + 1.8),
+            eye[2].clamp(victim.position.xyz[2] - 0.3, victim.position.xyz[2] + 0.3),
+        ];
+        if (0..3)
+            .map(|axis| (eye[axis] - nearest[axis]).powi(2))
+            .sum::<f64>()
+            > 36.0
+        {
+            return Ok(Some(false));
+        }
+        let (base, speed) = weapon;
+        let strength = ((ticks + 0.5) / (20.0 / speed)).clamp(0.0, 1.0);
+        let critical = strength > 0.9 && !origin.on_ground && !sprinting;
+        let mut amount = base * (0.2 + strength * strength * 0.8);
+        if critical {
+            amount *= 1.5;
+        }
+        let knockback = if sprinting && strength > 0.9 {
+            0.9
+        } else {
+            0.4
+        } * victim.armor.knockback();
+        let yaw = f64::from(origin.yaw).to_radians();
+        let impulse = [
+            -yaw.sin() * knockback,
+            if victim.position.on_ground { 0.4 } else { 0.1 },
+            yaw.cos() * knockback,
+        ];
+        let amount = wear_armor(victim, amount);
+        victim.health = (victim.health - amount).max(0.0);
+        victim.hunger.exhaust(0.1);
+        victim.invulnerable_until = now + std::time::Duration::from_millis(500);
+        let death =
+            (victim.health == 0.0).then(|| format!("{} was slain by {name}", victim.identity.name));
+        let mut packets: Vec<Bytes> = vec![
+            victim.health_packet(),
+            entity_packets::hurt(target, "minecraft:player_attack", Some(attacker.1)).into(),
+            entity_packets::entity_motion(target, impulse)
+                .map_err(|_| PlayerError::Invalid)?
+                .into(),
+        ];
+        if let Some(message) = &death {
+            packets.push(crate::blast_packets::combat_kill(target, message).into());
+        }
+        enqueue(victim, packets);
+        let (position, health) = (victim.position, victim.health);
+        if let Some(source) = inner.get_mut(&attacker.0) {
+            source.hunger.exhaust(0.1);
+        }
+        let sound = if critical {
+            "minecraft:entity.player.attack.crit"
+        } else if sprinting && strength > 0.9 {
+            "minecraft:entity.player.attack.knockback"
+        } else if strength > 0.9 {
+            "minecraft:entity.player.attack.strong"
+        } else {
+            "minecraft:entity.player.attack.weak"
+        };
+        let mut shared: Vec<Bytes> = vec![
+            Bytes::from(entity_packets::mob_health(target, health)),
+            entity_packets::hurt(target, "minecraft:player_attack", Some(attacker.1)).into(),
+        ];
+        if let Some(packet) = entity_packets::sound_entity(
+            sound,
+            7,
+            attacker.1,
+            1.0,
+            1.0,
+            Uuid::new_v4().as_u128() as i64,
+        ) {
+            shared.push(packet.into());
+        }
+        if critical {
+            let mut packet = vec![2];
+            zerqon_protocol::codec::put_varint(target, &mut packet);
+            packet.push(4);
+            shared.push(packet.into());
+        }
+        for observer in inner.values().filter(|player| {
+            player.active
+                && player.id != target
+                && player.dimension == dimension
+                && self.visible(player.position, position)
+        }) {
+            enqueue(observer, shared.clone());
+        }
+        self.tracking_dirty.store(true, Ordering::Relaxed);
+        drop(inner);
+        if let Some(message) = death {
+            tracing::info!("[Chat] {message}");
+            self.broadcast(crate::packets::system_chat(&message).into())?;
+        }
+        Ok(Some(true))
+    }
+
     pub(crate) fn mob_attack(
         &self,
         id: i32,
@@ -457,7 +808,9 @@ impl Players {
         let dx = player.position.xyz[0] - origin[0];
         let dz = player.position.xyz[2] - origin[2];
         let length = dx.hypot(dz).max(0.01);
-        let impulse = [dx / length * 0.4, 0.35, dz / length * 0.4];
+        let push = 0.4 * player.armor.knockback();
+        let impulse = [dx / length * push, 0.35, dz / length * push];
+        let damage = wear_armor(player, damage);
         player.health = (player.health - damage).max(0.0);
         player.hunger.exhaust(0.1);
         player.invulnerable_until =
@@ -531,6 +884,7 @@ impl Players {
         uuid: Uuid,
         amount: f32,
         death_message: &str,
+        kind: &str,
         force: bool,
     ) -> Result<bool, PlayerError> {
         if !amount.is_finite() || amount <= 0.0 {
@@ -555,7 +909,7 @@ impl Players {
         let dead = player.health == 0.0;
         let mut packets: Vec<Bytes> = vec![
             player.health_packet(),
-            entity_packets::hurt(id, "minecraft:generic", None).into(),
+            entity_packets::hurt(id, kind, None).into(),
         ];
         if dead {
             packets.push(crate::blast_packets::combat_kill(id, death_message).into());
@@ -570,7 +924,7 @@ impl Players {
                 observer,
                 vec![
                     Bytes::from(entity_packets::mob_health(id, health)),
-                    entity_packets::hurt(id, "minecraft:generic", None).into(),
+                    entity_packets::hurt(id, kind, None).into(),
                 ],
             );
         }
@@ -614,6 +968,7 @@ impl Players {
     ) -> Result<(), PlayerError> {
         let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         let mut notifications = Vec::new();
+        let mut deaths = Vec::new();
         for &(uuid, id) in targets {
             let Some(player) = inner.get_mut(&uuid).filter(|player| {
                 player.id == id
@@ -632,7 +987,8 @@ impl Players {
             ) else {
                 continue;
             };
-            player.health = (player.health - effect.damage).max(0.0);
+            let damage = wear_armor(player, effect.damage);
+            player.health = (player.health - damage).max(0.0);
             player.hunger.exhaust(0.1);
             let mut packets: Vec<Bytes> = vec![
                 player.health_packet(),
@@ -643,6 +999,7 @@ impl Players {
             ];
             if player.health == 0.0 {
                 packets.push(crate::blast_packets::death(player.id).into());
+                deaths.push(format!("{} blew up", player.identity.name));
             }
             enqueue(player, packets);
             notifications.push((player.id, player.position, player.health, effect.impulse));
@@ -661,7 +1018,29 @@ impl Players {
                 enqueue(observer, packets.clone());
             }
         }
+        drop(inner);
+        for message in deaths {
+            tracing::info!("[Chat] {message}");
+            self.broadcast(crate::packets::system_chat(&message).into())?;
+        }
         Ok(())
+    }
+
+    pub fn set_armor(&self, uuid: Uuid, id: i32, armor: ArmorStats) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        if let Some(player) = inner.get_mut(&uuid).filter(|player| player.id == id) {
+            player.armor = armor;
+        }
+        Ok(())
+    }
+
+    pub fn take_armor_wear(&self) -> Result<Vec<(Uuid, i32, u32)>, PlayerError> {
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner
+            .iter_mut()
+            .filter(|(_, player)| player.armor_wear > 0)
+            .map(|(uuid, player)| (*uuid, player.id, std::mem::take(&mut player.armor_wear)))
+            .collect())
     }
 
     pub fn set_equipment(&self, uuid: Uuid, id: i32, packet: Bytes) -> Result<(), PlayerError> {
@@ -983,6 +1362,13 @@ impl Players {
                 hunger: Default::default(),
                 sprinting: false,
                 use_flags: 0,
+                last_attack: None,
+                armor: ArmorStats::default(),
+                armor_wear: 0,
+                air: MAX_AIR,
+                air_shown: MAX_AIR,
+                fire_ticks: 0,
+                flags_shown: 0,
                 invulnerable_until: std::time::Instant::now(),
                 spawn_revision: 0,
                 sneaking: false,
@@ -1125,6 +1511,16 @@ impl PlayerHandle {
             .ok_or(PlayerError::Unavailable)?;
         player.sneaking = flags & 32 != 0;
         player.sprinting = flags & 64 != 0;
+        if shared_flags(player) != player.flags_shown {
+            player.flags_shown = shared_flags(player);
+            let batch = PacketBatch::from(flags_packets(player));
+            let position = player.position;
+            for observer in inner.values().filter(|p| {
+                p.id != self.id && p.active && self.players.visible(p.position, position)
+            }) {
+                enqueue(observer, batch.clone());
+            }
+        }
         Ok(())
     }
     pub fn health(&self) -> Result<f32, PlayerError> {
@@ -1162,6 +1558,10 @@ impl PlayerHandle {
         player.hunger = Default::default();
         player.sprinting = false;
         player.use_flags = 0;
+        player.air = MAX_AIR;
+        player.air_shown = MAX_AIR;
+        player.fire_ticks = 0;
+        player.flags_shown = 0;
         player.position = position;
         player.invulnerable_until = std::time::Instant::now() + std::time::Duration::from_secs(3);
         self.players.tracking_dirty.store(true, Ordering::Relaxed);

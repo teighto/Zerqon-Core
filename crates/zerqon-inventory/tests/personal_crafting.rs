@@ -1129,3 +1129,101 @@ fn assert_original_snapshot(
         );
     }
 }
+
+fn armor_catalog() -> ItemCatalog {
+    let mut catalog = ItemCatalog::from_definitions(
+        ["air", "stone", "iron_chestplate", "iron_boots"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| ItemDef {
+                id: ItemId(index as u32),
+                key: format!("minecraft:{name}"),
+                max_stack: if *name == "stone" { 64 } else { 1 },
+                max_damage: (*name != "stone" && *name != "air").then_some(200),
+            })
+            .collect(),
+        vec![ComponentDef {
+            id: ComponentId(0),
+            key: "minecraft:custom_name".into(),
+        }],
+    )
+    .unwrap();
+    for (name, slot, defense) in [
+        ("iron_chestplate", EquipSlot::Chest, 6.0),
+        ("iron_boots", EquipSlot::Feet, 2.0),
+    ] {
+        catalog.set_armor(
+            catalog.item_id(&format!("minecraft:{name}")).unwrap(),
+            ArmorDef {
+                slot,
+                defense,
+                toughness: 0.0,
+                knockback_resistance: 0.0,
+                wears: true,
+                swappable: true,
+                equip_sound: None,
+            },
+        );
+    }
+    catalog
+}
+
+#[test]
+fn armor_slots_accept_only_matching_pieces_and_shift_click_equips() {
+    let catalog = armor_catalog();
+    let recipes = CraftingRecipes::from_json(&catalog, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+    let remainders = CraftingRemainders::from_definitions(&catalog, BTreeMap::new()).unwrap();
+    let mut inventory = PlayerInventory::new();
+    inventory
+        .set_slot(&catalog, 9, stack(&catalog, "iron_chestplate", 1))
+        .unwrap();
+    inventory
+        .set_slot(&catalog, 10, stack(&catalog, "iron_boots", 1))
+        .unwrap();
+    inventory
+        .set_slot(&catalog, 36, stack(&catalog, "stone", 5))
+        .unwrap();
+    let act = |inventory: &mut PlayerInventory, mode, slot, button| {
+        inventory
+            .click_with_crafting(
+                &catalog,
+                &click(mode, slot, button),
+                policy(true),
+                &recipes,
+                &remainders,
+            )
+            .unwrap();
+    };
+    act(&mut inventory, ClickMode::Pickup, 9, 0);
+    act(&mut inventory, ClickMode::Pickup, 5, 0);
+    assert!(
+        inventory.slots()[5].is_none(),
+        "chestplate went on the head"
+    );
+    act(&mut inventory, ClickMode::Pickup, 6, 0);
+    assert_eq!(inventory.slots()[6], stack(&catalog, "iron_chestplate", 1));
+    assert!(inventory.cursor().is_none());
+    act(&mut inventory, ClickMode::Swap, 6, 0);
+    assert_eq!(
+        inventory.slots()[6],
+        stack(&catalog, "iron_chestplate", 1),
+        "stone was swapped into the chest slot"
+    );
+    act(&mut inventory, ClickMode::QuickMove, 10, 0);
+    assert_eq!(inventory.slots()[8], stack(&catalog, "iron_boots", 1));
+    assert!(inventory.slots()[10].is_none());
+    act(&mut inventory, ClickMode::QuickMove, 6, 0);
+    assert!(inventory.slots()[6].is_none());
+    assert!(
+        inventory.slots()[9..45]
+            .iter()
+            .any(|slot| *slot == stack(&catalog, "iron_chestplate", 1))
+    );
+    act(&mut inventory, ClickMode::Pickup, 36, 0);
+    act(&mut inventory, ClickMode::Pickup, 7, 0);
+    assert!(
+        inventory.slots()[7].is_none(),
+        "stone was placed on the legs"
+    );
+    assert_eq!(inventory.cursor(), &stack(&catalog, "stone", 5));
+}

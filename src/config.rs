@@ -24,7 +24,7 @@ pub fn parse_seed(text: &str) -> Option<u64> {
     Some(i64::from(hash) as u64)
 }
 
-pub const DEFAULT_PROPERTIES: &str = "server-ip=127.0.0.1\nserver-port=25565\nmotd=Zerqon 26.3\nmax-players=20\nonline-mode=true\ngamemode=creative\nview-distance=4\nnetwork-compression-threshold=256\nlevel-name=world\nlevel-type=normal\nlevel-seed=\nwhite-list=false\nenforce-whitelist=false\nop-permission-level=4\nallow-flight=false\nallow-nether=true\nplayer-idle-timeout=0\ndifficulty=easy\n";
+pub const DEFAULT_PROPERTIES: &str = "server-ip=127.0.0.1\nserver-port=25565\nmotd=Zerqon 26.3\nmax-players=20\nonline-mode=true\ngamemode=creative\nview-distance=4\nnetwork-compression-threshold=256\nlevel-name=world\nlevel-type=normal\nlevel-seed=\nwhite-list=false\nenforce-whitelist=false\nop-permission-level=4\nallow-flight=false\nallow-nether=true\nplayer-idle-timeout=0\ndifficulty=easy\npvp=true\n";
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const PROPERTY_KEYS: &[&str] = &[
     "server-ip",
@@ -45,6 +45,7 @@ const PROPERTY_KEYS: &[&str] = &[
     "allow-nether",
     "player-idle-timeout",
     "difficulty",
+    "pvp",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,6 +266,7 @@ pub struct Properties {
     pub allow_nether: bool,
     pub player_idle_timeout_minutes: u32,
     pub difficulty: Difficulty,
+    pub pvp: bool,
     pub unknown_keys: Vec<String>,
 }
 
@@ -435,6 +437,7 @@ impl Properties {
             allow_nether: flag("allow-nether", "true")?,
             player_idle_timeout_minutes: number("player-idle-timeout", "0", 0, 1_000_000)? as u32,
             difficulty,
+            pvp: flag("pvp", "true")?,
             unknown_keys,
         })
     }

@@ -32,6 +32,10 @@ pub fn after_ignition(
 }
 
 pub fn wear_tool(catalog: &ItemCatalog, stack: &ItemStack) -> Result<Slot, ItemError> {
+    wear_item(catalog, stack, 1)
+}
+
+pub fn wear_item(catalog: &ItemCatalog, stack: &ItemStack, amount: u32) -> Result<Slot, ItemError> {
     let maximum = catalog.effective_component(stack, "minecraft:max_damage")?;
     let damage = catalog.effective_component(stack, "minecraft:damage")?;
     let unbreakable = catalog.effective_component(stack, "minecraft:unbreakable")?;
@@ -46,7 +50,7 @@ pub fn wear_tool(catalog: &ItemCatalog, stack: &ItemStack) -> Result<Slot, ItemE
         .as_u64()
         .ok_or(ItemError::Invalid("invalid item damage"))?;
     let next = damage
-        .checked_add(1)
+        .checked_add(u64::from(amount))
         .ok_or(ItemError::Invalid("item damage overflow"))?;
     if next >= maximum {
         return Ok(None);

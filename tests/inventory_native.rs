@@ -161,6 +161,7 @@ struct Snapshot {
     content: Vec<u8>,
     equipment: Vec<u8>,
     hands: [Option<Stack>; 2],
+    worn: [Option<Stack>; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +203,7 @@ struct Client {
     health: Option<f32>,
     food: Option<(i32, f32)>,
     dimension: String,
+    others_worn: BTreeMap<i32, [Option<Stack>; 4]>,
 }
 
 fn read_bool(body: &mut &[u8]) -> bool {
@@ -324,6 +326,7 @@ impl Client {
             content: Vec::new(),
             equipment: Vec::new(),
             hands: [None, None],
+            worn: Default::default(),
         };
         let mut client = Self {
             sun: None,
@@ -341,6 +344,7 @@ impl Client {
             login_mode: None,
             abilities: None,
             tab: BTreeMap::new(),
+            others_worn: BTreeMap::new(),
             block_updates: BTreeMap::new(),
             health: None,
             food: None,
@@ -641,20 +645,24 @@ impl Client {
             }
             104 => {
                 let entity = get_varint(&mut view).unwrap();
-                let mut hands = [None, None];
+                let mut slots: [Option<Stack>; 6] = Default::default();
                 loop {
                     let slot = take(&mut view, 1).unwrap()[0];
                     let index = usize::from(slot & 0x7f);
-                    assert!(index < 2);
-                    hands[index] = read_stack(&mut view);
+                    assert!(index < 6);
+                    slots[index] = read_stack(&mut view);
                     if slot & 0x80 == 0 {
                         break;
                     }
                 }
                 assert!(view.is_empty());
+                let [main, off, feet, legs, chest, head] = slots;
                 if entity == self.entity {
-                    self.snapshot.hands = hands;
+                    self.snapshot.hands = [main, off];
+                    self.snapshot.worn = [feet, legs, chest, head];
                     self.snapshot.equipment = body.to_vec();
+                } else {
+                    self.others_worn.insert(entity, [feet, legs, chest, head]);
                 }
             }
             _ => {}
@@ -1137,7 +1145,7 @@ async fn native_inventory_emits_original_codec_fixtures_and_preserves_typed_name
     };
     let fixture = serde_json::json!({"version":"26.3","protocol":777,"fixtures":[
         {"name":"native_inventory_content","kind":"content","body_hex":to_hex(&snapshot.content),"expected":{"container_id":0,"state_id":snapshot.state,"items":snapshot.slots.iter().map(stack_json).collect::<Vec<_>>(),"carried":stack_json(&snapshot.cursor)}},
-        {"name":"native_equipment","kind":"equipment","body_hex":to_hex(&snapshot.equipment),"expected":{"entity_id":client.entity,"slots":[{"slot":0,"stack":stack_json(&snapshot.hands[0])},{"slot":1,"stack":stack_json(&snapshot.hands[1])}]}}
+        {"name":"native_equipment","kind":"equipment","body_hex":to_hex(&snapshot.equipment),"expected":{"entity_id":client.entity,"slots":[{"slot":0,"stack":stack_json(&snapshot.hands[0])},{"slot":1,"stack":stack_json(&snapshot.hands[1])},{"slot":2,"stack":null},{"slot":3,"stack":null},{"slot":4,"stack":null},{"slot":5,"stack":null}]}}
     ]});
     let output =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".cache/native-inventory-fixtures.json");
@@ -3584,4 +3592,208 @@ async fn peaceful_difficulty_removes_hostile_mobs_and_updates_clients() {
     })
     .await
     .expect("peaceful difficulty scenario timed out");
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft26.3 data"]
+async fn players_fight_with_weapon_damage_and_death_is_announced() {
+    timeout(Duration::from_secs(40), async {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = Server::start_in_mode(directory.path(), "survival");
+        let mut attacker = Client::join(&server.address, "Duelist").await;
+        let mut victim = Client::join(&server.address, "Target").await;
+        server.command("give Duelist minecraft:diamond_sword");
+        attacker.command("tps").await;
+        attacker.chat_containing("TPS").await;
+        let mut attack = Vec::new();
+        put_varint(victim.entity, &mut attack);
+        attacker.send(1, &attack).await;
+        timeout(Duration::from_secs(5), async {
+            while victim.health.is_none_or(|hp| hp >= 20.0) {
+                let (id, body) = victim.read().await;
+                victim.inspect(id, &body).await;
+            }
+        })
+        .await
+        .expect("the first player hit did no damage");
+        assert_eq!(victim.health, Some(13.0));
+        let announced = timeout(Duration::from_secs(20), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                attacker.send(1, &attack).await;
+                attacker.command("tps").await;
+                loop {
+                    let (id, body) = attacker.read().await;
+                    attacker.inspect(id, &body).await;
+                    if id == 124 && body.windows(20).any(|w| w == b"was slain by Duelist") {
+                        return true;
+                    }
+                    if id == 124 && body.windows(3).any(|w| w == b"TPS") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the victim never died");
+        assert!(announced);
+        let sword = attacker.snapshot.slots[36]
+            .as_ref()
+            .expect("the sword vanished");
+        assert!(
+            (3..=4).contains(&sword.damage),
+            "the sword wore {} times for 3 landed hits",
+            sword.damage
+        );
+        loop {
+            let (id, body) = victim.read().await;
+            victim.inspect(id, &body).await;
+            if victim.health == Some(0.0) {
+                break;
+            }
+        }
+        drop((attacker, victim));
+        server.stop().await;
+    })
+    .await
+    .expect("pvp scenario timed out");
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft26.3 data"]
+async fn armor_is_equipped_shown_to_others_reduces_damage_and_wears() {
+    timeout(Duration::from_secs(40), async {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3");
+        let items = zerqon_inventory::ItemCatalog::load(&data_path).unwrap();
+        let chestplate = items.item_id("minecraft:diamond_chestplate").unwrap().0 as i32;
+        let mut server = Server::start_in_mode(directory.path(), "survival");
+        let mut knight = Client::join(&server.address, "Knight").await;
+        let mut watcher = Client::join(&server.address, "Watcher").await;
+        server.command("give Knight minecraft:diamond_chestplate");
+        timeout(Duration::from_secs(5), async {
+            while knight
+                .snapshot
+                .slots
+                .get(36)
+                .and_then(Option::as_ref)
+                .map(|s| s.item)
+                != Some(chestplate)
+            {
+                let (id, body) = knight.read().await;
+                knight.inspect(id, &body).await;
+            }
+        })
+        .await
+        .expect("the chestplate was not given");
+        let mut body = Vec::new();
+        put_varint(0, &mut body);
+        put_varint(900, &mut body);
+        body.extend_from_slice(&0_f32.to_be_bytes());
+        body.extend_from_slice(&0_f32.to_be_bytes());
+        knight.send(67, &body).await;
+        timeout(Duration::from_secs(5), async {
+            while knight.snapshot.worn[2].as_ref().map(|s| s.item) != Some(chestplate)
+                || knight.snapshot.slots[6].as_ref().map(|s| s.item) != Some(chestplate)
+            {
+                let (id, body) = knight.read().await;
+                knight.inspect(id, &body).await;
+            }
+        })
+        .await
+        .expect("right click did not equip the chestplate");
+        assert!(knight.snapshot.slots[36].is_none());
+        timeout(Duration::from_secs(5), async {
+            while watcher
+                .others_worn
+                .get(&knight.entity)
+                .and_then(|worn| worn[2].as_ref())
+                .map(|s| s.item)
+                != Some(chestplate)
+            {
+                let (id, body) = watcher.read().await;
+                watcher.inspect(id, &body).await;
+            }
+        })
+        .await
+        .expect("the other player did not see the chestplate");
+        server.command("summon zombie 3.5 64 0.5");
+        timeout(Duration::from_secs(20), async {
+            while knight.health.is_none_or(|hp| hp >= 20.0) {
+                let (id, body) = knight.read().await;
+                knight.inspect(id, &body).await;
+            }
+        })
+        .await
+        .expect("the zombie never hit the armored player");
+        let health = knight.health.unwrap();
+        assert!(
+            (health - 18.2).abs() < 0.01,
+            "armor did not absorb the hit: health {health}"
+        );
+        timeout(Duration::from_secs(5), async {
+            while knight.snapshot.slots[6]
+                .as_ref()
+                .is_none_or(|s| s.damage == 0)
+            {
+                let (id, body) = knight.read().await;
+                knight.inspect(id, &body).await;
+            }
+        })
+        .await
+        .expect("the chestplate did not wear");
+        drop((knight, watcher));
+        server.stop().await;
+    })
+    .await
+    .expect("armor scenario timed out");
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft26.3 data"]
+async fn lava_sets_survival_players_on_fire_and_the_void_kills_them() {
+    timeout(Duration::from_secs(40), async {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = Server::start_in_mode(directory.path(), "survival");
+        let mut diver = Client::join(&server.address, "Diver").await;
+        let [x, y, z] = diver.position.map(|axis| axis.floor() as i32);
+        server.command(&format!("setblock {x} {y} {z} minecraft:lava"));
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let (id, body) = diver.read().await;
+                diver.inspect(id, &body).await;
+                let mut view = &body[..];
+                if id == 101
+                    && get_varint(&mut view).unwrap() == diver.entity
+                    && view.starts_with(&[0, 0])
+                    && view[2] & 1 == 1
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("lava did not set the player on fire");
+        timeout(Duration::from_secs(5), async {
+            while diver.health.is_none_or(|health| health >= 20.0) {
+                let (id, body) = diver.read().await;
+                diver.inspect(id, &body).await;
+            }
+        })
+        .await
+        .expect("lava did not hurt the player");
+        server.command(&format!("setblock {x} {y} {z} minecraft:air"));
+        server.command("tp Diver 0 -200 0");
+        timeout(
+            Duration::from_secs(15),
+            diver.chat_containing("Diver fell out of the world"),
+        )
+        .await
+        .expect("the void did not kill the player");
+        assert_eq!(diver.health, Some(0.0));
+        drop(diver);
+        server.stop().await;
+    })
+    .await
+    .expect("environment scenario timed out");
 }

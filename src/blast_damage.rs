@@ -445,10 +445,12 @@ mod tests {
                 .iter()
                 .any(|packet| packet[0] == 69)
         );
-        assert!(
-            receivers[0].try_recv().is_err(),
-            "self death must not leave stale health metadata in a later batch"
-        );
+        while let Ok(batch) = receivers[0].try_recv() {
+            assert!(
+                batch.iter().all(|packet| packet[0] == 124),
+                "self death must not leave stale health metadata in a later batch"
+            );
+        }
         while receivers[1].try_recv().is_ok() {}
         assert!(handles[0].respawn(Position::default()).unwrap());
         assert_eq!(handles[0].health().unwrap(), 20.0);

@@ -686,7 +686,7 @@ impl Mobs {
         player_id: i32,
         target: i32,
         held: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let _serial = self.serial.lock().await;
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
         let observers = self.players.snapshots()?;
@@ -719,7 +719,7 @@ impl Mobs {
                     || !live.engine.reachable_from(target, attacker, &view)
                     || live.engine.get(target).is_none_or(|mob| !mob.alive())
                 {
-                    return Ok(Vec::new());
+                    return Ok((false, Vec::new()));
                 }
                 let elapsed = live
                     .last_attack
@@ -742,7 +742,7 @@ impl Mobs {
                 persist_mutation(&mut live, &path, before, capacity)?;
                 live.last_attack.insert(observer, Instant::now());
                 if changes.is_empty() {
-                    return live.batches(&observers, &changes, &data, radius);
+                    return Ok((false, live.batches(&observers, &changes, &data, radius)?));
                 }
                 players.exhaust(uuid, player_id, 0.1)?;
                 let sound = if critical {
@@ -779,11 +779,12 @@ impl Mobs {
                         }
                     }
                 }
-                Ok(batches)
+                Ok((true, batches))
             })
             .await?;
+        let (landed, batches) = batches;
         self.players.dispatch_batches(batches)?;
-        Ok(())
+        Ok(landed)
     }
 
     pub async fn interact(

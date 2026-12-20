@@ -346,6 +346,22 @@ pub struct InventoryHandle {
     session: Arc<Session>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Equipment {
+    packet: Bytes,
+    armor: crate::players::ArmorStats,
+}
+
+fn publish_equipment(
+    players: &Players,
+    uuid: Uuid,
+    id: i32,
+    equipment: Equipment,
+) -> Result<(), crate::players::PlayerError> {
+    players.set_armor(uuid, id, equipment.armor)?;
+    players.set_equipment(uuid, id, equipment.packet)
+}
+
 /// Reservation without a gameplay read lock; mixed jobs already own its write lock.
 /// The service binding prevents a caller from spending another inventory's quota.
 pub(crate) struct MixedIoPermit {
@@ -375,7 +391,7 @@ pub(crate) struct PreparedPlayerChange<'guard, 'lease> {
     write: zerqon_world::PlayerWrite,
     generation: u64,
     batch: PacketBatch,
-    equipment: Bytes,
+    equipment: Equipment,
     screen: Vec<Bytes>,
 }
 
@@ -383,7 +399,7 @@ pub(crate) struct MixedPlayerPublication {
     players: Arc<Players>,
     key: SessionKey,
     batch: PacketBatch,
-    equipment: Bytes,
+    equipment: Equipment,
     screen: Vec<Bytes>,
 }
 
@@ -700,8 +716,12 @@ impl MixedPlayerPublication {
                 self.screen,
             )])?;
         }
-        self.players
-            .set_equipment(self.key.uuid, self.key.session_id, self.equipment)?;
+        publish_equipment(
+            &self.players,
+            self.key.uuid,
+            self.key.session_id,
+            self.equipment,
+        )?;
         self.players
             .dispatch_batches(vec![(self.key.uuid, self.key.session_id, self.batch)])?;
         Ok(())
@@ -1048,12 +1068,185 @@ impl InventoryService {
                 .lock()
                 .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))? =
                 Some(inventory);
-            players.set_equipment(uuid, id, equipment)?;
+            publish_equipment(&players, uuid, id, equipment)?;
             Ok::<_, InventoryServiceError>(())
         })
         .await?;
         Ok(handle)
     }
+    fn session_of(&self, uuid: Uuid, id: i32) -> Result<Arc<Session>, InventoryServiceError> {
+        self.sessions
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?
+            .get(&uuid)
+            .filter(|session| session.id == id)
+            .cloned()
+            .ok_or(InventoryServiceError::Unavailable(
+                "player is not connected",
+            ))
+    }
+
+    /// Moves a held armor piece into its slot; returns its equip sound when it moved.
+    pub async fn equip(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+        hand: zerqon_inventory::Hand,
+    ) -> Result<Option<String>, InventoryServiceError> {
+        let session = self.session_of(uuid, id)?;
+        let sound = Arc::new(std::sync::Mutex::new(None));
+        let result = Arc::clone(&sound);
+        let batch = self
+            .change(session, move |inventory, catalog| {
+                if inventory.0.record.menu.is_some() {
+                    return Ok(());
+                }
+                let creative = inventory.0.record.game_mode == crate::game_mode::GameMode::Creative;
+                let index = match hand {
+                    zerqon_inventory::Hand::Main => 36 + usize::from(inventory.selected()),
+                    zerqon_inventory::Hand::Off => 45,
+                };
+                let Some(stack) = inventory.slots()[index].clone() else {
+                    return Ok(());
+                };
+                let Some(armor) = catalog.armor(stack.item()) else {
+                    return Ok(());
+                };
+                let target = armor.slot.index();
+                let current = inventory.slots()[target].clone();
+                if !armor.swappable && current.is_some() {
+                    return Ok(());
+                }
+                if creative {
+                    inventory.0.record.inventory.set_slot(
+                        catalog,
+                        target as i16,
+                        Some(stack.with_count(1)?),
+                    )?;
+                } else if stack.count() == 1 {
+                    inventory
+                        .0
+                        .record
+                        .inventory
+                        .set_slot(catalog, target as i16, Some(stack))?;
+                    inventory
+                        .0
+                        .record
+                        .inventory
+                        .set_slot(catalog, index as i16, current)?;
+                } else if current.is_none() {
+                    inventory.0.record.inventory.set_slot(
+                        catalog,
+                        target as i16,
+                        Some(stack.with_count(1)?),
+                    )?;
+                    inventory.0.record.inventory.set_slot(
+                        catalog,
+                        index as i16,
+                        Some(stack.with_count(stack.count() - 1)?),
+                    )?;
+                } else {
+                    return Ok(());
+                }
+                *result
+                    .lock()
+                    .map_err(|_| InventoryServiceError::Unavailable("equip lock poisoned"))? =
+                    Some(armor.equip_sound.clone().unwrap_or_default());
+                Ok(())
+            })
+            .await?;
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
+        let sound = sound
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("equip lock poisoned"))?
+            .take();
+        Ok(sound)
+    }
+
+    /// Wears the main-hand weapon after a landed hit, as its `minecraft:weapon` component says.
+    pub async fn wear_weapon(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+    ) -> Result<(), InventoryServiceError> {
+        let session = self.session_of(uuid, id)?;
+        let batch = self
+            .change(session, move |inventory, catalog| {
+                if inventory.0.record.game_mode == crate::game_mode::GameMode::Creative
+                    || inventory.0.record.menu.is_some()
+                {
+                    return Ok(());
+                }
+                let index = 36 + usize::from(inventory.selected());
+                let Some(stack) = inventory.slots()[index].clone() else {
+                    return Ok(());
+                };
+                let Some(amount) = catalog.weapon_wear(stack.item()) else {
+                    return Ok(());
+                };
+                let worn = crate::ignition_item::wear_item(catalog, &stack, amount)?;
+                inventory
+                    .0
+                    .record
+                    .inventory
+                    .set_slot(catalog, index as i16, worn)?;
+                Ok(())
+            })
+            .await?;
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
+        Ok(())
+    }
+
+    /// Wears every worn armor piece by `amount`; returns the slots whose piece broke.
+    pub async fn wear_armor(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+        amount: u32,
+    ) -> Result<Vec<usize>, InventoryServiceError> {
+        let session = self.session_of(uuid, id)?;
+        let broken = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let result = Arc::clone(&broken);
+        let batch = self
+            .change(session, move |inventory, catalog| {
+                if inventory.0.record.game_mode == crate::game_mode::GameMode::Creative {
+                    return Ok(());
+                }
+                for index in 5..=8 {
+                    let Some(stack) = inventory.slots()[index].clone() else {
+                        continue;
+                    };
+                    if !catalog
+                        .armor(stack.item())
+                        .is_some_and(|armor| armor.wears && armor.slot.index() == index)
+                    {
+                        continue;
+                    }
+                    let worn = crate::ignition_item::wear_item(catalog, &stack, amount)?;
+                    if worn.is_none() {
+                        result
+                            .lock()
+                            .map_err(|_| InventoryServiceError::Unavailable("wear lock poisoned"))?
+                            .push(index);
+                    }
+                    inventory
+                        .0
+                        .record
+                        .inventory
+                        .set_slot(catalog, index as i16, worn)?;
+                }
+                Ok(())
+            })
+            .await?;
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
+        let broken = std::mem::take(
+            &mut *broken
+                .lock()
+                .map_err(|_| InventoryServiceError::Unavailable("wear lock poisoned"))?,
+        );
+        Ok(broken)
+    }
+
     pub async fn give(
         self: &Arc<Self>,
         uuid: Uuid,
@@ -1131,7 +1324,7 @@ impl InventoryService {
             *current=Some(candidate);
             session.generation.store(generation,Ordering::Release);
             drop(current);
-            if let Err(error)=players.set_equipment(session.uuid,session.id,equipment) { tracing::warn!(%error,uuid=%session.uuid,"Inventory committed but equipment delivery failed"); }
+            if let Err(error)=publish_equipment(&players,session.uuid,session.id,equipment) { tracing::warn!(%error,uuid=%session.uuid,"Inventory committed but equipment delivery failed"); }
             Ok::<_,InventoryServiceError>(packets.with_inventory_revision(InventoryRevision{uuid:session.uuid,entity_id:session.id,generation}))
         }).await
     }
@@ -1353,7 +1546,7 @@ impl InventoryHandle {
                     *current = Some(candidate);
                     session.generation.store(generation, Ordering::Release);
                     drop(current);
-                    players.set_equipment(session.uuid, session.id, equipment)?;
+                    publish_equipment(&players, session.uuid, session.id, equipment)?;
                     Ok::<_, InventoryServiceError>(())
                 })
                 .await;
@@ -1410,6 +1603,15 @@ impl InventoryHandle {
     ) -> crate::Result<crate::mining::Profile> {
         crate::mining::profile(block, held, &self.service.catalog)
     }
+    pub fn armor_in_hand(
+        &self,
+        hand: zerqon_inventory::Hand,
+    ) -> Result<bool, InventoryServiceError> {
+        Ok(self
+            .held_stack(hand)?
+            .is_some_and(|stack| self.service.catalog.armor(stack.item()).is_some()))
+    }
+
     pub fn food_in_hand(
         &self,
         hand: zerqon_inventory::Hand,
@@ -1716,7 +1918,7 @@ fn record_packets(
     record: &PlayerRecord,
     catalog: &ItemCatalog,
     crafting: &CraftingData,
-) -> Result<(PacketBatch, Bytes), InventoryServiceError> {
+) -> Result<(PacketBatch, Equipment), InventoryServiceError> {
     let inventory = &record.inventory;
     let contents = record
         .menu
@@ -1745,7 +1947,7 @@ fn record_packets(
     let mut held = vec![107];
     held.extend(encode_held_slot_body(inventory.selected())?);
     let equipment = equipment(id, inventory, catalog)?;
-    if content.len() + held.len() + equipment.len() > MAX_INVENTORY_SYNC_BYTES {
+    if content.len() + held.len() + equipment.packet.len() > MAX_INVENTORY_SYNC_BYTES {
         return Err(InventoryServiceError::Limit(
             "combined inventory snapshot exceeds 256 KiB",
         ));
@@ -1767,7 +1969,7 @@ fn record_packets(
         }
     }
     batch.push(crate::menus::experience_packet(record.experience).into());
-    batch.push(equipment.clone());
+    batch.push(equipment.packet.clone());
     if batch.iter().map(Bytes::len).sum::<usize>() > MAX_INVENTORY_SYNC_BYTES {
         return Err(InventoryServiceError::Limit(
             "combined inventory snapshot exceeds 256 KiB",
@@ -1780,14 +1982,33 @@ fn equipment(
     id: i32,
     inventory: &PlayerInventory,
     catalog: &ItemCatalog,
-) -> Result<Bytes, InventoryServiceError> {
+) -> Result<Equipment, InventoryServiceError> {
     let mut packet = vec![104];
     zerqon_protocol::codec::put_varint(id, &mut packet);
     packet.push(0x80);
     encode_server_stack(inventory.selected_stack(), catalog, &mut packet)?;
-    packet.push(1);
+    packet.push(0x81);
     encode_server_stack(&inventory.slots()[45], catalog, &mut packet)?;
-    Ok(packet.into())
+    for (slot, index) in [(2_u8, 8_usize), (3, 7), (4, 6), (5, 5)] {
+        packet.push(if slot == 5 { slot } else { slot | 0x80 });
+        encode_server_stack(&inventory.slots()[index], catalog, &mut packet)?;
+    }
+    let mut armor = crate::players::ArmorStats::default();
+    for index in 5..=8 {
+        if let Some(stack) = &inventory.slots()[index]
+            && let Some(piece) = catalog.armor(stack.item())
+            && piece.slot.index() == index
+        {
+            armor.defense += piece.defense;
+            armor.toughness += piece.toughness;
+            armor.knockback_resistance += piece.knockback_resistance;
+            armor.worn |= piece.wears && catalog.item(stack.item())?.max_damage.is_some();
+        }
+    }
+    Ok(Equipment {
+        packet: packet.into(),
+        armor,
+    })
 }
 
 fn grant(

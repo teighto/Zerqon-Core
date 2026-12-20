@@ -12,6 +12,7 @@ mod crafting_data;
 mod drop_record;
 mod edit_packets;
 mod entity_packets;
+mod environment;
 mod game_data;
 mod game_mode;
 mod hunger;

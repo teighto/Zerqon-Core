@@ -13,6 +13,111 @@ pub struct ItemDef {
     pub max_stack: u8,
     pub max_damage: Option<u32>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EquipSlot {
+    Head,
+    Chest,
+    Legs,
+    Feet,
+}
+
+impl EquipSlot {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Head => 5,
+            Self::Chest => 6,
+            Self::Legs => 7,
+            Self::Feet => 8,
+        }
+    }
+    pub fn from_index(index: usize) -> Option<Self> {
+        match index {
+            5 => Some(Self::Head),
+            6 => Some(Self::Chest),
+            7 => Some(Self::Legs),
+            8 => Some(Self::Feet),
+            _ => None,
+        }
+    }
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "head" => Some(Self::Head),
+            "chest" => Some(Self::Chest),
+            "legs" => Some(Self::Legs),
+            "feet" => Some(Self::Feet),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArmorDef {
+    pub slot: EquipSlot,
+    pub defense: f32,
+    pub toughness: f32,
+    pub knockback_resistance: f32,
+    pub wears: bool,
+    pub swappable: bool,
+    pub equip_sound: Option<String>,
+}
+
+fn armor_from_components(
+    components: &serde_json::Map<String, serde_json::Value>,
+) -> Option<ArmorDef> {
+    let equippable = components.get("minecraft:equippable")?;
+    let slot = EquipSlot::parse(equippable.get("slot")?.as_str()?)?;
+    let slot_name = equippable.get("slot")?.as_str()?;
+    let mut armor = ArmorDef {
+        slot,
+        defense: 0.0,
+        toughness: 0.0,
+        knockback_resistance: 0.0,
+        wears: equippable
+            .get("damage_on_hurt")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
+        swappable: equippable
+            .get("swappable")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
+        equip_sound: equippable
+            .get("equip_sound")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    };
+    for modifier in components
+        .get("minecraft:attribute_modifiers")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let applies = modifier
+            .get("slot")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|slot| matches!(slot, "any" | "armor") || slot == slot_name);
+        if !applies
+            || modifier
+                .get("operation")
+                .and_then(serde_json::Value::as_str)
+                != Some("add_value")
+        {
+            continue;
+        }
+        let amount = modifier
+            .get("amount")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|value| value.is_finite() && value.abs() <= 1024.0)
+            .unwrap_or(0.0) as f32;
+        match modifier.get("type").and_then(serde_json::Value::as_str) {
+            Some("minecraft:armor") => armor.defense += amount,
+            Some("minecraft:armor_toughness") => armor.toughness += amount,
+            Some("minecraft:knockback_resistance") => armor.knockback_resistance += amount,
+            _ => {}
+        }
+    }
+    Some(armor)
+}
+
 #[derive(Debug, Clone)]
 pub struct ComponentDef {
     pub id: ComponentId,
@@ -26,6 +131,8 @@ pub struct ItemCatalog {
     component_names: HashMap<String, ComponentId>,
     special_click: HashSet<ItemId>,
     equippable: HashSet<ItemId>,
+    armor: HashMap<ItemId, ArmorDef>,
+    weapon_wear: HashMap<ItemId, u32>,
     cooking_fuel: HashSet<ItemId>,
     food: HashMap<ItemId, crate::Food>,
     defaults: HashMap<ItemId, BTreeMap<ComponentId, serde_json::Value>>,
@@ -74,6 +181,8 @@ impl ItemCatalog {
         let mut items = Vec::new();
         let mut special_click = HashSet::new();
         let mut equippable = HashSet::new();
+        let mut armor = HashMap::new();
+        let mut weapon_wear = HashMap::new();
         let mut cooking_fuel = HashSet::new();
         let mut foods = Vec::new();
         let mut item_defaults = HashMap::new();
@@ -135,6 +244,19 @@ impl ItemCatalog {
             if defaults.components.contains_key("minecraft:equippable") {
                 equippable.insert(id);
             }
+            if let Some(weapon) = defaults.components.get("minecraft:weapon") {
+                let wear = weapon
+                    .get("item_damage_per_attack")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1)
+                    .min(64) as u32;
+                if wear > 0 && max_damage.is_some() {
+                    weapon_wear.insert(id, wear);
+                }
+            }
+            if let Some(definition) = armor_from_components(&defaults.components) {
+                armor.insert(id, definition);
+            }
             item_defaults.insert(
                 id,
                 defaults
@@ -162,6 +284,8 @@ impl ItemCatalog {
         let mut catalog = Self::from_definitions(items, components)?;
         catalog.special_click = special_click;
         catalog.equippable = equippable;
+        catalog.armor = armor;
+        catalog.weapon_wear = weapon_wear;
         catalog.cooking_fuel = cooking_fuel;
         for (id, mut food, remainder) in foods {
             food.remainder = remainder
@@ -204,6 +328,8 @@ impl ItemCatalog {
             component_names: HashMap::new(),
             special_click: HashSet::new(),
             equippable: HashSet::new(),
+            armor: HashMap::new(),
+            weapon_wear: HashMap::new(),
             cooking_fuel: HashSet::new(),
             food: HashMap::new(),
             defaults: HashMap::new(),
@@ -341,6 +467,19 @@ impl ItemCatalog {
             },
             None => Ok(item.max_stack),
         }
+    }
+
+    /// Durability a landed hit costs, from the item's `minecraft:weapon` component.
+    pub fn weapon_wear(&self, item: ItemId) -> Option<u32> {
+        self.weapon_wear.get(&item).copied()
+    }
+
+    pub fn armor(&self, item: ItemId) -> Option<&ArmorDef> {
+        self.armor.get(&item)
+    }
+    pub fn set_armor(&mut self, item: ItemId, armor: ArmorDef) {
+        self.equippable.insert(item);
+        self.armor.insert(item, armor);
     }
 
     pub fn supports_generic_click(&self, stack: &ItemStack) -> Result<bool, ItemError> {

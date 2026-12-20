@@ -486,7 +486,10 @@ impl State {
             _ => return Ok(vec!["Usage: /kill [player]".into()]),
         };
         let message = format!("{} was killed", player.name);
-        if self.players.damage(player.uuid, 1.0e9, &message, true)? {
+        if self
+            .players
+            .damage(player.uuid, 1.0e9, &message, "minecraft:generic_kill", true)?
+        {
             self.broadcast_chat(&message)?;
             Ok(vec![format!("Killed {}", player.name)])
         } else {

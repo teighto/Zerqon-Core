@@ -5,6 +5,7 @@
 /dist/
 /run/
 /world/
+/worlds/
 /plugins/
 /logs/
 /config/
@@ -13,6 +14,10 @@
 /server.settings
 /ops.json
 /ops.json.lock
+/whitelist.json
+/banned-players.json
+/banned-ips.json
+/usercache.json
 /profiles/
 /playerdata/
 /crash-reports/

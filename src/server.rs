@@ -319,6 +319,33 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
     }
     {
         let _gameplay = state.gameplay.read().await;
+        if let Some(inventories) = &state.inventories {
+            match state.players.take_armor_wear() {
+                Ok(worn) => {
+                    for (uuid, id, amount) in worn {
+                        match inventories.wear_armor(uuid, id, amount).await {
+                            Ok(broken) => {
+                                for index in broken {
+                                    let event =
+                                        crate::entity_packets::entity_event(id, 44 + index as u8);
+                                    if let Err(error) = state
+                                        .players
+                                        .broadcast_in(state.dimension_of(uuid), event.into())
+                                    {
+                                        tracing::debug!(%error, "Armor break event failed");
+                                    }
+                                }
+                            }
+                            Err(error) => tracing::debug!(%error, "Armor wear was not saved"),
+                        }
+                    }
+                }
+                Err(error) => failures.push(format!("armor wear: {error}")),
+            }
+        }
+        if let Err(error) = environment_tick(&state) {
+            failures.push(format!("player surroundings: {error}"));
+        }
         if let Err(error) = state.players.hunger_tick() {
             failures.push(format!("player hunger: {error}"));
         }
@@ -637,6 +664,49 @@ async fn accept_loop(
         ));
     }
     failures
+}
+
+fn environment_tick(state: &State) -> Result<()> {
+    let Some(blocks) = &state.blocks else {
+        return Ok(());
+    };
+    type Chunks = std::collections::HashMap<(i32, i32), Arc<zerqon_world::Chunk>>;
+    let mut views: Vec<(zerqon_world::Dimension, Chunks)> = Vec::new();
+    let mut samples = Vec::new();
+    for snapshot in state.players.snapshots()? {
+        let Some(world) = state.world_in(snapshot.dimension) else {
+            continue;
+        };
+        if !views
+            .iter()
+            .any(|(dimension, _)| *dimension == snapshot.dimension)
+        {
+            let chunks = world
+                .cached_chunks()?
+                .into_iter()
+                .map(|chunk| ((chunk.x, chunk.z), chunk))
+                .collect();
+            views.push((snapshot.dimension, chunks));
+        }
+        let Some((_, chunks)) = views
+            .iter()
+            .find(|(dimension, _)| *dimension == snapshot.dimension)
+        else {
+            continue;
+        };
+        samples.push((
+            snapshot.uuid,
+            snapshot.id,
+            crate::environment::sample(
+                chunks,
+                blocks,
+                snapshot.position.xyz,
+                snapshot.dimension.min_y(),
+            ),
+        ));
+    }
+    state.players.environment_tick(&samples)?;
+    Ok(())
 }
 
 fn record_failure(failures: &mut Vec<String>, omitted: &mut u64, error: String) {

@@ -1381,6 +1381,37 @@ async fn play(
                 if can_interact
                     && play.inventory_count <= 64
                     && meal.is_none()
+                    && inventory.armor_in_hand(hand)?
+                    && let Some(inventories) = &state.inventories
+                {
+                    if let Some(sound) = inventories
+                        .equip(profile.uuid, registration.id(), hand)
+                        .await?
+                        && let Some(packet) = crate::entity_packets::sound_entity(
+                            &sound,
+                            7,
+                            registration.id(),
+                            1.0,
+                            1.0,
+                            Uuid::new_v4().as_u128() as i64,
+                        )
+                    {
+                        state
+                            .players
+                            .broadcast_in(state.dimension_of(profile.uuid), packet.into())?;
+                    }
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        sequence as u32,
+                        Ok(()),
+                    )?;
+                    continue;
+                }
+                if can_interact
+                    && play.inventory_count <= 64
+                    && meal.is_none()
                     && let Some(item) = inventory.held_stack(hand)?
                     && matches!(
                         inventory.item_key(&item)?.as_str(),
@@ -1482,14 +1513,31 @@ async fn play(
                 if target <= 0 || !view.is_empty() {
                     return Err("invalid attack packet".into());
                 }
-                if can_interact && let Some(mobs) = state.mobs_in(state.dimension_of(profile.uuid))
-                {
+                if can_interact {
                     let held = match inventory.held_stack(zerqon_inventory::Hand::Main)? {
                         Some(stack) => Some(inventory.item_key(&stack)?),
                         None => None,
                     };
-                    mobs.attack(profile.uuid, registration.id(), target, held)
-                        .await?;
+                    let landed = match state.players.attack_player(
+                        (profile.uuid, registration.id()),
+                        target,
+                        crate::mobs::weapon(held.as_deref()),
+                        state.properties.pvp,
+                    )? {
+                        Some(landed) => landed,
+                        None => match state.mobs_in(state.dimension_of(profile.uuid)) {
+                            Some(mobs) => {
+                                mobs.attack(profile.uuid, registration.id(), target, held)
+                                    .await?
+                            }
+                            None => false,
+                        },
+                    };
+                    if landed && let Some(inventories) = &state.inventories {
+                        inventories
+                            .wear_weapon(profile.uuid, registration.id())
+                            .await?;
+                    }
                 }
             }
             0 => {
@@ -2156,7 +2204,7 @@ async fn verify_motion(
                 let message = format!("{} fell from a high place", profile.name);
                 if state
                     .players
-                    .damage(profile.uuid, damage, &message, false)?
+                    .damage(profile.uuid, damage, &message, "minecraft:fall", false)?
                 {
                     tracing::info!("[Chat] {message}");
                     state

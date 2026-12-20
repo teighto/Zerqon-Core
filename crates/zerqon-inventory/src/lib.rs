@@ -6,7 +6,7 @@ mod inventory;
 mod types;
 mod wire;
 
-pub use catalog::{ComponentDef, ItemCatalog, ItemDef};
+pub use catalog::{ArmorDef, ComponentDef, EquipSlot, ItemCatalog, ItemDef};
 pub use cooking::*;
 pub use crafting::*;
 pub use food::Food;

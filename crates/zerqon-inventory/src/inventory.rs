@@ -128,7 +128,7 @@ impl SlotAccess {
         index < self.end()
             && match self {
                 Self::Generic => index >= 9,
-                Self::PersonalCrafting => (1..=4).contains(&index) || index >= 9,
+                Self::PersonalCrafting => index >= 1,
                 Self::Container { crafting, .. } => !crafting || index != 0,
                 Self::Cooking => true,
             }
@@ -1009,13 +1009,25 @@ impl PlayerInventory {
         let Some(stack) = self.slots[source].clone() else {
             return Ok(());
         };
-        let supported = if source <= 4 || matches!(access, SlotAccess::Container { .. }) {
+        let supported = if source <= 8
+            || matches!(access, SlotAccess::Container { .. })
+            || (access == SlotAccess::PersonalCrafting && catalog.armor(stack.item()).is_some())
+        {
             catalog.supports_generic_click(&stack)?
         } else {
             catalog.supports_generic_quick_move(&stack)?
         };
         if !supported {
             return Err(InventoryError::UnsupportedItemBehavior);
+        }
+        if access == SlotAccess::PersonalCrafting
+            && source >= 9
+            && let Some(armor) = catalog.armor(stack.item())
+            && self.slots[armor.slot.index()].is_none()
+        {
+            self.slots[armor.slot.index()] = Some(stack.with_count(1)?);
+            self.slots[source] = quantity(&stack, stack.count() - 1)?;
+            return Ok(());
         }
         let destinations: Vec<_> = match access {
             SlotAccess::Container {
@@ -1084,6 +1096,13 @@ impl PlayerInventory {
         } else {
             access.hotbar() + button as usize
         };
+        if access == SlotAccess::PersonalCrafting
+            && (5..=8).contains(&source)
+            && let Some(held) = &self.slots[target]
+            && slot_limit(catalog, access, source, held)? < held.count()
+        {
+            return Ok(());
+        }
         if access == SlotAccess::Cooking && source < 3 {
             let held = self.slots[target].clone();
             let current = self.slots[source].clone();
@@ -1334,7 +1353,7 @@ impl PlayerInventory {
             && !matches!(access, SlotAccess::Container { .. } | SlotAccess::Cooking)
         {
             let first_unsupported = if access == SlotAccess::PersonalCrafting {
-                5
+                9
             } else {
                 1
             };
@@ -1392,6 +1411,15 @@ fn slot_limit(
     stack: &ItemStack,
 ) -> Result<u8, InventoryError> {
     let maximum = catalog.effective_max_stack(stack)?;
+    if access == SlotAccess::PersonalCrafting
+        && let Some(slot) = crate::EquipSlot::from_index(index)
+    {
+        return Ok(u8::from(
+            catalog
+                .armor(stack.item())
+                .is_some_and(|armor| armor.slot == slot),
+        ));
+    }
     if access != SlotAccess::Cooking || index >= 3 {
         return Ok(maximum);
     }
