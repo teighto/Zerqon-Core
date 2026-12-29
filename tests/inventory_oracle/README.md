@@ -1,19 +1,26 @@
-# Minecraft 26.3 inventory codec oracle
+<a id="minecraft-263-inventory-codec-oracle"></a>
 
-These tests run the original Minecraft 26.3 `STREAM_CODEC` implementations against inventory packet bodies. Java 25 and locally prepared official data are required:
+# Проверка кодеков инвентаря Minecraft 26.3
+
+<a id="русский"></a>
+
+Тесты передают тела пакетов инвентаря оригинальным `STREAM_CODEC` Minecraft 26.3 и сверяют результат с ожидаемыми значениями. Нужны JDK 25 и официальные данные игры. Первая команда готовит данные, затем Java и Rust по очереди создают и проверяют примеры друг друга.
 
 ```text
 python scripts/prepare-data.py
 python scripts/test-inventory-codec.py
-python scripts/test-inventory-codec.py --fixtures .cache/inventory-rust-fixtures.json
 python scripts/test-inventory-codec.py --export .cache/inventory-oracle/official.json --export-default-items
+cargo test -p zerqon-inventory --test official_oracle -- --ignored
+python scripts/test-inventory-codec.py --fixtures .cache/inventory-rust-fixtures.json
 python scripts/test-inventory-codec.py --export .cache/inventory-oracle/equipment.json --export-equipment
 python tests/inventory_oracle/test_oracle.py
 ```
 
-`--java` and `--javac` select explicit JDK paths. The runner checks the prepared version/protocol and the original server JAR checksum. It does not download anything. Source lint warnings are errors; `classfile` lint is excluded because the official server distribution omits compile-time annotation dependencies. Upstream JOML may print its own Java 25 Unsafe deprecation warning.
+Укажи `--java` и `--javac`, если нужно выбрать конкретный JDK. Сам скрипт проверки ничего не скачивает. Он сверяет версию, протокол и контрольную сумму серверного JAR. Бинарные данные и классы Java остаются в `.cache/`.
 
-Fixture structure:
+Предупреждения при компиляции исходников считаются ошибками. Проверка `classfile` отключена, поскольку в дистрибутиве сервера отсутствуют зависимости аннотаций времени компиляции. Библиотека JOML может отдельно выдать предупреждение об устаревшем Unsafe в Java 25.
+
+## Формат примера
 
 ```json
 {
@@ -33,20 +40,31 @@ Fixture structure:
 }
 ```
 
-Bodies exclude packet IDs and frame lengths. Supported kinds: `creative_slot`, `container_click`, `carried_slot`, `use_item_on`, `server_stack`, `content`, `slot`, `cursor`, `held_slot`, `player_inventory`, `equipment`. The oracle checks packet IDs separately against the official generated report, requires complete input consumption and compares decoded values with `expected`.
+`body_hex` содержит тело без ID пакета и длины кадра. Тест сверяет ID по официальному отчёту, требует прочитать все байты и сравнивает разобранные поля с `expected`.
 
-Equipment packet 104 uses `expected: {"entity_id":7,"slots":[{"slot":0,"stack":null},{"slot":1,"stack":null}]}`. Slots retain wire order and use the original enum ordinal (0 main hand, 1 offhand). The continuation flag is the slot byte's high bit; each entry contains an ordinary server ItemStack. An empty update list is not a valid packet; empty hand stacks are valid. Equipment fixtures are always independently checked but only added to exports with `--export-equipment`, keeping the default Rust item-codec corpus unchanged.
+Допустимые значения `kind` — `creative_slot`, `container_click`, `carried_slot`, `use_item_on`, `server_stack`, `content`, `slot`, `cursor`, `held_slot`, `player_inventory` и `equipment`.
 
-An empty stack is JSON `null`. Nonempty stacks use canonical item names, a count, an `added` map keyed by component names with original component CODEC JSON values, and a lexically sorted `removed` array. Hashed stacks have the same keys, but `added` values are signed 32-bit hashes. Changed slots are ordered by slot number. `use_item_on.hit` contains coordinates relative to the clicked block.
+- Пустой стак записывается как JSON `null`. Для непустого нужны полное имя предмета, количество, словарь `added` и массив `removed`.
+- В `added` ключом служит имя компонента, значением — JSON оригинального CODEC. Для клиентских предсказаний вместо значений передаются 32-битные хэши со знаком. Имена в `removed` отсортированы лексикографически.
+- Изменённые слоты идут по возрастанию номера. В `use_item_on.hit` координаты указаны относительно блока, по которому кликнули.
 
-`expect_error: true` requires a real codec failure. Unknown fixture kinds and trailing packet bytes are errors in the oracle itself. Fixtures marked `rust_reject: true` describe deliberate stricter Rust rules: negative counts and unused bytes within a component payload are accepted by vanilla but need not be accepted by Zerqon. They are not evidence of a Rust parity bug.
+## Экипировка
 
-The small committed fixtures cover empty/default items, scalar components, plain NBT text including Unicode, block state, item model, rarity, removals, hashed click predictions and packet envelopes. Export can additionally cover all 1,658 standard item IDs. It validates the exported JSON again, including explicit null fields. This proves codec interoperability; it does not prove gameplay, placement rules or complete support for all component types.
+Пример поля `expected` для пакета 104 с двумя пустыми руками.
 
-## Русский
+```json
+{"entity_id":7,"slots":[{"slot":0,"stack":null},{"slot":1,"stack":null}]}
+```
 
-Проверки используют оригинальные кодеки Minecraft 26.3. Входной JSON содержит тело пакета без ID и длины, название формата и ожидаемые значения. Пустой слот — `null`; компоненты представлены типизированным JSON, хэши предсказаний проверяются отдельно. Полное потребление байтов обязательно.
+Слоты идут в порядке передачи с исходными номерами перечисления. Ноль означает основную руку, единица — вторую. Старший бит байта слота указывает, что дальше есть ещё запись. За каждым слотом идёт обычный серверный ItemStack. Руки могут быть пустыми, но сам список обновлений должен содержать хотя бы одну запись.
 
-Команды выше проверяют примеры, принимают экспорт Rust или создают эталонный экспорт Java для всех стандартных предметов. Отдельные проверки подтверждают, что oracle обнаруживает неверный номер слота, лишние байты и ошибочное имя кодека. Бинарные данные и Java-классы остаются в `.cache/`.
+Тест всегда отдельно проверяет экипировку. Для добавления этих примеров в экспорт нужен `--export-equipment`. Так стандартный набор для Rust остаётся прежним.
 
-Различия строгого Rust-декодера помечены `rust_reject`: vanilla принимает отрицательный count как пустой слот и допускает неиспользованные байты внутри компонента. Совместимость кодеков не означает реализацию всех игровых механик или всех типов компонентов.
+## Какие ошибки проверяются
+
+- `expect_error: true` требует ошибки самого кодека. Неизвестный формат или лишние байты после пакета считаются ошибкой тестовых данных и не засчитываются.
+- `rust_reject: true` отмечает два намеренных расхождения. Vanilla принимает отрицательное количество за пустой слот и допускает неиспользованные байты внутри компонента. Rust отклоняет оба случая.
+
+В репозитории есть примеры пустых и стандартных предметов, скалярных компонентов, простого NBT-текста с Unicode, состояния блока, модели предмета, редкости, удаления компонентов, хэшей предсказанных кликов и структуры пакетов. Отдельные тесты проверяют, что инструмент замечает неверный номер слота, лишние байты и ошибочное имя кодека.
+
+Экспорт с `--export-default-items` охватывает все 1 658 стандартных ID предметов. После записи инструмент заново проверяет JSON, включая поля с явным `null`. Совпадение кодеков не подтверждает правила установки блоков, остальные игровые механики или поддержку всех типов компонентов.

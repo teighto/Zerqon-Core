@@ -39,12 +39,18 @@ mod chunk_frames;
 mod commands;
 mod cooking;
 pub(crate) mod farming;
+mod feedback;
+mod fluids;
+mod gravity;
+mod redstone;
 pub mod java_host;
 pub use bulk::BulkEditConflict;
 pub use commands::console_help;
 use commands::is_builtin;
 pub(crate) mod daylight;
 mod mixed;
+mod ore;
+pub(crate) mod rules;
 mod portal_read;
 mod relight;
 #[cfg(test)]
@@ -148,6 +154,8 @@ pub struct State {
     pub mobs: Option<Arc<Mobs>>,
     pub auth: Option<Authenticator>,
     pub players: Arc<Players>,
+    pub fishing: crate::fishing::Fishing,
+    pub throwables: crate::players::throwables::Throwables,
     pub queries: Arc<crate::server_queries::ServerQueries>,
     pub native_read_budget: crate::native_query_runtime::NativeReadBudget,
     pub player_control_budget: crate::player_control::ControlBudget,
@@ -420,7 +428,10 @@ impl State {
                         )
                         .await;
                     }
-                    if block.key() == "minecraft:crafting_table"
+                    if matches!(
+                        block.key(),
+                        "minecraft:crafting_table" | "minecraft:stonecutter"
+                    ) || zerqon_inventory::Workstation::from_block(block.key()).is_some()
                         || crate::menus::anvil_block(block.key())
                         || crate::menus::container_block(block.key())
                     {
@@ -610,11 +621,16 @@ impl State {
             let world_lifecycle = lifecycle.clone();
             Some(Arc::new(
                 startup_work(lifecycle, stop, "open world", move || {
-                    let seed = crate::world_generation::prepare(&path, normal, configured)?;
-                    tracing::info!(level = %level_name, generator = level_type, seed = seed as i64, "Opening world");
-                    let generator = palette.map_or(Generator::Flat, |palette| {
-                        Generator::Normal(NormalGenerator::new(seed, palette))
-                    });
+                    let prepared = crate::world_generation::prepare(&path, normal, configured)?;
+                    let seed = prepared.seed;
+                    tracing::info!(level = %level_name, generator = level_type, version = ?prepared.normal_version, seed = seed as i64, "Opening world");
+                    let generator = match (palette, prepared.normal_version) {
+                        (None, None) => Generator::Flat,
+                        (Some(palette), Some(version)) => {
+                            Generator::Normal(NormalGenerator::with_version(seed, palette, version))
+                        }
+                        _ => return Err("world generator and biome palette disagree".into()),
+                    };
                     World::new(
                         seed,
                         Dimension::Overworld,
@@ -844,6 +860,11 @@ impl State {
                 });
             }
         }
+        if let Some(catalog) = &blocks {
+            for level in world.iter().chain(realms.iter().map(|realm| &realm.world)) {
+                level.redstone.bind(catalog);
+            }
+        }
         let tick = Arc::new(AtomicU64::new(0));
         let worlds: Arc<[crate::plugin_services::NativeWorld]> = world
             .as_ref()
@@ -998,6 +1019,8 @@ impl State {
             mobs,
             auth,
             players,
+            throwables: crate::players::throwables::Throwables::new(Arc::clone(&entity_ids)),
+            fishing: crate::fishing::Fishing::new(entity_ids),
             queries,
             native_read_budget,
             player_control_budget: crate::player_control::ControlBudget::default(),
@@ -1609,6 +1632,9 @@ pub struct World {
     cache: Arc<Mutex<ChunkCache>>,
     frames: Mutex<chunk_frames::Frames>,
     light_queue: Arc<relight::Queue>,
+    fluids: Arc<fluids::Queue>,
+    gravity: Arc<gravity::Queue>,
+    redstone: Arc<redstone::Queue>,
     environment_loading: AtomicBool,
     workers: ChunkWorkers,
     inflight: Arc<Semaphore>,
@@ -1666,7 +1692,17 @@ impl World {
         }
         Ok(())
     }
+    pub(crate) fn biome_at(&self, x: i32, z: i32) -> i32 {
+        let (x,z) = (i64::from(x), i64::from(z));
+        match self.generator {
+            Generator::Flat => self.data.plains_biome,
+            Generator::Normal(g) => g.biome_at(x,z),
+            Generator::Nether(g) => g.biome_at(x,z),
+            Generator::End(g) => g.biome_at(x,z),
+        }
+    }
     pub fn spawn(&self) -> SpawnPoint {
+        if self.dimension==Dimension::Overworld && let Some(spawn)=self.players.rules().spawn(){return spawn;}
         self.store.metadata().map_or_else(
             || SpawnPoint {
                 dimension: "minecraft:overworld".into(),
@@ -1701,6 +1737,30 @@ impl World {
         })
         .await??
     }
+    pub(crate) fn nearby_chunks(&self, x: f64, z: f64) -> Result<Vec<Arc<Chunk>>> {
+        self.check_available()?;
+        let (cx, cz) = crate::world_view::center(x, z);
+        let mut cache = self.cache.lock().map_err(|_| "chunk cache lock poisoned")?;
+        let mut chunks = Vec::with_capacity(9);
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if let Some(chunk) = cache.get(cx + dx, cz + dz) {
+                    chunks.push(chunk);
+                }
+            }
+        }
+        Ok(chunks)
+    }
+
+    pub(crate) fn chunk_index(&self) -> Result<zerqon_world::ChunkIndex> {
+        self.check_available()?;
+        Ok(self
+            .cache
+            .lock()
+            .map_err(|_| "chunk cache lock poisoned")?
+            .indexed_snapshot())
+    }
+
     pub fn cached_chunks(&self) -> Result<Vec<Arc<Chunk>>> {
         self.check_available()?;
         Ok(self
@@ -1775,6 +1835,7 @@ impl World {
 
     pub async fn chunk(&self, x: i32, z: i32) -> Result<Arc<Chunk>> {
         self.check_available()?;
+        let redstone = Arc::clone(&self.redstone);
         let store = Arc::clone(&self.store);
         let cache = Arc::clone(&self.cache);
         let data = Arc::clone(&self.data);
@@ -1791,6 +1852,7 @@ impl World {
             }
             let chunk = Arc::new(load_or_generate(&store, x, z, &data, generator)?);
             validate_chunk(&chunk, &data)?;
+            redstone.loaded(&chunk, &data);
             cache
                 .lock()
                 .map_err(|_| "cache lock poisoned")?
@@ -1815,6 +1877,7 @@ impl World {
         let path = store.root().to_owned();
         let path = path.as_path();
         let store = Arc::new(store);
+        if dimension==Dimension::Overworld {players.rules().open(&store)?;}
         let failed = Arc::new(AtomicBool::new(false));
         if settings.world_sync_interval_ms > 0 {
             store.set_deferred_sync(true);
@@ -1840,6 +1903,9 @@ impl World {
         Ok(Self {
             seed,
             portals: crate::portals::PortalIndex::open(path),
+            fluids: Arc::new(fluids::Queue::open(path, store.uuid()?, dimension)?),
+            gravity: Arc::default(),
+            redstone: Arc::new(redstone::Queue::open(path, store.uuid()?, dimension)?),
             cooking_epoch: Uuid::new_v4().as_u128() as u64,
             daylight,
             dimension,
@@ -1943,6 +2009,7 @@ impl World {
                     let failed = Arc::clone(&world.failed);
                     let generator = world.generator;
                     let dimension = world.dimension;
+                    let redstone = Arc::clone(&world.redstone);
                     let ticket = world.workers.try_submit(move || {
                         snapshot.mark();
                         let _guard = stripes[stripe(x, z)].lock().map_err(|_| {
@@ -1961,6 +2028,7 @@ impl World {
                         } else {
                             let chunk = Arc::new(load_or_generate(&store, x, z, &data, generator)?);
                             validate_chunk(&chunk, &data)?;
+                            redstone.loaded(&chunk, &data);
                             cache
                                 .lock()
                                 .map_err(|_| {
@@ -2034,6 +2102,9 @@ impl World {
         }
         let players = self.players.clone();
         let light_queue = Arc::clone(&self.light_queue);
+        let fluids = Arc::clone(&self.fluids);
+        let redstone = Arc::clone(&self.redstone);
+        let gravity = Arc::clone(&self.gravity);
         let dimension = self.dimension;
         let shutdown = self.shutdown.clone();
         let failed = Arc::clone(&self.failed);
@@ -2106,6 +2177,16 @@ impl World {
             match cache.lock() {
                 Ok(mut cache) => {
                     cache.insert(Arc::new(chunk));
+                    if old != block {
+                        let pos = [x, y, z];
+                        if fluids.changed(&data, &mut cache, [(pos, block)]).is_err()
+                            || redstone.changed(&mut cache, [(pos, old, block)]).is_err()
+                        {
+                            fail_world(&failed, &shutdown);
+                            return Err(zerqon_world::WorldError::StorageUnavailable);
+                        }
+                        gravity.changed(pos);
+                    }
                 }
                 Err(_) => {
                     fail_world(&failed, &shutdown);

@@ -5,7 +5,9 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-use zerqon_world::{NORMAL_GENERATION_GUARD, WorldStore};
+use zerqon_world::{
+    NORMAL_GENERATION_GUARD, NORMAL_GENERATION_GUARD_V2, NormalVersion, WorldStore,
+};
 
 const BINDING: &str = "normal-generator.json";
 const GUARD: &str = "IMPORT_INCOMPLETE";
@@ -19,7 +21,13 @@ struct Binding {
     seed: u64,
 }
 
-pub fn prepare(path: &Path, normal: bool, configured: Option<u64>) -> Result<u64> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct PreparedWorld {
+    pub seed: u64,
+    pub normal_version: Option<NormalVersion>,
+}
+
+pub fn prepare(path: &Path, normal: bool, configured: Option<u64>) -> Result<PreparedWorld> {
     let exists = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => true,
         Ok(_) => return Err("world path must be a regular directory".into()),
@@ -31,10 +39,18 @@ pub fn prepare(path: &Path, normal: bool, configured: Option<u64>) -> Result<u64
         let binding = read_optional(&binding_path)?;
         let guard = read_optional(&path.join(GUARD))?;
         if !normal {
-            if binding.is_some() || guard.as_deref() == Some(NORMAL_GENERATION_GUARD) {
+            if binding.is_some()
+                || matches!(
+                    guard.as_deref(),
+                    Some(NORMAL_GENERATION_GUARD | NORMAL_GENERATION_GUARD_V2)
+                )
+            {
                 return Err("this world requires level-type=normal".into());
             }
-            return Ok(configured.unwrap_or(0));
+            return Ok(PreparedWorld {
+                seed: configured.unwrap_or(0),
+                normal_version: None,
+            });
         }
         let Some(binding) = binding else {
             return Err(
@@ -42,23 +58,33 @@ pub fn prepare(path: &Path, normal: bool, configured: Option<u64>) -> Result<u64
             );
         };
         let binding: Binding = serde_json::from_slice(&binding)?;
-        if binding.version != 1 || binding.minecraft != "26.3" || binding.protocol != 777 {
+        if binding.minecraft != "26.3" || binding.protocol != 777 {
             return Err("normal generator version differs from this world".into());
         }
-        if guard.as_deref() != Some(NORMAL_GENERATION_GUARD) {
-            return Err("normal world downgrade guard is missing or invalid".into());
-        }
+        let version = match (binding.version, guard.as_deref()) {
+            (1, Some(NORMAL_GENERATION_GUARD)) => NormalVersion::V1,
+            (2, Some(NORMAL_GENERATION_GUARD_V2)) => NormalVersion::V2,
+            _ => {
+                return Err("normal world generator version and downgrade guard must match".into());
+            }
+        };
         if configured.is_some_and(|seed| seed != binding.seed) {
             tracing::warn!(
                 seed = binding.seed as i64,
                 "level-seed differs from the existing world; keeping the world's own seed"
             );
         }
-        return Ok(binding.seed);
+        return Ok(PreparedWorld {
+            seed: binding.seed,
+            normal_version: Some(version),
+        });
     }
     let seed = configured.unwrap_or_else(|| uuid::Uuid::new_v4().as_u64_pair().0);
     if !normal {
-        return Ok(seed);
+        return Ok(PreparedWorld {
+            seed,
+            normal_version: None,
+        });
     }
     let parent = path
         .parent()
@@ -70,20 +96,23 @@ pub fn prepare(path: &Path, normal: bool, configured: Option<u64>) -> Result<u64
         .tempdir_in(parent)?;
     let store = WorldStore::open(stage.path())?;
     let binding = Binding {
-        version: 1,
+        version: 2,
         minecraft: "26.3".into(),
         protocol: 777,
         seed,
     };
     write_synced(&stage.path().join(BINDING), &serde_json::to_vec(&binding)?)?;
-    write_synced(&stage.path().join(GUARD), NORMAL_GENERATION_GUARD)?;
+    write_synced(&stage.path().join(GUARD), NORMAL_GENERATION_GUARD_V2)?;
     drop(store);
     #[cfg(unix)]
     File::open(stage.path())?.sync_all()?;
     publish(stage.path(), path)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
-    Ok(seed)
+    Ok(PreparedWorld {
+        seed,
+        normal_version: Some(NormalVersion::V2),
+    })
 }
 
 fn publish(stage: &Path, destination: &Path) -> Result<()> {
@@ -126,18 +155,50 @@ mod tests {
     fn normal_world_pins_seed_type_and_guard_across_reopen() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("world");
-        assert_eq!(prepare(&path, true, Some(73)).unwrap(), 73);
+        let pinned = PreparedWorld {
+            seed: 73,
+            normal_version: Some(NormalVersion::V2),
+        };
+        assert_eq!(prepare(&path, true, Some(73)).unwrap(), pinned);
         let store = WorldStore::open(&path).unwrap();
         let id = store.uuid().unwrap();
         drop(store);
-        assert_eq!(prepare(&path, true, Some(73)).unwrap(), 73);
+        assert_eq!(prepare(&path, true, Some(73)).unwrap(), pinned);
         assert_eq!(WorldStore::open(&path).unwrap().uuid().unwrap(), id);
-        assert_eq!(prepare(&path, true, Some(74)).unwrap(), 73);
-        assert_eq!(prepare(&path, true, None).unwrap(), 73);
+        assert_eq!(prepare(&path, true, Some(74)).unwrap(), pinned);
+        assert_eq!(prepare(&path, true, None).unwrap(), pinned);
         assert!(prepare(&path, false, Some(73)).is_err());
-        assert_eq!(fs::read(path.join(GUARD)).unwrap(), NORMAL_GENERATION_GUARD);
+        assert_eq!(
+            fs::read(path.join(GUARD)).unwrap(),
+            NORMAL_GENERATION_GUARD_V2
+        );
         fs::remove_file(path.join("chunks.redb")).unwrap();
         assert!(WorldStore::open(&path).is_err());
+    }
+
+    #[test]
+    fn normal_guard_must_match_generator_and_does_not_authorize_another_version() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("world");
+        prepare(&path, true, Some(12)).unwrap();
+        let binding = fs::read(path.join(BINDING)).unwrap();
+        fs::write(path.join(GUARD), NORMAL_GENERATION_GUARD).unwrap();
+        assert!(prepare(&path, true, None).is_err());
+        assert_eq!(fs::read(path.join(BINDING)).unwrap(), binding);
+        for version in [1, 3] {
+            let invalid = Binding {
+                version,
+                minecraft: "26.3".into(),
+                protocol: 777,
+                seed: 12,
+            };
+            fs::write(path.join(BINDING), serde_json::to_vec(&invalid).unwrap()).unwrap();
+            fs::write(path.join(GUARD), NORMAL_GENERATION_GUARD_V2).unwrap();
+            assert!(prepare(&path, true, None).is_err());
+        }
+        fs::remove_file(path.join(BINDING)).unwrap();
+        assert!(prepare(&path, false, None).is_err());
+        assert!(prepare(&path, true, None).is_err());
     }
 
     #[test]

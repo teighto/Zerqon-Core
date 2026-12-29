@@ -1,74 +1,151 @@
-# Проверка Java-плагинов на локальном хосте
+<a id="проверка-java-плагинов-на-локальном-хосте"></a>
+# Какие Java-плагины удалось запустить
 
-20 декабря 2026 года, Windows x64, Java 25.0.4, Zerqon Java Host 0.0.1, JSON-протокол 2. В процессе загружен Paper API `26.3.build.242-stable`. Массовая проверка девяти выпусков использует изолированные процессы Java. Дополнительная проверка PlaceholderAPI запускает Rust-сервер и клиента на loopback.
+Без отдельных разрешений ни один из девяти плагинов с Modrinth не
+включился. Для **PlaceholderAPI 2.12.3** проверили ещё один вариант —
+разрешили конкретный JAR по его хешу. На Rust-сервере плагин показал
+реальное число игроков до входа, во время игры и после выхода.
+
+Проверки прошли 20 декабря 2026 года на Windows x64 с Java 25.0.4,
+Zerqon Java Host 0.0.1, JSON-протоколом 2 и Paper API `26.3.build.242-stable`.
+Девять выпусков проверяли в отдельных процессах Java. Для проверки команд
+PlaceholderAPI запустили сервер и клиента на одном компьютере.
 
 ## Контрольный плагин
 
-`PaperProbe` собран через `javac --release 21` с [Paper API 1.21.11, сборка 92](https://artifactory.papermc.io/artifactory/api/storage/universe/io/papermc/paper/paper-api/1.21.11-R0.1-SNAPSHOT/paper-api-1.21.11-R0.1-20261212.192922-92.jar). В compile classpath нет моста или Paper API 26.3. Общие библиотеки взяты из поставки проекта.
+Тестовый `PaperProbe` собрали командой `javac --release 21` с
+[Paper API 1.21.11, сборка 92](https://artifactory.papermc.io/artifactory/api/storage/universe/io/papermc/paper/paper-api/1.21.11-R0.1-SNAPSHOT/paper-api-1.21.11-R0.1-20261212.192922-92.jar).
+Взяли общие библиотеки из проекта. При компиляции не подключали мост
+и Paper API 26.3.
 
-По умолчанию хост требует `api-version: '26.3'`. При `paper_1_21_11_preview = true` в корне `server.settings` хост дополнительно допускает точное значение `'1.21.11'`. Для автономного запуска хоста используется JVM-параметр `-Dzerqon.paper.experimental-1-21=true`. Для декларации `'1.13'` нужна также явная запись SHA-512 в локальном списке совместимости. Включать режим следует только для доверенных плагинов. Преобразования байткода, NMS и отдельной среды выполнения Paper 1.21.11 в этом режиме нет.
+По умолчанию хост требует `api-version: '26.3'`. Если ты добавишь
+`paper_1_21_11_preview = true` в начало `server.settings`, хост
+примет и точную версию `'1.21.11'`. При отдельном запуске JVM используй
+`-Dzerqon.paper.experimental-1-21=true`. Версия `'1.13'` требует ещё и
+совпадения SHA-512. Хост оставляет API 26.3, не преобразует байткод
+и не поддерживает NMS. Отдельная среда Paper 1.21.11 не запускается.
 
-| Проверка | Фактический результат |
+| Что проверили | Что получилось |
 |---|---|
-| Проверка декларации API | Без опции 1.21.11 отклонена. С опцией 1.21.11 принята, версии 1.12, 1.13, 1.21.4, 26.4 и отсутствие версии отклонены |
-| Загрузка и активация | Контрольный плагин включён, вызван `onEnable`, сохранён YAML с полем `enabled: true` |
-| Синхронный планировщик, команды и псевдоним | За три тика два повтора и одна отложенная задача. Ответ на `/p` равен `hello:2:1:CONSOLE:p` |
-| События | `/probe event` дал `lowmonitor:true`. Низкий приоритет отменил событие, обработчик с `ignoreCancelled` пропущен, монитор вызван |
-| Выключение | Получен ответ с `enabled=false`, процесс завершился с кодом 0 |
+| Версия API | Без опции хост отклонил 1.21.11. С опцией принял 1.21.11, отклонил 1.12, 1.13 без хеша, 1.21.4, 26.4 и JAR без версии. |
+| Запуск | Хост вызвал `onEnable`. Плагин сохранил YAML с полем `enabled: true`. |
+| Задачи и псевдонимы | За три тика повторяемая задача сработала дважды, отложенная один раз. Ответ на `/p` — `hello:2:1:CONSOLE:p`. |
+| События | На `/probe event` получен ответ `lowmonitor:true`. Обработчик низкого приоритета отменил событие. Обработчик с `ignoreCancelled` не вызвался, монитор вызвался. |
+| Выключение | Хост вернул `enabled=false` и завершился с кодом 0. |
 
-Отдельные проверки моста охватывают `Server.getConsoleSender()`, запись строк и Adventure-компонентов в журнал, очистку после сбоя конструктора, откат неудачного включения и зависимости. При ошибке конструктора мост сообщает тип первопричины и имя отсутствующего API при наличии диагностики моста.
+Отдельно проверили `Server.getConsoleSender()`, запись строк и компонентов
+Adventure в журнал, зависимости и очистку после сбоя конструктора или
+включения плагина. Если конструктор падает, мост указывает тип исходной
+ошибки и, когда причина известна, имя недоступного метода.
 
 ## Девять публичных выпусков
 
-Все JAR взяты с Modrinth из выпусков, отмеченных для MC 1.21.11 и Bukkit, Spigot или Paper. [Фиксированные URL и SHA-512](../tools/paper-bridge/tests/releases.lock.json) соответствуют проверенным байтам. Файлы переименованы согласно формату имени Java Host. Код и `plugin.yml` не изменялись.
+На Modrinth выбрали выпуски для Minecraft 1.21.11 и Bukkit, Spigot или
+Paper. Для каждого сохранили [URL и SHA-512](../tools/paper-bridge/tests/releases.lock.json).
+Файлы переименовали по правилам Java Host. Код и `plugin.yml` не меняли.
 
-В режиме по умолчанию все девять JAR отклонены на проверке `api-version`. С одной опцией предварительной совместимости и без списка SHA-512 **0 из 9 включились**. На каждую тестовую команду хост вернул `plugin not found`. Работоспособность хоста после отказа проверялась через `list`, `tick`, вызов команды, `shutdown` и код завершения процесса.
+В обычном режиме все девять JAR не прошли проверку `api-version`.
+В таблице показан результат с включённым preview без списка разрешённых
+хешей. На каждую команду хост ответил `plugin not found`. После отказа
+проверили `list`, `tick`, команды, `shutdown` и код выхода процесса.
 
-| Плагин и лицензия | api-version | Команда | Причина отказа в режиме предварительной совместимости |
+| Плагин и лицензия | api-version | Команда | Почему не запустился |
 |---|---|---|---|
-| [LuckPerms 5.5.95 Bukkit](https://modrinth.com/plugin/luckperms/version/kDV5uNjT), MIT | 1.13 | `/lp listgroups` | Декларация API |
-| [PlaceholderAPI 2.12.3](https://modrinth.com/plugin/placeholderapi/version/pIvQcXW8), GPL-3.0-only | 1.13 | `/papi list` | Декларация API |
-| [DeluxeMenus 1.14.1](https://modrinth.com/plugin/deluxemenus/version/PNKQ6RMs), MIT | 1.13 | `/dm list` | Декларация API |
-| [WorldEdit 7.4.6](https://modrinth.com/plugin/worldedit/version/YFnqiUlL), GPL-3.0-only | 1.21.4 | `/worldedit version` | Декларация API |
-| [WorldGuard 7.0.17](https://modrinth.com/plugin/worldguard/version/pI4UHLJL), LGPL-3.0-only | 1.21.11 | `/worldguard version` | Прошёл проверку версии. Обязательная зависимость WorldEdit не загрузилась |
-| [EssentialsX 2.22.0](https://modrinth.com/plugin/essentialsx/version/nY6VN1XH), GPL-3.0-only | 1.13 | `/list` | Декларация API |
-| [TAB 6.3.0](https://modrinth.com/plugin/tab-was-taken/version/mhcHVbI0), Apache-2.0 | 1.13 | `/tab list` | Декларация API |
-| [ViaVersion 5.13.2](https://modrinth.com/plugin/viaversion/version/kKCCUxhD), GPL-3.0-or-later | 1.13 | `/viaversion list` | Декларация API |
-| [ViaBackwards 5.13.2](https://modrinth.com/plugin/viabackwards/version/dEwi3U1a), GPL-3.0-only | 1.13 | `/viabackwards help` | Декларация API |
+| [LuckPerms 5.5.95 Bukkit](https://modrinth.com/plugin/luckperms/version/kDV5uNjT), MIT | 1.13 | `/lp listgroups` | Версия API |
+| [PlaceholderAPI 2.12.3](https://modrinth.com/plugin/placeholderapi/version/pIvQcXW8), GPL-3.0-only | 1.13 | `/papi list` | Версия API |
+| [DeluxeMenus 1.14.1](https://modrinth.com/plugin/deluxemenus/version/PNKQ6RMs), MIT | 1.13 | `/dm list` | Версия API |
+| [WorldEdit 7.4.6](https://modrinth.com/plugin/worldedit/version/YFnqiUlL), GPL-3.0-only | 1.21.4 | `/worldedit version` | Версия API |
+| [WorldGuard 7.0.17](https://modrinth.com/plugin/worldguard/version/pI4UHLJL), LGPL-3.0-only | 1.21.11 | `/worldguard version` | Версия подходит, но нужен WorldEdit |
+| [EssentialsX 2.22.0](https://modrinth.com/plugin/essentialsx/version/nY6VN1XH), GPL-3.0-only | 1.13 | `/list` | Версия API |
+| [TAB 6.3.0](https://modrinth.com/plugin/tab-was-taken/version/mhcHVbI0), Apache-2.0 | 1.13 | `/tab list` | Версия API |
+| [ViaVersion 5.13.2](https://modrinth.com/plugin/viaversion/version/kKCCUxhD), GPL-3.0-or-later | 1.13 | `/viaversion list` | Версия API |
+| [ViaBackwards 5.13.2](https://modrinth.com/plugin/viabackwards/version/dEwi3U1a), GPL-3.0-only | 1.13 | `/viabackwards help` | Версия API |
 
 ## PlaceholderAPI на Rust-сервере
 
-В отдельном запуске неизменённого [PlaceholderAPI 2.12.3](https://modrinth.com/plugin/placeholderapi/version/pIvQcXW8) проверены регистрация команды, регистрация [внутреннего расширения](https://github.com/PlaceholderAPI/PlaceholderAPI/wiki/PlaceholderExpansion), подстановка в строку и отслеживание реальных сессий. Потребитель `PlaceholderConsumer.java` компилируется с `--release 21` против Paper API 1.21.11 и JAR PlaceholderAPI. Он объявляет обязательную зависимость от PlaceholderAPI. Встроенных расширений самого PlaceholderAPI для этой проверки не требуется.
+Для отдельного теста взяли тот же [PlaceholderAPI 2.12.3](https://modrinth.com/plugin/placeholderapi/version/pIvQcXW8).
+Собрали второй плагин `PlaceholderConsumer.java` с `--release 21`, Paper API
+1.21.11 и JAR PlaceholderAPI. Он требует PlaceholderAPI и регистрирует
+своё [внутреннее расширение](https://github.com/PlaceholderAPI/PlaceholderAPI/wiki/PlaceholderExpansion)
+`zerqon`. Скачивать дополнительные расширения для теста не нужно.
 
 | Проверка | Результат |
 |---|---|
-| Проверка разрешения | Без preview, с неверным хешем и с некорректной строкой хост отклонил 1.13 |
-| Загрузка | При совпадении хеша Rust сообщил о загрузке `placeholderapi`, затем `consumer` |
-| `/papi version`, `/papi list` | Получены версия `2.12.3` и активное расширение `zerqon` |
-| `/papi parse --null %zerqon_online%` | До входа 0, после входа клиента протокола 777 и получения 9 чанков 1, после выхода 0 |
-| Команда зависимого плагина `/consume %zerqon_server%/%zerqon_online%/%zerqon_unknown%` | `Zerqon/1/%zerqon_unknown%`. Зарегистрированные параметры раскрыты, неизвестный сохранён |
-| Остановка | Сервер завершился штатно с кодом 0 |
+| Разрешение | Без preview, с неверным хешем или с ошибкой в строке хост отклонил плагин для 1.13. |
+| Загрузка | При совпадении хеша сервер сначала загрузил `placeholderapi`, затем `consumer`. |
+| `/papi version` и `/papi list` | Версия `2.12.3`, активно расширение `zerqon`. |
+| `/papi parse --null %zerqon_online%` | До входа 0. Клиент протокола 777 вошёл и получил 9 чанков — стало 1. После выхода снова 0. |
+| `/consume %zerqon_server%/%zerqon_online%/%zerqon_unknown%` | Получили `Zerqon/1/%zerqon_unknown%`. Неизвестный параметр остался в строке. |
+| Остановка | Сервер завершился с кодом 0. |
 
-Условие для этого запуска — включённая настройка `paper_1_21_11_preview` и локальный файл `config/paper-compatibility` в каталоге сервера. Для каждой явно проверенной сборки с декларацией 1.13 используется отдельная строка `1.13 <SHA-512>`. Между полями один пробел. Допускаются пустые строки и комментарии с `#`, максимальный размер файла 16 КиБ. Хеш именно протестированного JAR можно взять из [releases.lock.json](../tools/paper-bridge/tests/releases.lock.json) в поле `placeholderapi.sha512`. Обновлённый файл JAR потребует повторной проверки и нового разрешения. Удаление строки и перезапуск возвращают запрет этого артефакта. Плагины выполняются с полномочиями процесса. Список разрешений не заменяет изоляцию и не гарантирует безопасность кода.
+### Как разрешить проверенный JAR
 
-В тестовом профиле отключены eCloud, обновления и bStats, оставлена включённой штатная проверка расширений. Доступ к внешним ресурсам ограничен прокси Java. Прямая проба JVM зафиксировала отказ в загрузке удалённого списка для проверки вредоносных расширений. Защитные проверки не изменялись. Внешние расширения, загрузка из eCloud, модификации игрового состояния и работа под нагрузкой в этой проверке не оценивались.
+1. Включи `paper_1_21_11_preview` и создай в каталоге сервера файл
+   `config/paper-compatibility`.
+2. Проверь SHA-512 своего JAR. Для протестированной сборки хеш указан
+   в поле `placeholderapi.sha512` файла [releases.lock.json](../tools/paper-bridge/tests/releases.lock.json).
+3. Запиши строку `1.13 <SHA-512>`. Замени поле в скобках хешем, оставь
+   один пробел между версией и хешем. Для каждого JAR нужна отдельная
+   строка. Можно добавлять пустые строки и комментарии с `#`. Размер
+   файла ограничен 16 КиБ.
+4. Перезапусти сервер. Если заменишь JAR, проверь новый файл и добавь
+   его хеш. Чтобы отозвать разрешение, удали строку и перезапусти сервер.
 
-Мост вызывает `ServerLoadEvent.STARTUP` при первом завершении загрузки Paper-плагинов. Дочерние права вычисляются из деклараций при включении и выключении. Контрольные тесты охватывают вложенные положительные и отрицательные связи и удаление прав. Синхронные задачи `GlobalRegionScheduler` и `RegionScheduler` обрабатываются на единственном потоке хоста. [AsyncScheduler](https://javadocs.papermc.io/paper/26.3/io/papermc/paper/threadedregions/scheduler/AsyncScheduler.html) использует два рабочих потока без доступа к native-контексту. Лимит новых планировщиков Paper — суммарно 4096 задач. Проверены отмена и повторение, очередь на следующий тик, возврат из фонового вызова на основной поток и отмена при выгрузке. Параллельное исполнение регионов Folia и `EntityScheduler` не реализованы.
+Разрешай только плагины, которым доверяешь. Хеш помогает узнать конкретную
+сборку. Плагин по-прежнему может выполнять код с правами процесса Java.
 
-### Дополнительная диагностика в отдельной копии до доработки моста
+В тесте отключили eCloud, обновления и bStats. Проверку расширений
+оставили включённой. Из-за ограничений сети JVM не смогла скачать список
+вредоносных расширений. Внешние расширения, загрузку из eCloud, изменения
+в игре и работу под нагрузкой здесь не проверяли.
 
-В исследовательской сборке на время прогона принимались также декларации 1.13 и 1.21.4. Ни одна из них не разрешена безусловно в текущей поставке. Ниже зафиксированы первоначальные причины отказов.
+### Что ещё проверили в мосте
 
-* LuckPerms пытался скачать зависимости через Maven. При недоступной внешней сети не найден `me.lucko.luckperms.lib.adventure.translation.Translator`. Требуется отдельное испытание с заранее подготовленными зависимостями.
-* PlaceholderAPI требует `Server.getRegionScheduler()`. DeluxeMenus сообщил об отсутствии интеграции с PlaceholderAPI и NMS, при выключении вызвал неподдерживаемый `Server.getMessenger()`.
-* WorldEdit остановился на `Server.getHelpMap()`. WorldGuard остался без зависимости.
-* EssentialsX требует дочерние разрешения для `essentials.*`.
-* TAB после реализации `Server.getConsoleSender()` зарегистрировал `/tab` и вернул `enabled=true`. В журнале плагин сообщил о сбое внутренней инициализации для Paper 26.3. Команда не дала ответа. Это неудачная проверка работоспособности.
-* ViaVersion требует `io.netty.util.concurrent.GenericFutureListener`. ViaBackwards остался без зависимости. Совместимость с сетевым стеком Rust этими пробами не подтверждена.
+Когда первая загрузка плагинов Paper заканчивается, мост отправляет
+`ServerLoadEvent.STARTUP`. При включении и выключении он пересчитывает
+дочерние права. Тесты охватывают вложенные разрешения, запреты и удаление прав.
+
+`GlobalRegionScheduler` и `RegionScheduler` выполняют задачи на общем
+потоке хоста. У [AsyncScheduler](https://javadocs.papermc.io/paper/26.3/io/papermc/paper/threadedregions/scheduler/AsyncScheduler.html)
+два рабочих потока без доступа к запросам Rust. У трёх планировщиков
+общий лимит 4096 задач. Проверили повторение, отмену, перенос на следующий
+тик, возврат из фонового вызова на основной поток и отмену при выгрузке.
+Параллельные регионы Folia и `EntityScheduler` не поддерживаются.
+
+<a id="дополнительная-диагностика-в-отдельной-копии-до-доработки-моста"></a>
+### Где останавливались плагины до доработки моста
+
+В отдельной копии на время теста разрешили версии 1.13 и 1.21.4.
+В обычной поставке такого общего разрешения нет.
+
+* LuckPerms попытался скачать зависимости через Maven. Без сети не нашёл
+  `me.lucko.luckperms.lib.adventure.translation.Translator`. Проверку с заранее
+  скачанными зависимостями ещё не проводили.
+* PlaceholderAPI понадобился `Server.getRegionScheduler()`. Этот вызов теперь
+  работает. DeluxeMenus сообщил, что ему нужны PlaceholderAPI и NMS,
+  а при выключении вызвал неподдерживаемый `Server.getMessenger()`.
+* WorldEdit остановился на `Server.getHelpMap()`. Без WorldEdit не стартовал WorldGuard.
+* EssentialsX потребовал дочерние права для `essentials.*`. После доработки
+  этого механизма полную работу EssentialsX не проверяли.
+* TAB после добавления `Server.getConsoleSender()` зарегистрировал `/tab`
+  и вернул `enabled=true`. При этом журнал показал ошибку запуска для
+  Paper 26.3. Команда не ответила, поэтому тест не прошёл.
+* ViaVersion потребовал `io.netty.util.concurrent.GenericFutureListener`.
+  ViaBackwards остался без зависимости. Совместимость с сетью Rust не подтверждена.
 
 ## Повторение
 
-Нужны JDK 25 в PATH, Python 3 и собранный Java Host с библиотеками проекта. Запускайте в тестовой среде. Плагины выполняются с правами текущего пользователя. Сценарий убирает лишние переменные окружения, подменяет домашний каталог процесса на временный и направляет Java HTTP(S)/SOCKS на локальный порт 1. Эти меры не обеспечивают изоляцию на уровне ОС.
+Запускай тесты из корня проекта в отдельной среде. Нужны Python 3 и
+JDK 25 в PATH, а также собранный Java Host с библиотеками. Скрипт очищает
+лишние переменные окружения, задаёт временную домашнюю папку и направляет
+Java HTTP(S)/SOCKS на локальный порт 1. Это не обеспечивает изоляцию на уровне ОС.
+
+Для `probe_placeholder.py` нужны Python 3.11+, данные из
+`python scripts/prepare-data.py`, библиотеки из
+`python scripts/build-java-plugins.py` и сервер в `target/release`.
+Другой путь укажи через `--server`. Перед запуском прочитай
+[Minecraft EULA](https://aka.ms/MinecraftEULA). Скрипт создаёт временный
+локальный offline-сервер с `eula=true`.
 
 ```powershell
 python tools/paper-bridge/tests/probe_releases.py --control --fetch
@@ -77,6 +154,12 @@ python tools/paper-bridge/tests/probe_releases.py --experimental
 python tools/paper-bridge/tests/probe_placeholder.py --fetch
 ```
 
-Флаг `--fetch` скачивает только отсутствующие зависимости. Без него сценарий использует локальные файлы и заново сверяет контрольные суммы. `--control` завершается ошибкой при расхождении с ожидаемым поведением контрольного плагина. Прогоны публичных JAR записывают результаты в `target/validation/plugins/default.json` и `experimental.json`. Код 0 в этих двух прогонах означает, что хост ответил на запросы и завершился штатно. Результат каждого плагина проверяется по полям `enabled`, `error`, `actions` и журналу `stderr`.
+Флаг `--fetch` скачивает только недостающие файлы. Без него скрипт заново
+сверяет контрольные суммы файлов из кэша. С `--control` любое расхождение
+с ожидаемым результатом завершает проверку с ошибкой.
 
-Для `probe_placeholder.py` нужны Python 3.11+, подготовленные данные `python scripts/prepare-data.py`, библиотеки из `python scripts/build-java-plugins.py` и сервер в `target/release` либо путь через `--server`. Тест запускает временный локальный offline-сервер с `eula=true` и оставляет журнал в `target/validation/plugins/placeholder-live.log`. Перед запуском ознакомьтесь с [Minecraft EULA](https://aka.ms/MinecraftEULA).
+Результаты двух запусков для публичных JAR лежат в
+`target/validation/plugins/default.json` и `experimental.json`.
+Код 0 означает, что хост ответил и завершился штатно. Для каждого
+плагина смотри `enabled`, `error`, `actions` и журнал `stderr`.
+Журнал теста PlaceholderAPI — `target/validation/plugins/placeholder-live.log`.

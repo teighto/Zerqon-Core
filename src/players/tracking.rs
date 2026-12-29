@@ -3,9 +3,18 @@
 //! list updates remain global, including for different dimensions.
 use super::*;
 use std::{cell::OnceCell, collections::HashMap};
+mod relative;
 mod visibility;
 
 type Cell = (Dimension, i32, i32);
+
+/// The immutable player snapshot and its visibility bits share the same
+/// publication lock. A bit index is the UUID order of this exact snapshot.
+#[derive(Default)]
+pub(super) struct Frame {
+    pub(super) members: BTreeMap<Uuid, ReplicatedPlayer>,
+    matrix: Option<Vec<u64>>,
+}
 
 #[derive(Default)]
 struct Row<'a> {
@@ -14,6 +23,7 @@ struct Row<'a> {
     spawn: OnceCell<PacketBatch>,
     movement: OnceCell<Vec<Bytes>>,
     latency: OnceCell<Bytes>,
+    compact_motion: bool,
 }
 
 impl Row<'_> {
@@ -38,15 +48,22 @@ impl Row<'_> {
     fn movement(&self, before: &ReplicatedPlayer, player: &ReplicatedPlayer) -> &[Bytes] {
         self.movement.get_or_init(|| {
             let mut packets = Vec::with_capacity(2);
+            let relative = self
+                .compact_motion
+                .then(|| relative::movement(player.id, before.position, player.position))
+                .flatten();
             packets.push(
-                entity_packets::position_sync(
-                    player.id,
-                    player.position.xyz,
-                    player.position.yaw,
-                    player.position.pitch,
-                    player.position.on_ground,
-                )
-                .into(),
+                relative
+                    .unwrap_or_else(|| {
+                        entity_packets::position_sync(
+                            player.id,
+                            player.position.xyz,
+                            player.position.yaw,
+                            player.position.pitch,
+                            player.position.on_ground,
+                        )
+                    })
+                    .into(),
             );
             // Spawn includes head yaw. A retained observer needs another
             // angle packet only when the quantized network value changes.
@@ -286,6 +303,8 @@ impl<'a> Plan<'a> {
                 Row {
                     before,
                     after: Some(player),
+                    // Bound bandwidth once a world needs spatial indexing.
+                    compact_motion: current.len() >= 128,
                     ..Row::default()
                 },
             ));
@@ -754,11 +773,13 @@ fn indexed_visibility_matches_full_scan_after_moves_quits_and_reconnections() {
 
 pub(super) fn publish(
     players: &Players,
-    previous: &BTreeMap<Uuid, ReplicatedPlayer>,
+    previous: &mut Frame,
     current: &BTreeMap<Uuid, ReplicatedPlayer>,
     destinations: &[Destination],
 ) {
-    let plan = Plan::new(previous, current, players.radius);
+    // Drop the old matrix on every fallback, including session changes.
+    let matrix = previous.matrix.take();
+    let plan = Plan::new(&previous.members, current, players.radius);
     if plan.isolated_cells(players) {
         plan.publish_cells(destinations);
         return;
@@ -775,7 +796,7 @@ pub(super) fn publish(
         }
         return;
     }
-    if let Some(sweep) = visibility::Sweep::new(&plan, players) {
+    if let Some(sweep) = visibility::Sweep::with_previous(&plan, players, matrix) {
         for (index, (outbound, disconnect)) in destinations.iter().enumerate() {
             if *disconnect.borrow() {
                 continue;
@@ -784,6 +805,7 @@ pub(super) fn publish(
                 send_or_disconnect(outbound, disconnect, batch);
             }
         }
+        previous.matrix = Some(sweep.into_matrix());
         return;
     }
     let mut scratch = Vec::new();

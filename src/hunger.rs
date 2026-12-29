@@ -46,7 +46,12 @@ impl Hunger {
         self.saturation = (self.saturation + food.saturation).min(f32::from(self.level));
     }
 
-    pub fn tick(&mut self, health: &mut f32, difficulty: crate::config::Difficulty) {
+    pub fn tick(
+        &mut self,
+        health: &mut f32,
+        difficulty: crate::config::Difficulty,
+        regenerate: bool,
+    ) {
         use crate::config::Difficulty;
         if self.exhaustion > 4.0 {
             self.exhaustion -= 4.0;
@@ -56,7 +61,7 @@ impl Hunger {
                 self.level = self.level.saturating_sub(1);
             }
         }
-        if *health < 20.0 && self.level >= 18 {
+        if regenerate && *health < 20.0 && self.level >= 18 {
             self.timer += 1;
             let fast = self.level == 20 && self.saturation > 0.0;
             if self.timer >= if fast { 10 } else { 80 } {

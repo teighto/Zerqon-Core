@@ -2,8 +2,8 @@ use super::{BulkEditConflict, State};
 use crate::Result;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use zerqon_blocks::{Catalog, Crop, StateId};
-use zerqon_world::{Chunk, MIN_Y, WORLD_HEIGHT};
+use zerqon_blocks::{Bounds, Catalog, Crop, Position, StateId};
+use zerqon_world::{Chunk, Dimension, MIN_Y, WORLD_HEIGHT};
 
 type Pos = [i32; 3];
 type Chunks = BTreeMap<(i32, i32), Arc<Chunk>>;
@@ -11,6 +11,7 @@ type Edits = BTreeMap<Pos, (u32, u32)>;
 
 struct FarmView<'a> {
     rain: bool,
+    dimension: Dimension,
     chunks: &'a Chunks,
     rules: &'a Catalog,
     reads: Edits,
@@ -94,10 +95,12 @@ impl<'a> FarmView<'a> {
             } else if moisture > 0 {
                 moisture - 1
             } else {
-                if y + 1 < MIN_Y + WORLD_HEIGHT as i32
-                    && Crop::from_block(self.get([x, y + 1, z])?.key()).is_some()
-                {
-                    return None;
+                if y + 1 < MIN_Y + WORLD_HEIGHT as i32 {
+                    let above = self.get([x, y + 1, z])?.key();
+                    if Crop::from_block(above).is_some() ||
+                        matches!(above,"minecraft:attached_melon_stem"|"minecraft:attached_pumpkin_stem"|"minecraft:torchflower") {
+                        return None;
+                    }
                 }
                 return self.rules.resolve("minecraft:dirt", &BTreeMap::new()).ok();
             };
@@ -109,24 +112,49 @@ impl<'a> FarmView<'a> {
                 .with_properties(state.id(), [("moisture", next.to_string().as_str())])
                 .ok();
         }
-        let crop = Crop::from_block(state.key())?;
-        let age = state.property("age")?.parse::<u8>().ok()?;
-        if age >= crop.mature_age() || crop == Crop::Beetroot && random(rng).is_multiple_of(3) {
-            return None;
-        }
-        if self.get([x, y - 1, z])?.key() != "minecraft:farmland"
-            || !random(rng).is_multiple_of(u64::from(self.growth_chance(pos, crop)?))
-        {
-            return None;
-        }
-        for height in y + 1..MIN_Y + WORLD_HEIGHT as i32 {
-            if !self.get([x, height, z])?.is_air() {
+        let key = state.key();
+        if let Some(crop) = Crop::from_block(key) {
+            if state.property("half")==Some("upper") {return None;}
+            let age = state.property("age")?.parse::<u8>().ok()?;
+            if (age>=crop.mature_age() && !matches!(crop,Crop::Melon|Crop::Pumpkin))
+                || (crop==Crop::Beetroot && random(rng).is_multiple_of(3))
+                || (crop==Crop::Torchflower && random(rng).is_multiple_of(3))
+                || !random(rng).is_multiple_of(u64::from(self.growth_chance(pos,crop)?)) {
                 return None;
             }
+        } else {
+            let chance = match key {
+                "minecraft:nether_wart"=>10,
+                "minecraft:sweet_berry_bush"=>5,
+                "minecraft:cactus"|"minecraft:sugar_cane"=>1,
+                _=>7,
+            };
+            if !random(rng).is_multiple_of(chance) {return None;}
         }
-        self.rules
-            .with_properties(state.id(), [("age", (age + 1).to_string().as_str())])
-            .ok()
+        if !matches!(key,"minecraft:nether_wart"|"minecraft:cactus"|"minecraft:sugar_cane") {
+            for height in y+1..MIN_Y+WORLD_HEIGHT as i32 {
+                let above=self.get([x,height,z])?;
+                if zerqon_blocks::light(above.id().0).1>0 { return None; }
+            }
+        }
+        let lookup = |p: Position| {
+            let chunk=self.chunks.get(&(p.x.div_euclid(16),p.z.div_euclid(16)))?;
+            chunk.get_block(p.x.rem_euclid(16) as u8,p.y,p.z.rem_euclid(16) as u8).map(StateId)
+        };
+        let bounds=Bounds{
+            min:Position::new(-30_000_000,self.dimension.min_y(),-30_000_000),
+            max:Position::new(30_000_000,self.dimension.min_y()+self.dimension.height() as i32-1,30_000_000)
+        };
+        let plan=self.rules.plan_plant_growth(&lookup,bounds,Position::new(x,y,z),random(rng) as u32).ok()?;
+        if plan.changes().is_empty(){return None;}
+        for &(at,id) in plan.reads(){
+            self.reads.insert([at.x,at.y,at.z],(id.0,id.0));
+        }
+        for change in plan.changes() {
+            let at=change.position;
+            self.reads.insert([at.x,at.y,at.z],(change.expected.0,change.replacement.0));
+        }
+        self.reads.get(&pos).map(|&(_,new)|StateId(new))
     }
 }
 fn random(state: &mut u64) -> u64 {
@@ -138,12 +166,27 @@ fn random(state: &mut u64) -> u64 {
 }
 
 pub async fn tick(state: &State, tick: u64) -> Result<()> {
-    let (Some(world), Some(rules)) = (&state.world, &state.blocks) else {
+    let Some(rules) = &state.blocks else {
         return Ok(());
     };
+    for world in state
+        .world
+        .iter()
+        .chain(state.realms.iter().map(|realm| &realm.world))
+    {
+        tick_in(world, rules, tick).await?;
+    }
+    Ok(())
+}
+
+async fn tick_in(world: &super::World, rules: &Arc<Catalog>, tick: u64) -> Result<()> {
     let Some(area) = super::cooking::SimulationArea::for_world(world)? else {
         return Ok(());
     };
+    let dimension = world.dimension;
+    let crops = dimension == Dimension::Overworld;
+    let plant = move |name:&str| (crops && (name=="minecraft:farmland" || Catalog::growing_plant(name)))
+        || matches!(name,"minecraft:nether_wart"|"minecraft:cactus"|"minecraft:sugar_cane");
     let chunks: Chunks = world
         .cached_chunks()?
         .into_iter()
@@ -151,7 +194,7 @@ pub async fn tick(state: &State, tick: u64) -> Result<()> {
         .collect();
     let rules = Arc::clone(rules);
     let epoch = world.cooking_epoch;
-    let raining = world.raining()?;
+    let raining = crops && world.raining()?;
     let biome = world.generator.normal().zip(world.data.normal);
     let plans = world
         .execute(move || {
@@ -166,11 +209,14 @@ pub async fn tick(state: &State, tick: u64) -> Result<()> {
                     ^ u64::from(cz as u32);
                 let mut edits = Edits::new();
                 for (sy, section) in chunk.sections().iter().enumerate() {
-                    if !section.palette().iter().any(|&id| {
-                        rules.state(StateId(id)).is_ok_and(|s| {
-                            s.key() == "minecraft:farmland" || Crop::from_block(s.key()).is_some()
+                    if !dimension.contains_y(MIN_Y + 16 * sy as i32)
+                        || !section.palette().iter().any(|&id| {
+                            rules.state(StateId(id)).is_ok_and(|s| {
+                                plant(s.key())
+                                    || (s.redstone_ore() && s.property("lit") == Some("true"))
+                            })
                         })
-                    }) {
+                    {
                         continue;
                     }
                     // Three random block ticks per section per game tick, batched every ten ticks.
@@ -180,17 +226,21 @@ pub async fn tick(state: &State, tick: u64) -> Result<()> {
                             continue;
                         };
                         let cell = rules.state(StateId(id))?;
-                        if cell.key() != "minecraft:farmland"
-                            && Crop::from_block(cell.key()).is_none()
-                        {
-                            continue;
-                        }
                         let pos = [
                             cx * 16 + (index % 16) as i32,
                             MIN_Y + (16 * sy + index / 256) as i32,
                             cz * 16 + (index / 16 % 16) as i32,
                         ];
+                        if cell.redstone_ore() && cell.property("lit") == Some("true") {
+                            let next = rules.with_properties(cell.id(), [("lit", "false")])?;
+                            edits.insert(pos, (id, next.0));
+                            continue;
+                        }
+                        if !plant(cell.key()) {
+                            continue;
+                        }
                         let mut view = FarmView {
+                            dimension,
                             rain: raining
                                 && biome.is_none_or(|(generator, palette)| {
                                     let biome =
@@ -202,10 +252,15 @@ pub async fn tick(state: &State, tick: u64) -> Result<()> {
                             reads: Edits::new(),
                         };
                         if let Some(next) = view.updated(pos, &mut rng) {
+                            view.reads.insert(pos,(id,next.0));
+                            // Never interleave two growth plans that rely on the same
+                            // space. The next random tick can retry the second one.
+                            if view.reads.iter().any(|(p,(old,new))| edits.get(p).is_some_and(|(a,b)| a!=b || old!=new)) {
+                                continue;
+                            }
                             for (position, guard) in view.reads {
                                 edits.entry(position).or_insert(guard);
                             }
-                            edits.insert(pos, (id, next.0));
                         }
                     }
                 }

@@ -411,19 +411,9 @@ impl NetherGenerator {
                         };
                     }
                 }
-                for y in (40..NETHER_CEILING - 1).rev() {
-                    let here = at(lx, y, lz);
-                    if blocks[here] != p.air {
-                        continue;
-                    }
-                    let above = blocks[at(lx, y + 1, lz)];
-                    let hanging = above == p.netherrack || above == p.glowstone;
-                    if hanging && self.glowstone(x, y, z) {
-                        blocks[here] = p.glowstone;
-                    }
-                }
             }
         }
+        self.glowstone_clusters(blocks, origin_x, origin_z);
         for cell_x in (origin_x - 4).div_euclid(8)..=(origin_x + 20).div_euclid(8) {
             for cell_z in (origin_z - 4).div_euclid(8)..=(origin_z + 20).div_euclid(8) {
                 self.huge_fungus(blocks, origin_x, origin_z, cell_x, cell_z);
@@ -431,9 +421,76 @@ impl NetherGenerator {
         }
     }
 
-    fn glowstone(&self, x: i64, y: i32, z: i64) -> bool {
-        self.noise(x as f64 / 40.0, 0.0, z as f64 / 40.0, 60) > 0.42
-            && self.noise(x as f64 / 3.5, f64::from(y) / 3.0, z as f64 / 3.5, 61) > 0.1
+    fn glowstone_clusters(&self, blocks: &mut [u32], origin_x: i64, origin_z: i64) {
+        const CELL: i64 = 19;
+        const RADIUS: i64 = 3;
+        // Generate the entire cluster from world coordinates before clipping.
+        // The inset keeps clusters from adjacent cells from joining into walls.
+        let cells = |origin: i64| {
+            (origin - RADIUS).div_euclid(CELL)..=(origin + 15 + RADIUS).div_euclid(CELL)
+        };
+        for cx in cells(origin_x) {
+            for cz in cells(origin_z) {
+                let seed = hash(self.seed ^ 60, cx, 0, cz);
+                if seed % 100 >= 65 {
+                    continue;
+                }
+                let x = cx * CELL + 4 + ((seed >> 8) % 11) as i64;
+                let z = cz * CELL + 4 + ((seed >> 16) % 11) as i64;
+                if !(origin_x - RADIUS..=origin_x + 15 + RADIUS).contains(&x)
+                    || !(origin_z - RADIUS..=origin_z + 15 + RADIUS).contains(&z)
+                {
+                    continue;
+                }
+                let Some(y) = (43..=121).rev().find(|&y| !self.solid_at(x, y, z)) else {
+                    continue;
+                };
+                // A solid cap four blocks deep at this height is netherrack,
+                // except where a vein replaces the attachment point.
+                if !(1..=4).all(|dy| self.solid_at(x, y + dy, z))
+                    || self.ore(x, y + 1, z).is_some()
+                    || (1..=2).any(|dy| self.solid_at(x, y - dy, z))
+                {
+                    continue;
+                }
+                let limit = 5 + ((seed >> 24) % 12) as usize;
+                let mut cluster = Vec::with_capacity(limit);
+                cluster.push((x, y, z));
+                for attempt in 0..64 {
+                    if cluster.len() == limit {
+                        break;
+                    }
+                    let roll = hash(seed ^ 61, x, attempt, z);
+                    let parent = (roll % cluster.len() as u64) as usize;
+                    let (mut bx, mut by, mut bz) = cluster[parent];
+                    match (roll >> 32) % 7 {
+                        0 => bx -= 1,
+                        1 => bx += 1,
+                        2 => bz -= 1,
+                        3 => bz += 1,
+                        _ => by -= 1,
+                    }
+                    if by < y - 5
+                        || (bx - x).pow(2) + (bz - z).pow(2) > RADIUS * RADIUS
+                        || cluster.contains(&(bx, by, bz))
+                        || self.solid_at(bx, by, bz)
+                        || self.solid_at(bx, by - 1, bz)
+                    {
+                        continue;
+                    }
+                    cluster.push((bx, by, bz));
+                }
+                for (bx, by, bz) in cluster {
+                    let (lx, lz) = (bx - origin_x, bz - origin_z);
+                    if (0..16).contains(&lx) && (0..16).contains(&lz) {
+                        let index = (by - MIN_Y) as usize * 256 + lz as usize * 16 + lx as usize;
+                        if blocks[index] == self.palette.air {
+                            blocks[index] = self.palette.glowstone;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn huge_fungus(
@@ -472,7 +529,7 @@ impl NetherGenerator {
             }
             let i = (y - MIN_Y) as usize * 256 + lz as usize * 16 + lx as usize;
             let current = blocks[i];
-            if force
+            if (force && current != p.glowstone)
                 || current == p.air
                 || current == p.crimson_roots
                 || current == p.warped_roots

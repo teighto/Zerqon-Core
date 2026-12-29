@@ -1,52 +1,111 @@
-# Experimental Paper bridge / Экспериментальный Paper bridge
+<a id="experimental-paper-bridge--экспериментальный-paper-bridge"></a>
+# Какие функции Paper работают в Zerqon
 
-## English
+## Русский
 
-This JVM adapter runs a limited, tested subset of the original Paper **26.3.build.242-stable** API. Game state and networking belong to Rust. Zerqon's Java host accepts these plugins alongside its custom Java SDK through the same bounded JSON protocol. It is not a complete Paper replacement.
+Когда в JAR есть `plugin.yml`, Java-хост загружает плагин через мост Paper.
+Мост поддерживает часть API **26.3.build.242-stable**. За мир, игроков
+и сеть отвечает Rust. Плагины Paper и плагины на SDK Zerqon могут работать
+вместе. Команды и тики приходят через общий JSON-протокол с лимитами
+на размер сообщений.
 
-The server setting `paper_1_21_11_preview = true` admits plugins declaring `api-version: '1.21.11'` alongside 26.3. A plugin declaring 1.13 additionally needs a matching `1.13 <SHA-512>` line in `config/paper-compatibility`. It leaves the host API and classpath unchanged. See [PlaceholderAPI and release probes](../../docs/PLUGIN_PROBES.md) before enabling this preview. The standalone host accepts the JVM option `-Dzerqon.paper.experimental-1-21=true`.
+Прежде чем ставить плагин, проверь [результаты для девяти выпусков
+и PlaceholderAPI](../../docs/PLUGIN_PROBES.md). Даже если JAR загрузился,
+конкретная команда или игровой метод могут ещё не работать.
 
-Build with Python 3 and JDK 25:
+### Как выбрать версию
+
+* По умолчанию хост принимает `api-version: '26.3'`.
+* Для `api-version: '1.21.11'` укажи `paper_1_21_11_preview = true`
+  в начале `server.settings` до первой секции TOML. Для запуска хоста
+  отдельно от сервера используй `-Dzerqon.paper.experimental-1-21=true`.
+* Для версии 1.13 дополнительно нужна строка `1.13 <SHA-512>`
+  в `config/paper-compatibility`. Укажи хеш проверенного JAR.
+
+Во всех трёх случаях остаются прежние библиотеки и Paper API 26.3.
+Байткод старых плагинов мост не преобразует.
+
+**Ставь только плагины, которым доверяешь.** Они получают права процесса
+Java, в том числе доступ к файлам. Ограничивай доступ и ресурсы средствами
+системы, в которой запускаешь хост.
+
+### Как собрать мост
+
+Из корня проекта запусти команду с Python 3 и JDK 25.
 
 ```text
 python tools/paper-bridge/build.py --java-home /path/to/jdk-25
 ```
 
-The build downloads 50 exact dependencies from Paper's official Maven repository into `.cache/libraries/paper-26.3/`, verifies every SHA-256 against `dependencies.lock.json`, compiles fixtures against the official API without the bridge on their compilation classpath, then runs the process test. Nothing is downloaded by the adapter at runtime. The tested library is copied to `dist/zerqon-paper-bridge-0.0.1.jar` only after successful checks. Runtime classpaths need the pinned dependency JARs as well as the bridge.
+Скрипт скачает 50 зависимостей из официального Maven-репозитория Paper
+в `.cache/libraries/paper-26.3/` и сверит хеш SHA-256 каждого файла с
+`dependencies.lock.json`. Он скомпилирует тестовые плагины с официальным
+API без моста в classpath и запустит проверки. После успешных тестов
+готовый файл появится в `dist/zerqon-paper-bridge-0.0.1.jar`.
 
-`python scripts/build-java-plugins.py --java-home /path/to/jdk-25` builds the integrated host, stages all optional JARs in `libraries/paper/` and tests real Paper plugins over host JSON. JARs containing `plugin.yml` use this adapter. Hard dependencies are loaded before dependents; cycles and missing dependencies fail explicitly. Plain command names and aliases are exported to Rust with their permission metadata. Native namespaced command routing is not yet exported. Protocol 2 supplies authoritative Player context for commands and join/quit events; legacy events without that context cannot fabricate a Player from its name.
+Для сборки всего Java-хоста выполни
+`python scripts/build-java-plugins.py --java-home /path/to/jdk-25`.
+Скрипт положит JAR в `libraries/paper/` и проверит плагины через настоящий
+процесс хоста. Оставь рядом с мостом все закреплённые версии библиотек.
+При запуске мост ничего не скачивает.
 
-| Area | Implemented and tested | Not implemented |
-| --- | --- | --- |
-| Loading | `JavaPlugin`, configured classloader, service providers, bounded `plugin.yml`, duplicate/missing/circular-dependency rejection, host hard-dependency ordering, classes from loaded hard dependencies | `paper-plugin.yml`, soft-dependency ordering, Maven library loading, legacy API transformation |
-| Lifecycle | `onLoad`, `onEnable`, `onDisable`, enable/disable events, failed-enable rollback, classloader cleanup | Modern Paper lifecycle registrars/bootstrap |
-| Configuration | Original Bukkit YAML API, bundled `config.yml`, load/save; data under `config/<PluginName>/` | Sandboxing arbitrary plugin filesystem access |
-| Commands | `plugin.yml` commands, aliases, namespaced commands, `PluginCommand` executors, output to the calling sender | Brigadier command trees and modern command registration |
-| Permissions | Defaults (`true`, `false`, `op`, `not op`), nested positive and negative child defaults, authenticated console distinction | Permission attachments and provider plugins |
-| Scheduler | Bukkit synchronous tasks, Paper global and region tasks on the host tick, bounded Paper async pool and submission back to the host | Bukkit async methods, EntityScheduler and parallel Folia regions |
-| Events | Synchronous custom events, handler priorities, cancellation/ignoreCancelled, removal on disable, native PlayerJoinEvent/PlayerQuitEvent once per host event | Other gameplay events, join/quit message broadcasts, asynchronous events |
-| Player reads | UUID/entity ID/name, current presence, session validity/location/world, operator flag and direct permission defaults, UUID lookup, exact-name and shortest-prefix lookup | Inventory/health/game-mode APIs, offline permissions, teleport and other mutations |
-| World reads | UUID/name/key/environment, spawn Location copies, height bounds, online players, world lookup | Blocks/chunks, time/weather/seed APIs, world mutations |
-| Other game state | Named `UnsupportedOperationException` for unimplemented calls | NMS/CraftBukkit and full Paper plugin parity |
+### Что можно вызвать
 
-The host creates one `PaperBridge(serverDirectory)` per JVM and calls `load(jar)` in dependency order, `enable(plugin)`, `tick(tickNumber)`, `execute(senderName, isOperator, isConsole, commandLine)`, then `disable(plugin)` or `close()`. Native queries require the synchronous host callback thread. Paper async tasks run on two dedicated threads with no native query context. The three Paper scheduler interfaces share a 4096-task limit. `isConsole` must come from the trusted host. Plugins run with host process permissions and need external isolation.
+| Часть API | Что работает | Чего пока нет |
+|---|---|---|
+| Загрузка | `JavaPlugin`, загрузчик классов, поставщики сервисов, проверка размера `plugin.yml`. Обязательные зависимости загружаются первыми. Дубликаты, циклы и пропущенные зависимости вызывают ошибку. | `paper-plugin.yml`, сортировка необязательных зависимостей и загрузка библиотек через Maven |
+| Запуск и остановка | `onLoad`, `onEnable`, `onDisable`, события включения и выключения. При ошибке включения мост отменяет регистрацию и закрывает загрузчик классов. | Современные механизмы Paper bootstrap и регистрации этапов запуска |
+| Настройки | Bukkit YAML, встроенный `config.yml`, чтение и запись в `config/<PluginName>/` | Изоляция файлов плагина |
+| Команды | Команды и псевдонимы из `plugin.yml`, обработчики `PluginCommand`, ответ отправителю. Внутри моста доступны имена с префиксом плагина. | Деревья Brigadier и новая регистрация команд. Rust получает только обычные имена и псевдонимы с правами. |
+| Права | Значения `true`, `false`, `op`, `not op`, вложенные разрешения и запреты, отдельная проверка консоли | Permission attachments и интеграция с плагинами прав |
+| Задачи | Синхронный BukkitScheduler, отложенные задачи и повторы, отмена задач и future. Планировщики Paper описаны ниже. | Асинхронные методы BukkitScheduler, EntityScheduler и параллельные регионы Folia |
+| События | Синхронные события плагинов, приоритеты, отмена, ignoreCancelled. При отключении плагина обработчики снимаются. | Асинхронные события и большинство игровых событий |
+| Игроки | UUID, ID сущности, имя, онлайн, сессия, позиция, мир, статус оператора и базовые права. Поиск по UUID, точному имени или кратчайшему совпадению по началу имени. | Инвентарь, здоровье, режим игры, права офлайн-игроков, телепортация и изменение состояния |
+| Миры | Поиск мира, UUID, имя, ключ, окружение, копии Location точки появления, высоты и список игроков | Блоки, чанки, время, погода, сид и изменение мира |
 
-Player equality and hashing follow Paper's UUID contract. Each session still has its own proxy and entity ID: retaining an old proxy cannot retarget its location to a reconnected session. `isOnline()` follows current UUID presence; `isValid()` remains tied to the original session. During PlayerQuitEvent the player remains online, as in the pinned Paper implementation. Once the event completes, the proxy retains its last observed location. Player/world query data is cached only within a host request; the online-player collection reflects subsequent requests. Proxy indexes are bounded to 2,048 player sessions and 16 worlds. Messages are supported only to the actual current command sender, checked by UUID and session; sending to another player or from join/quit listeners is explicitly unsupported. Quit reasons currently use Paper's default `DISCONNECTED` value.
+Мост не поддерживает NMS и CraftBukkit. При вызове неподдерживаемого метода
+ты получишь `UnsupportedOperationException` с его именем.
 
-## Русский
+### Как работают сессии
 
-Адаптер исполняет проверенную часть оригинального Paper API **26.3.build.242-stable**. Игровое состояние и сеть остаются в Rust. Java-host загружает такие плагины рядом с плагинами собственного SDK Zerqon и передаёт команды/тики через общий JSON-протокол. Полная совместимость с Paper не заявлена.
+Протокол 2 передаёт подтверждённые Rust данные Player для команд и событий
+входа и выхода. Если старое событие содержит только имя, мост не создаёт
+объект игрока. События PlayerJoinEvent и PlayerQuitEvent вызываются по одному
+разу на событие хоста. Во время PlayerQuitEvent игрок ещё онлайн. Причина
+выхода пока всегда `DISCONNECTED`.
 
-В корне `server.settings` опция `paper_1_21_11_preview = true` дополнительно разрешает точную декларацию `api-version: '1.21.11'`. По умолчанию принимается только 26.3. Сам хост продолжает использовать Paper API 26.3. Результаты запуска контрольного плагина и девяти открытых выпусков приведены в [отчёте о проверке](../../docs/PLUGIN_PROBES.md).
+Два объекта Player с одинаковым UUID равны и имеют одинаковый хеш.
+После повторного входа игрок получает новый объект с собственным ID сущности.
+Если сохранишь старый объект, `isOnline()` покажет, есть ли сейчас игрок
+с этим UUID. Метод `isValid()` покажет состояние именно прежней сессии.
+Старый объект хранит последнюю известную позицию после выхода.
 
-Сборка командой выше загружает закреплённые зависимости из официального Maven-репозитория Paper, сверяет SHA-256, компилирует тестовые плагины только против настоящего Paper API и выполняет проверки. Кэш находится в `.cache/libraries/paper-26.3/`; во время работы адаптера загрузок нет. Итоговый JAR попадает в `dist/` после успешного теста.
+Кэш данных живёт один запрос хоста. В следующем запросе сохранённая
+коллекция онлайн-игроков уже отражает новый состав. В индексах помещаются
+до 2048 сессий игроков и 16 миров.
 
-Общая сборка `scripts/build-java-plugins.py` размещает библиотеки в `libraries/paper/` и проверяет Paper-плагины через настоящий процесс host. Он распознаёт `plugin.yml`, упорядочивает обязательные зависимости, экспортирует обычные команды и алиасы. Native-маршрутизация команд с namespace пока не экспортируется. Протокол 2 передаёт подтверждённые Rust данные Player для команд и событий входа/выхода; старые события без такого контекста не создают Player по одному имени.
+Ответить можно только текущему отправителю команды. Мост сверяет UUID
+и сессию. Нельзя отправить сообщение другому игроку или из обработчика
+входа и выхода. Изменение текста join или quit не рассылает его игрокам.
 
-Проверены жизненный цикл `JavaPlugin`, сохранение YAML, команды и алиасы, базовые права, синхронные задачи с реальным tick clock, отмена future, события с приоритетами и отменой, классы зависимостей и очистка после ошибки. Добавлены чтение UUID/ID сущности/имени/положения/мира/операторского статуса игроков, поиск игроков и миров, точки появления и границы высоты. PlayerJoinEvent и PlayerQuitEvent вызываются один раз на событие хоста. Во время QuitEvent игрок ещё онлайн. Равенство Player определяется UUID; прежний объект после переподключения сохраняет свою сессию и последнее известное положение. Кэш индексов ограничен 2 048 сессиями и 16 мирами.
+### Потоки и порядок вызовов
 
-В режиме preview плагины с декларацией 1.13 дополнительно требуют строки `1.13 <SHA-512>` в `config/paper-compatibility`. Проверены вложенные дочерние права, включая запрещающие связи, и реальная подстановка PlaceholderAPI через родной Rust-сервер. Задачи Paper GlobalRegionScheduler и RegionScheduler работают на общем потоке хоста. AsyncScheduler использует два отдельных потока без доступа к native-запросам. У этих трёх планировщиков общий лимит 4096 задач.
+В одной JVM хост создаёт один `PaperBridge(serverDirectory)`. Затем вызывает
+`load(jar)` в порядке зависимостей, `enable(plugin)`, `tick(tickNumber)`
+и `execute(senderName, isOperator, isConsole, commandLine)`.
+При остановке он вызывает `disable(plugin)` или `close()`. Признак
+`isConsole` передаёт хост. Ник `CONSOLE` не даёт прав консоли.
 
-Ответы доступны только текущему отправителю команды с проверкой UUID и сессии. Отправка другому игроку, сообщения из обработчиков входа/выхода, телепортация, изменение мира, инвентари и offline-права пока явно отклоняются. Изменение текста join/quit-события ещё не отправляет сообщение игрокам. Причина выхода пока использует стандартное значение Paper `DISCONNECTED`. Современный Paper bootstrap, асинхронный BukkitScheduler, EntityScheduler, параллельные регионы Folia и NMS требуют дальнейшей реализации.
+Читать данные Rust можно только во время синхронного вызова на потоке
+хоста. Здесь же по тикам работают GlobalRegionScheduler и RegionScheduler.
+Для AsyncScheduler есть два отдельных потока без доступа к запросам Rust.
+Из фоновой задачи можно поставить продолжение на поток хоста. У всех
+трёх планировщиков Paper общий лимит в 4096 задач.
 
-Host создаёт один `PaperBridge` на JVM, загружает зависимости до использующих их плагинов и вызывает API с одного потока. Признак консоли берётся из доверенного источника, не из ника игрока. Плагины имеют права обычного Java-кода; для ограничения времени и ресурсов требуется изоляция со стороны host.
+## English
+
+The bridge runs a subset of Paper 26.3.build.242-stable on Java 25.
+Enable `paper_1_21_11_preview = true` for 1.21.11 declarations. A 1.13
+declaration also requires a pinned JAR hash in `config/paper-compatibility`.
+Use trusted plugins only. They run with the Java process's permissions.
+See [tested releases](../../docs/PLUGIN_PROBES.md) for known limits.

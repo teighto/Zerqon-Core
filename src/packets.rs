@@ -530,24 +530,11 @@ pub fn game_event(event: u8, param: f32) -> Vec<u8> {
     out
 }
 
-pub fn command_tree(commands: &[&str]) -> Vec<u8> {
-    let mut out = vec![16];
-    put_varint((commands.len() * 2 + 1) as i32, &mut out);
-    out.push(0);
-    put_varint(commands.len() as i32, &mut out);
-    for index in 0..commands.len() {
-        put_varint((index * 2 + 1) as i32, &mut out);
-    }
-    for (index, command) in commands.iter().enumerate() {
-        out.extend_from_slice(&[5, 1]);
-        put_varint((index * 2 + 2) as i32, &mut out);
-        put_string(command, &mut out);
-        out.extend_from_slice(&[6, 0]);
-        put_string("args", &mut out);
-        out.extend_from_slice(&[5, 2]);
-    }
-    out.push(0);
-    out
+#[path = "packets/commands.rs"]
+pub(crate) mod commands;
+
+pub fn command_tree(commands: &[&str], level: u8) -> Vec<u8> {
+    commands::tree(commands, level)
 }
 
 #[cfg(test)]

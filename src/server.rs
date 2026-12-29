@@ -366,9 +366,19 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         // Each wear transaction owns a gameplay reader until its blocking
         // worker settles. A second read can deadlock behind a queued writer.
         if let Some(inventories) = &state.inventories {
-            match state.players.take_armor_wear() {
+            match state.players.take_wear() {
                 Ok(worn) => {
-                    for (uuid, id, amount) in worn {
+                    for (uuid, id, amount,shield) in worn {
+                        if let Some((slot,cost))=shield{
+                            match inventories.wear_shield(uuid,id,slot,cost).await{
+                                Ok(true)=>{let event=crate::entity_packets::entity_event(id,if slot==45{48}else{47});
+                                    if let Err(error)=state.players.broadcast_in(state.dimension_of(uuid),event.into()){tracing::debug!(%error,"Shield break event failed");}
+                                }
+                                Ok(false)=>{},
+                                Err(error)=>tracing::debug!(%error,"Shield wear was not saved"),
+                            }
+                        }
+                        if amount==0 {continue}
                         match inventories.wear_armor(uuid, id, amount).await {
                             Ok(broken) => {
                                 for index in broken {
@@ -389,6 +399,9 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
                 Err(error) => failures.push(format!("armor wear: {error}")),
             }
         }
+        if let Err(error) = state.throwables.tick(&state).await {
+            failures.push(format!("throwable item: {error}"));
+        }
         let _gameplay = state.gameplay.read().await;
         if let Err(error) = environment_tick(&state, tick) {
             failures.push(format!("player surroundings: {error}"));
@@ -399,6 +412,9 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
     }
     if let Err(error) = state.players.tracking_tick() {
         failures.push(format!("player tracking: {error}"));
+    }
+    if let Err(error) = state.fishing.tick(&state, tick) {
+        failures.push(format!("fishing: {error}"));
     }
     let players_done = Instant::now();
     if !*state.shutdown.borrow()
@@ -556,6 +572,37 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         .chain(state.realms.iter().map(|realm| &realm.world))
     {
         if !*state.shutdown.borrow()
+            && let Err(error) = world.tick_fluids(&state, tick).await
+        {
+            if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
+                cancellation = Some(error);
+            } else {
+                failures.push(format!("{} fluid tick: {error}", world.dimension.key()));
+            }
+        }
+        if !*state.shutdown.borrow()
+            && let Err(error) = world.tick_redstone(&state, tick).await
+        {
+            if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
+                cancellation = Some(error);
+            } else {
+                failures.push(format!("{} redstone tick: {error}", world.dimension.key()));
+            }
+        }
+        if !*state.shutdown.borrow() && let Err(error)=world.tick_gravity(&state,tick).await{
+            if !*state.shutdown.borrow(){failures.push(format!("{} gravity: {error}",world.dimension.key()));}
+        }
+        if !*state.shutdown.borrow()
+            && tick.is_multiple_of(8)
+            && let Err(error) = world.tick_hoppers(&state).await
+        {
+            if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
+                cancellation = Some(error);
+            } else {
+                failures.push(format!("{} hopper tick: {error}", world.dimension.key()));
+            }
+        }
+        if !*state.shutdown.borrow()
             && let Err(error) = world.schedule_lighting()
         {
             failures.push(format!("{} lighting: {error}", world.dimension.key()));
@@ -611,6 +658,16 @@ async fn run_console(state: Arc<State>, line: String) -> Result<()> {
     Ok(())
 }
 
+// A 55 ms tick must not consume the 50 ms deadline while its slot is busy
+// and then sleep until 100 ms. Completion wakes the outer select. Skip
+// coalesces any older deadlines when the freed slot polls the timer again.
+async fn tick_due(timer: &mut tokio::time::Interval, available: bool) -> tokio::time::Instant {
+    if !available {
+        return std::future::pending().await;
+    }
+    timer.tick().await
+}
+
 async fn accept_loop(
     listener: TcpListener,
     state: Arc<State>,
@@ -637,19 +694,17 @@ async fn accept_loop(
         }
         tokio::select! {
             _=shutdown.changed()=>break,
-            _=tick.tick()=>{
+            _=tick_due(&mut tick,jobs.available(JobKind::Tick))=>{
                 if let Some(updates) = &state.updates {
                     let update = updates.borrow();
                     if let Some(message) = update_notifications.next(true, update.as_ref()) {
                         tracing::info!("{message}");
                     }
                 }
-                if jobs.available(JobKind::Tick) {
-                    tick_number=tick_number.wrapping_add(1);
-                    if let Err(error)=jobs.submit(JobKind::Tick,run_tick(Arc::clone(&state),tick_number)) {
-                        if !*shutdown.borrow() { record_failure(&mut failures,&mut omitted_failures,error.to_string()); }
-                        break;
-                    }
+                tick_number=tick_number.wrapping_add(1);
+                if let Err(error)=jobs.submit(JobKind::Tick,run_tick(Arc::clone(&state),tick_number)) {
+                    if !*shutdown.borrow() { record_failure(&mut failures,&mut omitted_failures,error.to_string()); }
+                    break;
                 }
             },
             control=controls.recv(),if controls_open=>{
@@ -785,6 +840,18 @@ async fn shutdown_components(state: &State) -> Result<()> {
     if let Err(error) = crate::runtime::daylight::shutdown(state).await {
         failures.push(format!("world clock: {error}"));
     }
+    for world in state
+        .world
+        .iter()
+        .chain(state.realms.iter().map(|realm| &realm.world))
+    {
+        if let Err(error) = world.save_fluid_ticks().await {
+            failures.push(format!("{} fluid ticks: {error}", world.dimension.key()));
+        }
+        if let Err(error) = world.save_redstone_ticks().await {
+            failures.push(format!("{} redstone ticks: {error}", world.dimension.key()));
+        }
+    }
     if let Some(world) = &state.world
         && let Err(error) = world.check_health()
     {
@@ -861,6 +928,29 @@ mod light_update_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn busy_tick_leaves_one_overdue_deadline_ready_without_a_burst() {
+        let period = Duration::from_secs(10);
+        let due = tokio::time::Instant::now() - period * 2 - Duration::from_millis(50);
+        let mut timer = tokio::time::interval_at(due, period);
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), tick_due(&mut timer, false))
+                .await
+                .is_err(),
+            "a busy worker consumed the overdue tick"
+        );
+        let scheduled = tokio::time::timeout(Duration::from_secs(1), tick_due(&mut timer, true))
+            .await
+            .unwrap();
+        assert_eq!(scheduled, due);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), tick_due(&mut timer, true))
+                .await
+                .is_err(),
+            "old deadlines must not create a burst of catch-up ticks"
+        );
+    }
     #[tokio::test]
     #[ignore = "requires prepared official Minecraft 26.3 data"]
     async fn armor_tick_and_queued_world_writer_both_finish() {

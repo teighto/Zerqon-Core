@@ -112,6 +112,60 @@ fn zero_or_excessive_worker_limits_are_rejected() {
 }
 
 #[test]
+fn mob_index_preserves_live_snapshots_and_never_resurrects_replaced_or_evicted_chunks() {
+    let mut cache = ChunkCache::new(2).unwrap();
+    let a = Arc::new(Chunk::flat(-1, 0, PALETTE));
+    cache.insert(a.clone());
+    cache.insert(Arc::new(Chunk::flat(2, 0, PALETTE)));
+    let original = cache.indexed_snapshot();
+    assert!(Arc::ptr_eq(&original, &cache.indexed_snapshot()));
+    cache.get(-1, 0);
+    assert!(Arc::ptr_eq(&original, &cache.indexed_snapshot()));
+    cache.insert(Arc::new(Chunk::flat(3, 0, PALETTE)));
+    assert!(original.contains_key(&(2, 0)));
+    assert!(!cache.indexed_snapshot().contains_key(&(2, 0)));
+    let b = Arc::new(Chunk::flat(-1, 0, PALETTE));
+    cache.insert(b.clone());
+    assert!(Arc::ptr_eq(&original[&(-1, 0)], &a));
+    assert!(Arc::ptr_eq(&cache.indexed_snapshot()[&(-1, 0)], &b));
+    cache.insert(Arc::new(Chunk::flat(4, 0, PALETTE)));
+    let last = cache.indexed_snapshot();
+    assert_eq!(last.len(), 2);
+    assert!(last.contains_key(&(4, 0)));
+    assert!(!last.contains_key(&(3, 0)));
+}
+
+#[test]
+#[ignore = "release profile of the resident mob collision index"]
+fn measure_shared_chunk_index() {
+    let mut cache = ChunkCache::new(8192).unwrap();
+    for i in 0..5833 {
+        cache.insert(Arc::new(Chunk::flat(i % 77, i / 77, PALETTE)));
+    }
+    let shared = cache.indexed_snapshot();
+    for reuse in [false, true] {
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            let view = if reuse {
+                cache.indexed_snapshot()
+            } else {
+                Arc::new(
+                    cache
+                        .snapshot()
+                        .into_iter()
+                        .map(|c| ((c.x, c.z), c))
+                        .collect(),
+                )
+            };
+            assert_eq!(view.len(), shared.len());
+            assert!(Arc::ptr_eq(&view[&(11, 5)], &shared[&(11, 5)]));
+            std::hint::black_box(view);
+        }
+        println!("reuse={reuse} mean per index {:?}", start.elapsed() / 200);
+    }
+}
+
+#[test]
 fn least_recently_used_chunk_is_returned_to_the_caller_on_eviction() {
     let mut cache = ChunkCache::new(2).unwrap();
     cache.insert(Arc::new(Chunk::flat(1, 0, PALETTE)));

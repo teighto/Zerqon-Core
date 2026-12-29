@@ -307,6 +307,7 @@ pub(super) async fn edit_item(
 }
 
 mod item;
+pub(super) use item::storage_positions;
 
 async fn submit(job: OwnedMixedJob) -> Result<()> {
     let world = Arc::clone(&job.world);
@@ -580,9 +581,19 @@ impl BlockEdit {
                 held: original,
                 ..
             } = &self.action
-                && (view(target) != Some(StateId(*expected)) || original != held)
             {
-                return Err(BuildError::Invalid);
+                let expected = self.rules.state(StateId(*expected))?;
+                let current = self
+                    .rules
+                    .state(view(target).ok_or(BuildError::Missing(target))?)?;
+                // A random tick can turn off the ore while the player is still
+                // mining it. Its material and the tool must still match.
+                if original != held
+                    || (current.id() != expected.id()
+                        && !(expected.redstone_ore() && current.key() == expected.key()))
+                {
+                    return Err(BuildError::Invalid);
+                }
             }
             if matches!(&self.action, BlockInteraction::Break(_)) && !interaction.creative {
                 return Err(BuildError::Survival);
@@ -604,7 +615,19 @@ impl BlockEdit {
                     }
                 }
                 BlockInteraction::Place(request) => {
+                    let face = Direction::from_id(request.face as u8).ok_or(BuildError::Invalid)?;
+                    if request.hit.iter().any(|value| {
+                        !value.is_finite() || (f64::from(*value) - 0.5).abs() >= 1.0000001
+                    }) {
+                        return Err(BuildError::Invalid);
+                    }
+                    let clicked = self
+                        .rules
+                        .state(view(target).ok_or(BuildError::Missing(target))?)?;
+                    let placing_on_ore = clicked.redstone_ore()
+                        && matches!(held, Some(stack) if self.rules.item_block(stack.item().0)?.is_some());
                     if !self.secondary_use
+                        && !placing_on_ore
                         && let Some(plan) = self.rules.plan_use(&view, &interaction, target)?
                     {
                         used_block = true;
@@ -620,7 +643,6 @@ impl BlockEdit {
                     ) {
                         return Ok(zerqon_blocks::EditPlan::unchanged());
                     }
-                    let face = Direction::from_id(request.face as u8).ok_or(BuildError::Invalid)?;
                     if let Some(plan) = self.rules.plan_farm(
                         &view,
                         &interaction,
@@ -633,35 +655,23 @@ impl BlockEdit {
                         return Ok(plan);
                     }
                     if item.key.ends_with("_hoe")
-                        || item.key == "minecraft:bone_meal"
-                        || zerqon_blocks::Crop::from_seed(&item.key).is_some()
+                        || zerqon_blocks::Catalog::farm_item(&item.key)
                         || (inventory.catalog().food(held.item()).is_some()
                             && self.rules.item_block(held.item().0)?.is_none())
                     {
                         return Ok(zerqon_blocks::EditPlan::unchanged());
                     }
-                    if crate::ignition_item::is_igniter(inventory.catalog(), held)
-                        && view(target)
-                            .and_then(|state| self.rules.state(state).ok())
-                            .is_some_and(|state| state.key() == "minecraft:tnt")
-                    {
-                        if Direction::from_id(request.face as u8).is_none()
-                            || request.hit.iter().any(|value| {
-                                !value.is_finite() || (f64::from(*value) - 0.5).abs() >= 1.0000001
-                            })
-                        {
-                            return Err(BuildError::Invalid);
-                        }
-                        let plan = self.rules.plan_ignite_tnt(&view, &interaction, target)?;
-                        ignite_tnt = true;
-                        return Ok(plan);
-                    }
                     if crate::ignition_item::is_igniter(inventory.catalog(), held) {
+                        if clicked.key() == "minecraft:tnt" {
+                            let plan = self.rules.plan_ignite_tnt(&view, &interaction, target)?;
+                            ignite_tnt = true;
+                            return Ok(plan);
+                        }
                         let plan = self.rules.plan_ignite(&view, &interaction, target, face)?;
                         lit = !plan.changes().is_empty();
                         return Ok(plan);
                     }
-                    let properties = held
+                    let mut properties = held
                         .patch()
                         .added()
                         .values()
@@ -681,20 +691,48 @@ impl BlockEdit {
                         2 => Direction::North,
                         _ => Direction::East,
                     };
-                    self.rules.plan_placement(
+                    if matches!(
+                        item.key.as_str(),
+                        "minecraft:barrel"
+                            | "minecraft:piston"
+                            | "minecraft:sticky_piston"
+                            | "minecraft:observer"
+                    ) && !properties.contains_key("facing")
+                    {
+                        let pitch = self.actor_position.pitch.to_radians();
+                        let yaw = self.actor_position.yaw.to_radians();
+                        let horizontal = yaw.sin().abs().max(yaw.cos().abs()) * pitch.cos().abs();
+                        let look = if pitch.sin().abs() <= horizontal {
+                            facing
+                        } else if pitch.sin() > 0.0 {
+                            Direction::Down
+                        } else {
+                            Direction::Up
+                        };
+                        let direction = if item.key == "minecraft:observer" {
+                            look
+                        } else {
+                            look.opposite()
+                        };
+                        properties.insert("facing".into(), direction.name().into());
+                    }
+                    let plan = self.rules.plan_placement(
                         &view,
                         &interaction,
                         &Placement {
                             clicked: target,
-                            face: Direction::from_id(request.face as u8)
-                                .ok_or(BuildError::Invalid)?,
+                            face,
                             local_hit: request.hit,
                             facing,
                             item: held.item().0,
                             secondary_use: self.secondary_use,
                             properties: &properties,
                         },
-                    )
+                    )?;
+                    if item.key == "minecraft:powder_snow_bucket" {
+                        bucket_result = Some("minecraft:bucket");
+                    }
+                    Ok(plan)
                 }
                 BlockInteraction::Break(_) | BlockInteraction::Mined { .. } => {
                     self.rules.plan_break(
@@ -706,28 +744,41 @@ impl BlockEdit {
                 }
             }
         })();
-        let plan = match plan {
-            Ok(plan) => plan,
-            Err(error) => {
-                let corrections = std::iter::once(target)
-                    .chain(correction_face.and_then(|face| target.relative(face)))
-                    .filter_map(|position| {
-                        view(position).map(|state| {
-                            bytes::Bytes::from(block_update(
-                                position.x, position.y, position.z, state.0,
-                            ))
-                        })
+        // The client can predict either the clicked block or its neighbor.
+        // Correct the unchanged half before the sequence ACK, even on a
+        // successful merge. Changed cells already have authoritative updates.
+        let correct_prediction = |changes: &[zerqon_blocks::BlockChange]| -> Result<()> {
+            let corrections = std::iter::once(target)
+                .chain(correction_face.and_then(|face| target.relative(face)))
+                .filter(|position| !changes.iter().any(|change| change.position == *position))
+                .filter_map(|position| {
+                    view(position).map(|state| {
+                        bytes::Bytes::from(block_update(
+                            position.x, position.y, position.z, state.0,
+                        ))
                     })
-                    .collect::<Vec<_>>();
+                })
+                .collect::<Vec<_>>();
+            if !corrections.is_empty() {
                 world.players.dispatch_batches(vec![(
                     self.key.uuid,
                     self.key.session_id,
                     corrections,
                 )])?;
+            }
+            Ok(())
+        };
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                correct_prediction(&[])?;
                 return Err(error.into());
             }
         };
         if plan.changes().is_empty() {
+            if correction_face.is_some() {
+                correct_prediction(&[])?;
+            }
             return Ok(());
         }
         let mut drop_writes = Vec::new();
@@ -869,6 +920,36 @@ impl BlockEdit {
                         let stacks = match harvest {
                             Some(stacks) if self.rules.state(change.replacement)?.is_air() => {
                                 stacks
+                            }
+                            None if pos != target
+                                && state
+                                    .matches_piston_head(self.rules.state(StateId(*expected))?) =>
+                            {
+                                let item = &self.rules.item(state.item())?.key;
+                                vec![zerqon_inventory::ItemStack::new(
+                                    inventory
+                                        .catalog()
+                                        .item_id(item)
+                                        .ok_or("missing piston item")?,
+                                    1,
+                                    Default::default(),
+                                )?]
+                            }
+                            None if pos == target
+                                && matches!(
+                                    state.key(),
+                                    "minecraft:redstone_wire" | "minecraft:redstone_wall_torch"
+                                ) =>
+                            {
+                                let item = &self.rules.item(state.item())?.key;
+                                vec![zerqon_inventory::ItemStack::new(
+                                    inventory
+                                        .catalog()
+                                        .item_id(item)
+                                        .ok_or("missing circuit item")?,
+                                    1,
+                                    Default::default(),
+                                )?]
                             }
                             None if pos == target => profile.drop.iter().cloned().collect(),
                             _ => continue,
@@ -1079,9 +1160,31 @@ impl BlockEdit {
             for write in writes {
                 cache.insert(write.replacement);
             }
+            world.fluids.changed(
+                &world.data,
+                &mut cache,
+                plan.changes().iter().map(|change| {
+                    let p = change.position;
+                    ([p.x, p.y, p.z], change.replacement.0)
+                }),
+            )?;
+            world.redstone.changed(
+                &mut cache,
+                plan.changes().iter().map(|change| {
+                    let p = change.position;
+                    ([p.x, p.y, p.z], change.expected.0, change.replacement.0)
+                }),
+            )?;
+            for change in plan.changes() {
+                let p = change.position;
+                world.gravity.changed([p.x, p.y, p.z]);
+            }
         }
         // Every in-memory projection is now ready; only now may success updates escape.
         world.players.send_chunk_updates(&updates)?;
+        if correction_face.is_some() {
+            correct_prediction(plan.changes())?;
+        }
         let mut lighting = super::relight::Changes::default();
         for change in plan.changes() {
             let pos = change.position;

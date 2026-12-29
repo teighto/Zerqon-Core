@@ -45,6 +45,10 @@ SUPPORTED_COMPONENTS = frozenset((
     "minecraft:lore", "minecraft:item_name", "minecraft:item_model", "minecraft:rarity",
     "minecraft:enchantment_glint_override", "minecraft:enchantments",
     "minecraft:stored_enchantments", "minecraft:custom_data", "minecraft:block_state",
+    "minecraft:potion_contents", "minecraft:bucket_entity_data", "minecraft:charged_projectiles",
+    "minecraft:fireworks", "minecraft:firework_explosion", "minecraft:painting/variant",
+    "minecraft:banner_patterns", "minecraft:tooltip_display",
+    "minecraft:ominous_bottle_amplifier", "minecraft:suspicious_stew_effects",
 ))
 
 

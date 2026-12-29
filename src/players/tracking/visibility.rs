@@ -21,7 +21,20 @@ struct Update {
 }
 
 impl Sweep {
+    #[cfg(test)]
     pub(super) fn new(plan: &Plan<'_>, players: &Players) -> Option<Self> {
+        Self::with_previous(plan, players, None)
+    }
+
+    pub(super) fn into_matrix(self) -> Vec<u64> {
+        self.after
+    }
+
+    pub(super) fn with_previous(
+        plan: &Plan<'_>,
+        players: &Players,
+        previous: Option<Vec<u64>>,
+    ) -> Option<Self> {
         let count = plan.rows.len();
         let radius = players.radius;
         if !(512..=8192).contains(&count)
@@ -34,11 +47,16 @@ impl Sweep {
             return None;
         }
         let words = count.div_ceil(64);
-        let before = matrix(
-            plan.rows.iter().filter_map(|(_, r)| r.before),
-            count,
-            radius,
-        );
+        // Same sessions imply identical UUID order. The radius is fixed
+        // for the lifetime of Players, so last tick's after is exactly before.
+        let before = previous.unwrap_or_else(|| {
+            matrix(
+                plan.rows.iter().filter_map(|(_, r)| r.before),
+                count,
+                radius,
+            )
+        });
+        debug_assert_eq!(before.len(), count * words);
         let after = matrix(plan.rows.iter().filter_map(|(_, r)| r.after), count, radius);
         let mut changed = vec![0; words];
         let mut respawn = vec![0; words];
@@ -359,6 +377,35 @@ fn shared_latency_reaches_subject_and_other_dimensions_exactly_once() {
         }
         assert!(expected.next().is_none());
     }
+}
+
+#[test]
+fn cached_sweep_matches_fresh_visibility_and_is_discarded_on_reconnect() {
+    let players = Players::new(2048, 128., 159, Arc::default());
+    let mut frame = Frame {
+        members: layout(1031, 0),
+        ..Default::default()
+    };
+    let destinations = Vec::new();
+    for step in [615, 271, 777, 0] {
+        let current = layout(1031, step);
+        let plan = Plan::new(&frame.members, &current, players.radius);
+        let reference = Sweep::new(&plan, &players).unwrap();
+        let cached = Sweep::with_previous(&plan, &players, frame.matrix.clone()).unwrap();
+        for i in 0..1031 {
+            assert_eq!(reference.batch(i), cached.batch(i));
+        }
+        publish(&players, &mut frame, &current, &destinations);
+        assert_eq!(frame.matrix.as_deref(), Some(reference.after.as_slice()));
+        frame.members = current;
+    }
+    let mut changed = layout(1031, 615);
+    changed.values_mut().next().unwrap().id += 5000;
+    let receivers: Vec<_> = (0..1031)
+        .map(|_| (mpsc::channel(2).0, watch::channel(false).0))
+        .collect();
+    publish(&players, &mut frame, &changed, &receivers);
+    assert!(frame.matrix.is_none());
 }
 
 #[test]

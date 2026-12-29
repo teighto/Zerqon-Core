@@ -1,15 +1,21 @@
-# Minecraft Java 26.3 protocol
+<a id="minecraft-java-263-protocol"></a>
+# Как Zerqon общается с Minecraft Java 26.3
 
-Zerqon targets protocol **777**, world data version **5023**. These values were
-read from `version.json` in the official 26.3 server JAR. Java 25 is needed to run
-Mojang's development data generator; the Rust server runtime is independent of it.
-Horizon currently targets the same Java Edition protocol. A protocol match is
-necessary but does not prove complete client compatibility.
+Клиент 26.3 подключается к серверу напрямую. Номер протокола — **777**,
+версия данных мира — **5023**. Они взяты из `version.json` официального
+серверного JAR 26.3. Клиент Horizon тоже использует 777, но совпадение
+номера не гарантирует, что все функции клиента заработают.
 
-For a Java 1.21.11 client (protocol 774), see the [loopback adapter and end-to-end
-test](PROTOCOL_774.md). The backend still uses protocol 777 and its own world data.
+Если у тебя Java 1.21.11, смотри [инструкцию для локального адаптера и теста
+протокола 774](PROTOCOL_774.md). Ядро при этом продолжает использовать
+протокол 777 и собственный формат хранения мира.
 
-## Reproducible local data
+<a id="reproducible-local-data"></a>
+## Как подготовить данные и сверить пакеты
+
+Для генератора Mojang и проверки пакетов нужны `java` и `javac` из JDK 25.
+Само ядро на Rust после подготовки данных может работать без JVM, если ты
+не подключаешь Java-плагины.
 
 ```sh
 python scripts/prepare-data.py
@@ -17,180 +23,224 @@ python scripts/test_prepare_data.py
 python scripts/test-vanilla-codec.py
 ```
 
-Options: `--output PATH`, `--java PATH`, `--server-jar PATH`. The default is
-`.cache/vanilla/26.3`. The preparer verifies the official server SHA-1
-`33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c`, runs its report generator, and extracts
-registry JSON locally. It does not start a server or accept the Minecraft EULA.
-Downloaded JARs, extracted dependencies, game data and generated reports are
-cache files and must not be committed or included in Zerqon releases.
+Первая команда помещает файлы в `.cache/vanilla/26.3`. Путь можно изменить
+через `--output PATH`. Параметр `--java PATH` задаёт путь к Java,
+`--server-jar PATH` позволяет взять уже скачанный JAR.
 
-The codec check exports Rust packet fixtures and decodes them with the official
-Java classes, including all 24 chunk sections and Unicode chat components. It
-checks encoding compatibility; it does not replace a complete client join or
-gameplay test. It requires Java 25's `java` and `javac` commands.
+Скрипт сверяет SHA-1 файла с `33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c`,
+запускает генератор отчётов и извлекает реестры. Игровой сервер при этом
+не запускается, согласие с Minecraft EULA скрипт не даёт. Оставь JAR,
+зависимости, игровые данные и отчёты в локальном кэше. Не добавляй их
+в Git или архивы Zerqon.
 
-| Local file | Purpose |
-| --- | --- |
-| `prepared.json` | Version, protocol, source checksum and generated counts |
-| `generated/reports/packets.json` | Authoritative packet IDs by state and direction |
-| `generated/reports/registries.json` | Built-in registry entry protocol IDs |
-| `generated/reports/blocks.json` | Block state IDs and properties |
-| `registries-sync.json` | Ordered dynamic registries, identifiers and source JSON |
-| `tags-sync.json` | Expanded tags with numeric registry IDs |
-| `data/minecraft/` | Extracted dynamic registry and tag JSON |
+Последняя команда берёт пакеты, которые собрал Rust, и читает их официальными
+классами Java. В тесте есть все 24 секции чанка и текст чата с Unicode.
+Отдельно проверь вход настоящим клиентом и игру после входа.
 
-The generated snapshot has 32 synchronized registries, 432 entries and 773 tags
-in 15 registries. `registries-sync.json` has this shape:
+| Файл | Что в нём искать |
+|---|---|
+| `prepared.json` | Версия, протокол, контрольная сумма исходного файла и количество записей |
+| `generated/reports/packets.json` | ID пакетов для каждого этапа соединения и направления передачи |
+| `generated/reports/registries.json` | Сетевые ID встроенных записей |
+| `generated/reports/blocks.json` | Состояния блоков, их свойства и ID |
+| `registries-sync.json` | Динамические реестры в порядке передачи, имена записей и исходный JSON |
+| `tags-sync.json` | Теги с числовыми ID участников |
+| `data/minecraft/` | Извлечённые JSON-файлы динамических реестров и тегов |
+
+Для 26.3 получилось 32 синхронизируемых реестра с 432 записями. Ещё есть
+773 тега в 15 реестрах. Вот как устроен `registries-sync.json`.
 
 ```json
 {"version":"26.3","protocol":777,"registries":[{"name":"minecraft:dimension_type","entries":[{"id":"minecraft:overworld","data":{}}]}]}
 ```
 
-The empty object above represents source JSON, not a valid dimension definition.
-The numeric ID of a dynamic entry is its array index. File identifiers sort by
-path including `.json`, then namespace; sorting only the name without its suffix
-can produce different IDs. Built-in IDs must come from `registries.json`, not
-from block-state IDs. `tags-sync.json` contains
-`{"registries":[{"name":"minecraft:block","tags":[{"name":"minecraft:logs","ids":[1]}]}]}`;
-the IDs in this illustration are placeholders.
+Пустой объект здесь показывает место для исходного JSON. Полного описания
+измерения в этом примере нет.
 
-## Optional TCP proxy header
+Числовой ID динамической записи совпадает с её индексом в массиве.
+При сортировке сначала сравнивай пути с расширением `.json`, затем пространство
+имён. Если отбросить расширение, порядок и ID могут измениться. Встроенные
+ID бери из `registries.json`. У состояний блоков своя нумерация.
 
-With `proxy_protocol = true`, the server reads one [PROXY v1/v2 header](PROXY_PROTOCOL.md) from an explicitly trusted TCP peer before parsing any Minecraft frame. Status and login use the same policy. Standard session authentication remains enabled when `online-mode=true`.
+Пример структуры `tags-sync.json` с условными ID —
+`{"registries":[{"name":"minecraft:block","tags":[{"name":"minecraft:logs","ids":[1]}]}]}`.
 
-## Framing and state changes
+<a id="optional-tcp-proxy-header"></a>
+## Подключение через TCP-прокси
 
-Integers and floats of fixed width use big endian. VarInt is signed 32-bit,
-encoded in at most five bytes; negative values occupy five bytes. Strings use a
-VarInt byte length followed by UTF-8, with separate encoded-byte and UTF-16
-character bounds. A frame is VarInt length followed by VarInt packet ID and body.
-Reject oversized frames before allocating their declared size.
+При `proxy_protocol = true` сервер сначала читает один
+[заголовок PROXY v1/v2](PROXY_PROTOCOL.md) от доверенного TCP-узла
+и только потом разбирает пакеты Minecraft. Это правило действует для
+статуса и входа. При `online-mode=true` сервер по-прежнему проверяет
+сессию аккаунта.
 
-Compression adds a VarInt uncompressed length inside the frame. Zero means the
-remaining packet is uncompressed; otherwise the remaining bytes are zlib data.
-Validate both declared and actual decompressed sizes. Compression negotiation
-itself uses the previous framing mode. Online login encrypts the entire TCP
-stream using AES-128-CFB8 after the key response, with the shared secret as IV.
+<a id="framing-and-state-changes"></a>
+## Как устроен пакет
 
-1. Handshake serverbound ID 0: protocol VarInt, host String(255), port u16,
-   intent VarInt (`1=status`, `2=login`, `3=transfer`).
-2. Status request ID 0 produces clientbound ID 0 with a JSON string; ping ID 1
-   contains i64 and pong ID 1 repeats it.
-3. Login serverbound Hello ID 0: name String(16), UUID (16 bytes). In offline
-   mode, derive the identity using UUIDv3/MD5 of `OfflinePlayer:<name>`.
-4. Login clientbound Finished ID 2: UUID, name String(16), property count,
-   properties (name, value, optional signature), **session UUID**. Login
-   Compression ID 3 contains threshold VarInt. Disconnect ID 0 carries JSON.
-5. Wait for serverbound LoginAcknowledged ID 3 before configuration packets.
-6. Configuration may receive client information ID 0 and custom payload ID 2
-   before the known-pack response. Do not mistake their IDs for play packets.
-7. Offer clientbound SelectKnownPacks ID 15; the client replies with ID 7.
-   Each pack is three strings: namespace, ID, version. Vanilla's core pack is
-   `minecraft`, `core`, `26.3`.
-8. Send features ID 13, registry data ID 7, tags ID 14 and FinishConfiguration
-   ID 3. Wait for the client's FinishConfiguration ID 3 before play.
+Целые числа и числа с плавающей точкой фиксированной длины передаются
+старшим байтом вперёд (big endian). VarInt хранит 32-битное целое со
+знаком и занимает до пяти байт. Для отрицательного числа нужны все пять.
 
-RegistryData: registry identifier, entry count, then identifier plus bool
-`has_data` and optional unnamed network NBT for each entry. When the client
-confirmed the vanilla core pack, its built-in entries can omit NBT and use the
-client's own data. If the reply omits that pack, Zerqon needs a prepared
-`registries-network.json` with typed network NBT. Both paths append custom
-enchantments with full data. An absent reply is a protocol error.
-Tags are a registry-count followed by registry identifier, tag-count, then tag
-identifier, member-count and member VarInts. Nested tag references must be
-expanded before transmission.
+* Строка начинается с длины в байтах (VarInt), за ней идут байты UTF-8.
+  Отдельно проверяй число байт и длину в единицах UTF-16.
+* Кадр начинается с длины (VarInt). Затем идут ID пакета (VarInt) и данные.
+  Проверь длину до выделения памяти.
+* После включения сжатия внутри кадра перед ID появляется ещё один VarInt —
+  длина пакета до сжатия. При нуле пакет передаётся как есть. В остальных
+  случаях дальше идут данные zlib. Сверяй заявленный размер с фактическим
+  после распаковки. Само сообщение о включении сжатия идёт в прежнем формате.
+* При входе с проверкой аккаунта после ответа клиента на запрос ключа
+  весь TCP-поток шифруется AES-128-CFB8. Общий секрет служит также вектором
+  инициализации (IV).
 
-## Play bootstrap
+### От первого сообщения до игры
 
-IDs below are decimal and were checked against the generated 26.3 packet report.
+Номер пакета имеет смысл только вместе с этапом и направлением передачи.
 
-| Direction | ID | Packet |
-| --- | ---: | --- |
-| Server to client | 50 | Login / join game |
-| Server to client | 65 | Player abilities |
-| Server to client | 73 | Player position |
-| Server to client | 96, 97 | Chunk cache center, radius |
-| Server to client | 99 | Default spawn position |
-| Server to client | 12, 11 | Chunk batch start, finished |
-| Server to client | 46 | Level chunk with light |
-| Server to client | 49 | Light update |
-| Server to client | 39 | Game event |
-| Server to client | 45 | Keep alive (i64) |
-| Server to client | 124 | System chat (network NBT component, overlay bool) |
-| Server to client | 9 | Boss event |
-| Client to server | 0 | Accept teleportation (VarInt) |
-| Client to server | 7, 8 | Unsigned, signed command |
-| Client to server | 11 | Chunk batch received (f32 chunks per tick) |
-| Client to server | 28 | Keep alive response (i64) |
-| Client to server | 30, 31, 32, 33 | Position, position and rotation, rotation, status |
-| Client to server | 44 | Player loaded |
+1. В Handshake клиент отправляет ID 0. Поля по порядку — протокол VarInt,
+   адрес String(255), порт u16 и цель подключения VarInt. Варианты —
+   `1=status`, `2=login`, `3=transfer`.
+2. Для Status на запрос 0 сервер отвечает пакетом 0 со строкой JSON.
+   Клиент шлёт Ping 1 с числом i64, сервер возвращает то же число в Pong 1.
+3. Для Login клиент шлёт Hello 0 с именем String(16) и UUID из 16 байт.
+   В режиме offline сервер вычисляет UUIDv3/MD5 от `OfflinePlayer:<name>`.
+4. Если сервер включает сжатие, он шлёт Compression 3 с порогом VarInt.
+   Затем в Finished 2 идут UUID, имя String(16), число свойств, сами
+   свойства (имя, значение, необязательная подпись) и **UUID сессии**.
+   При отказе Disconnect 0 содержит JSON.
+5. Дождись LoginAcknowledged 3 от клиента. Только теперь начинается Configuration.
+6. Клиент может сразу прислать свои настройки (0) и Custom Payload (2).
+   В Play эти номера значат другое.
+7. Сервер предлагает известные наборы данных через SelectKnownPacks 15,
+   клиент отвечает пакетом 7. Каждый набор описывают три строки. Для базового
+   набора игры это `minecraft`, `core` и `26.3`.
+8. Сервер передаёт флаги функций (13), данные реестров (7), теги (14)
+   и FinishConfiguration (3). После ответного FinishConfiguration (3)
+   можно переходить в Play.
 
-Join game: player ID i32, hardcore bool, dimension identifier list, max players
-VarInt, view radius VarInt, simulation distance VarInt, reduced debug bool,
-show death screen bool, limited crafting bool, spawn information, online mode
-bool, enforce secure chat bool.
+В RegistryData сначала идут имя реестра и число записей. Каждая запись
+содержит имя, флаг `has_data` и при наличии данных сетевой NBT без имени.
+Если клиент подтвердил базовый набор, он уже знает встроенные записи
+и NBT для них можно пропустить. Если клиент ответил без этого набора,
+серверу нужен подготовленный `registries-network.json` с типизированным NBT.
+Отсутствие ответа считается ошибкой. Дополнительные зачарования всегда
+передаются с полными данными.
 
-Spawn information: dimension-type registry ID VarInt, dimension identifier,
-seed hash i64, game mode VarInt, previous mode optional VarInt (zero absent,
-otherwise mode + 1), debug bool, flat bool, optional death location (dimension
-identifier and packed block position), portal cooldown VarInt, sea level VarInt.
+Для тегов укажи число реестров. Для каждого реестра передай его имя
+и число тегов. Для каждого тега передай имя, число участников и их ID
+как VarInt. Сначала раскрой ссылки на вложенные теги.
 
-Position: teleport ID VarInt, position xyz f64, velocity xyz f64, yaw/pitch f32,
-relative flags i32. Wait for the matching teleport acknowledgment. Default spawn
-contains dimension identifier, packed block position, yaw f32, pitch f32. Game
-event 13 with parameter 0 signals level chunk loading. Send actual nearby chunks
-and handle player-loaded and batch responses; login alone does not establish a
-playable connection. Keep-alive IDs must match an outstanding request.
+<a id="play-bootstrap"></a>
+## Какие пакеты нужны в Play
 
-## Chunk encoding
+ID указаны в десятичной системе и сверены с отчётом 26.3.
 
-Chunk packet: x i32, z i32, heightmap map, section-buffer byte array, block-entity
-list, light data. Heightmaps are a VarInt count of (type VarInt, VarInt long count,
-big-endian i64 values), **not an NBT compound** in 26.3.
+| Направление | ID | Что передаётся |
+|---|---:|---|
+| Сервер → клиент | 50 | Login, вход в мир |
+| Сервер → клиент | 65 | Способности игрока |
+| Сервер → клиент | 73 | Положение игрока |
+| Сервер → клиент | 96, 97 | Центр и радиус области чанков |
+| Сервер → клиент | 99 | Точка появления |
+| Сервер → клиент | 12, 11 | Начало и конец группы чанков |
+| Сервер → клиент | 46 | Чанк со светом |
+| Сервер → клиент | 49 | Изменение света |
+| Сервер → клиент | 39 | Игровое событие |
+| Сервер → клиент | 45 | Keep Alive (i64) |
+| Сервер → клиент | 124 | Системное сообщение (компонент в сетевом NBT, флаг overlay) |
+| Сервер → клиент | 9 | Событие полосы босса |
+| Клиент → сервер | 0 | Подтверждение телепортации (ID VarInt, координаты и поворот) |
+| Клиент → сервер | 7, 8 | Команда без подписи и с подписью |
+| Клиент → сервер | 11 | Подтверждение группы чанков (f32 чанков за тик) |
+| Клиент → сервер | 28 | Ответ Keep Alive (i64) |
+| Клиент → сервер | 30, 31, 32, 33 | Координаты, координаты с поворотом, поворот, статус движения |
+| Клиент → сервер | 44 | Игрок загрузил мир |
 
-Each section contains non-air count i16, fluid count i16, a 4096-entry block
-palette and a 64-entry biome palette. Block order is `(y * 16 + z) * 16 + x`.
-Palette encoding starts with bits-per-entry u8. Zero stores a single VarInt
-registry ID and no packed longs. Local block palettes use 4–8 bits; local biome
-palettes use 1–3 bits. Local palettes encode a count and that many VarInt IDs.
-Larger palettes use global registry IDs with the required global width.
+Порядок полей при входе в мир особенно важен.
 
-Packed values never straddle a 64-bit word. There are `floor(64/bits)` values
-per word and `ceil(entry_count/floor(64/bits))` words. **No packed-long array
-length is transmitted**. Uniform empty sections are small; retain this form in
-memory instead of allocating 4096 block IDs per empty section.
+* **Login.** ID игрока i32, флаг hardcore, список измерений, лимит игроков
+  VarInt, дальность обзора VarInt, дальность симуляции VarInt, флаги
+  сокращённой отладки, экрана смерти и ограниченного крафта, данные появления,
+  флаги online mode и enforce secure chat.
+* **Данные появления.** ID типа измерения в реестре VarInt, имя измерения,
+  хеш сида i64, режим игры VarInt, предыдущий режим VarInt (0 — отсутствует,
+  иначе режим + 1), флаги debug и flat, необязательное место смерти
+  (имя измерения и упакованная позиция блока), задержка портала VarInt
+  и уровень моря VarInt.
+* **Положение.** ID телепорта VarInt, три координаты f64, три компоненты
+  скорости f64, поворот yaw и pitch по f32, флаги относительных значений i32.
+  Дождись подтверждения с тем же ID, тремя координатами f64 и двумя углами f32.
+* **Точка появления.** Имя измерения, упакованная позиция блока, yaw и pitch по f32.
 
-Light data contains sky, block, empty-sky and empty-block bitsets, then sky and
-block arrays. A bitset uses a VarInt byte count and little-endian packed bits,
-with trailing zero bytes omitted (`BitSet.toByteArray`). Light arrays use a
-VarInt array count; each element has byte length 2048 and 2048 packed nibble bytes.
-The light section range includes one section below and above the world.
+Игровое событие 13 с параметром 0 сообщает о начале загрузки чанков.
+Отправь соседние чанки, обработай подтверждения групп и загрузки игрока.
+У ответа Keep Alive должен быть ID текущего запроса.
 
-Light updates carry chunk X and Z as signed VarInts followed by the same four
-bitsets and two lists of arrays. A section present in an empty mask clears that
-layer. A section absent from both masks keeps its previous data. A torch edit
-can affect adjacent chunks and multiple vertical sections. A change to a
-block's opacity or face coverage can also affect the entire sky column below.
+<a id="chunk-encoding"></a>
+## Чанки и свет
 
-The world queues light changes after committing the block edits. Repeated
-changes merge per chunk. A world worker takes up to eight columns per batch,
-shares immutable neighboring chunks within that batch and checks for newer
-edits before publication. Newly delivered chunks rebuild both layers from
-blocks, including after a restart. No separate persistent light cache is needed.
+Пакет чанка содержит X и Z по i32, карты высот, массив байтов секций,
+список блочных сущностей и свет. В 26.3 карты высот начинаются с количества
+карт VarInt. Дальше для каждой идут тип VarInt, число значений VarInt
+и сами значения i64 в big endian. Формат NBT compound здесь не используется.
 
-Run `python scripts/test-light-updates.py` after `cargo build` with prepared
-26.3 data to test compressed TCP delivery and a full restart in a temporary
-flat world. The test checks a torch across two chunks, removal, a roof, a
-stone slab and glass. It measures the server's packets independently of
-client shaders. `python scripts/test-vanilla-codec.py` also validates an
-update containing both nonempty sections and clear masks with the Java codec.
+Секция начинается с числа непустых блоков i16 и числа жидкостей i16.
+Затем идут данные 4096 блоков и 64 биомов. Индекс блока равен
+`(y * 16 + z) * 16 + x`.
 
-## Sources and limits
+Первый байт палитры задаёт число бит на запись. Ноль означает, что во всей
+секции одно значение. Тогда передай единственный ID VarInt без массива
+упакованных чисел. Храни пустые секции в таком же виде, чтобы не выделять
+память на 4096 одинаковых ID.
 
-- [Official 26.3 version manifest](https://piston-meta.mojang.com/v1/packages/80608ff6753705b6a82e2cb86a5937d4d233abd4/26.3.json).
-- [Official server distribution](https://piston-data.mojang.com/v1/objects/33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c/server.jar): `version.json`, generated reports and public packet class signatures.
-- [Horizon protocol implementation](https://github.com/horizon-rust/horizon/tree/0ad4f59af247fe66529169233c6d0dd5d223375b/crates/horizon-protocol/src): independent client reference used to cross-check field encodings.
+Для локальной палитры блоков нужны 4–8 бит, для биомов 1–3 бита. Сначала
+укажи размер палитры, затем её ID в формате VarInt. Если значений больше,
+используй ID общего реестра и нужную для него ширину.
 
-This is an implementation reference for connection bootstrap, not the complete
-Minecraft protocol or evidence of gameplay parity. Packet layouts must be
-validated with independent vanilla and Horizon clients before release claims.
+Запись целиком помещается в одно 64-битное слово. В слове
+`floor(64/bits)` записей, всего нужно `ceil(entry_count/floor(64/bits))`
+слов. Длину самого массива слов не передавай.
+
+### Как читать обновления света
+
+Сначала приходят четыре битовые маски — небесный свет, блочный свет,
+пустые секции небесного света и пустые секции блочного света.
+Затем идут два списка массивов, сначала для неба, потом для блоков.
+
+* В начале маски стоит число байт VarInt. Биты упакованы в little endian,
+  нулевые байты на конце опущены (`BitSet.toByteArray`).
+* Список начинается с числа массивов VarInt. У каждого массива длина 2048
+  и ровно 2048 байт данных, по два четырёхбитных уровня света в байте.
+  Диапазон включает по одной дополнительной секции над и под миром.
+* В пакете изменений перед масками стоят X и Z чанка как знаковые VarInt.
+  Бит в пустой маске очищает соответствующий слой. Если бита нет в обеих
+  масках слоя, оставь прежнее значение.
+
+При установке факела свет может измениться сразу в нескольких секциях
+и соседних чанках. Если меняется прозрачность блока или перекрытие его
+граней, может измениться весь столб небесного света под ним.
+
+После сохранения правок мира сервер ставит обновления света в очередь.
+Повторные изменения одного чанка объединяются. Рабочий поток берёт
+до восьми столбцов, использует общие неизменяемые снимки соседних чанков
+и перед отправкой проверяет, не появились ли новые правки. При первой
+отправке чанка оба слоя рассчитываются по блокам. После перезапуска
+отдельный сохранённый кэш света не требуется.
+
+После `cargo build` на подготовленных данных 26.3 запусти
+`python scripts/test-light-updates.py`. Тест проверит сжатые TCP-пакеты
+и полный перезапуск на временном плоском мире. Он охватывает установку
+и удаление факела на границе чанков, крышу, каменную плиту и стекло.
+Клиентские шейдеры на результат не влияют. Команда
+`python scripts/test-vanilla-codec.py` дополнительно проверит Java-кодеком
+обновление с данными света и масками очистки.
+
+<a id="sources-and-limits"></a>
+## Источники и границы проверки
+
+- [Манифест версии 26.3](https://piston-meta.mojang.com/v1/packages/80608ff6753705b6a82e2cb86a5937d4d233abd4/26.3.json).
+- [Сервер Mojang](https://piston-data.mojang.com/v1/objects/33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c/server.jar). Использованы `version.json`, отчёты генератора и открытые сигнатуры классов пакетов.
+- [Реализация протокола Horizon](https://github.com/horizon-rust/horizon/tree/0ad4f59af247fe66529169233c6d0dd5d223375b/crates/horizon-protocol/src). С ней сверяли кодирование полей.
+
+Здесь описаны подключение и первые игровые пакеты. Для оценки совместимости
+проверь игру на обычном клиенте и отдельно в Horizon.

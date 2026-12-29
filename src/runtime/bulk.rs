@@ -18,44 +18,64 @@ pub struct BulkEditConflict;
 
 type Edit = ([i32; 3], Option<u32>, u32);
 
+/// Acquired before the gameplay guard, in the same order as player mining.
+pub(super) struct BulkDrops {
+    pub lease: crate::item_drops::DropLease,
+    pub writes: Vec<zerqon_world::DropWrite>,
+}
+
 impl World {
     pub async fn edit_blocks(&self, edits: Vec<([i32; 3], u32)>) -> Result<usize> {
         if edits.len() > MAX_EDIT_BLOCKS {
             return Err("edit exceeds the 65536 block limit".into());
         }
-        self.apply_bulk(
+        self.apply_bulk_inner(
             edits
                 .into_iter()
                 .map(|(position, state)| (position, None, state))
                 .collect(),
+            false,
+            None,
         )
         .await
     }
 
     pub async fn edit_blocks_if(&self, edits: Vec<([i32; 3], u32, u32)>) -> Result<usize> {
+        self.edit_blocks_with_drops_if(edits, None).await
+    }
+
+    pub(super) async fn edit_blocks_with_drops_if(
+        &self,
+        edits: Vec<([i32; 3], u32, u32)>,
+        drops: Option<BulkDrops>,
+    ) -> Result<usize> {
         if edits.len() > MAX_EDIT_BLOCKS {
             return Err("edit exceeds the 65536 block limit".into());
         }
-        self.apply_bulk(
+        self.apply_bulk_inner(
             edits
                 .into_iter()
                 .map(|(position, expected, state)| (position, Some(expected), state))
                 .collect(),
+            false,
+            drops,
         )
         .await
     }
 
-    async fn apply_bulk(&self, edits: Vec<Edit>) -> Result<usize> {
-        self.apply_bulk_inner(edits, false).await
-    }
     pub(super) async fn remove_straw_bed(&self, halves: [([i32; 3], u32); 2]) -> Result<usize> {
         let edits = halves
             .into_iter()
             .map(|(pos, id)| (pos, Some(id), self.data.flat.air))
             .collect();
-        self.apply_bulk_inner(edits, true).await
+        self.apply_bulk_inner(edits, true, None).await
     }
-    async fn apply_bulk_inner(&self, edits: Vec<Edit>, finishing: bool) -> Result<usize> {
+    async fn apply_bulk_inner(
+        &self,
+        edits: Vec<Edit>,
+        finishing: bool,
+        mut drops: Option<BulkDrops>,
+    ) -> Result<usize> {
         if finishing {
             self.check_health()?;
         } else {
@@ -90,6 +110,9 @@ impl World {
         let stripes = Arc::clone(&self.stripes);
         let players = self.players.clone();
         let light_queue = Arc::clone(&self.light_queue);
+        let fluids = Arc::clone(&self.fluids);
+        let redstone = Arc::clone(&self.redstone);
+        let gravity = Arc::clone(&self.gravity);
         let dimension = self.dimension;
         let failed = Arc::clone(&self.failed);
         let shutdown = self.shutdown.clone();
@@ -109,11 +132,19 @@ impl World {
                     .iter()
                     .map(|index| stripes[*index].lock().map_err(|_| "chunk lock poisoned"))
                     .collect::<std::result::Result<_, _>>()?;
-                let reads = store.snapshot(&keys)?;
+                let drop_writes = drops
+                    .as_ref()
+                    .map_or(&[][..], |batch| batch.writes.as_slice());
+                let drop_keys: Vec<_> = drop_writes.iter().map(|write| write.key).collect();
+                let reads = store.snapshot_domain(&keys, &[], &drop_keys)?;
+                if reads.drops.iter().any(|drop| drop.revision() != 0) {
+                    return Err("item drop already exists".into());
+                }
                 let mut writes = Vec::new();
                 let mut changed = Vec::new();
+                let mut transitions = Vec::new();
                 let mut lighting = super::relight::Changes::default();
-                for snapshot in &reads {
+                for snapshot in &reads.chunks {
                     let key = snapshot.key();
                     let mut chunk = match snapshot.chunk() {
                         Some(chunk) => (**chunk).clone(),
@@ -134,15 +165,20 @@ impl World {
                             return Err(BulkEditConflict.into());
                         }
                         if old != replacement {
-                            if chunk
+                            let stored = chunk
                                 .block_entity(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)
-                                .is_some()
-                            {
+                                .is_some();
+                            // Redstone only changes the hopper's enabled bit.
+                            // Keep its existing five slots in the same chunk image.
+                            let retain = stored
+                                && data.container_key(old) == Some("minecraft:hopper")
+                                && data.container_key(replacement) == Some("minecraft:hopper");
+                            if stored && !retain {
                                 return Err(
                                     "Break containers by hand before editing this area".into()
                                 );
                             }
-                            if let Some(kind) = data.container_key(replacement) {
+                            if !retain && let Some(kind) = data.container_key(replacement) {
                                 chunk.set_block_entity(
                                     x.rem_euclid(16) as u8,
                                     y,
@@ -161,6 +197,7 @@ impl World {
                                 replacement,
                             )?;
                             changed.push(([x, y, z], replacement));
+                            transitions.push(([x, y, z], old, replacement));
                             lighting.record(dimension, [x, y, z], old, replacement);
                         }
                     }
@@ -180,8 +217,17 @@ impl World {
                     shutdown: shutdown.clone(),
                     committed: false,
                 };
-                match store.commit(uuid::Uuid::new_v4(), &reads, &writes) {
-                    Ok(_) => publication.committed = true,
+                let revision = match store.commit_domain(
+                    uuid::Uuid::new_v4(),
+                    &reads,
+                    &writes,
+                    &[],
+                    drop_writes,
+                ) {
+                    Ok(receipt) => {
+                        publication.committed = true;
+                        receipt.revision
+                    }
                     Err(error @ CommitError::Indeterminate { .. }) => {
                         fail_world(&failed, &shutdown);
                         return Err(error.into());
@@ -192,7 +238,7 @@ impl World {
                         }
                         return Err(error.into());
                     }
-                }
+                };
                 {
                     let mut cache = cache
                         .lock()
@@ -200,9 +246,17 @@ impl World {
                     for write in writes {
                         cache.insert(write.replacement);
                     }
+                    fluids.changed(&data, &mut cache, changed.iter().copied())?;
+                    redstone.changed(&mut cache, transitions)?;
+                    for &(pos, _) in &changed {
+                        gravity.changed(pos);
+                    }
                 }
                 players.send_chunk_updates(&packets)?;
                 light_queue.submit(lighting, &players)?;
+                if let Some(batch) = &mut drops {
+                    batch.lease.publish_new(revision)?;
+                }
                 publication.committed = false;
                 Ok(changed.len())
             })();

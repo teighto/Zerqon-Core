@@ -1,6 +1,12 @@
-# Native profiling
+<a id="native-profiling"></a>
+# Как узнать, на что ядро тратит процессорное время
 
-On Linux, an operator with level 4 can run:
+<a id="русский"></a>
+
+На Linux можешь записать, какие функции Rust работали во время нагрузки.
+Для запуска и остановки записи нужны права оператора уровня 4. Первая
+команда запишет 30 секунд. Вторая покажет состояние записи. Третья нужна,
+если хочешь остановить запись раньше.
 
 ```text
 /spark profiler start --timeout 30
@@ -8,27 +14,72 @@ On Linux, an operator with level 4 can run:
 /spark profiler stop
 ```
 
-The server saves the report in `profiles/`. Open the file in the spark viewer. No report is uploaded automatically.
+Сервер сохранит файл в `profiles/`. Открой его в просмотрщике spark.
+Сервер ничего не отправляет в интернет. Если сам загрузишь файл в онлайн-сервис,
+он увидит имена потоков и функций.
 
-`zerqon-profiler` samples the Rust process on Linux with kernel `perf_event_open` CPU-clock events. Each thread present at capture start has a fixed 64 KiB ring buffer. Kernel callchains are resolved to native symbols and exported as spark `SamplerData` protobuf. Worker CPU time is measured independently of the coordinator's `/tps` timing.
+На Windows профилировщик вернёт `Unsupported`. На Linux ядро ОС может
+запретить сбор данных. В этом случае ты увидишь ошибку. Zerqon не меняет
+права доступа и настройки системы. В Linux CI тест временно даёт своему
+исполняемому файлу право `CAP_PERFMON` и убирает его после проверки.
+[Подробнее о правах perf](https://www.kernel.org/doc/html/latest/admin-guide/perf-security.html).
 
-The first backend is Linux only. Windows returns `Unsupported`; it does not substitute Java stacks or tick timings. Linux kernels may deny perf access. The sampler reports that error and does not change kernel settings, capabilities or permissions. It does not sample a separate Java-plugin JVM or threads created after capture start.
+## Что попадёт в отчёт
 
-The Linux CI test grants `CAP_PERFMON` to its test executable for that one check and removes it afterwards. This follows the kernel's per-executable capability model; it does not change system-wide perf settings. [Kernel documentation](https://www.kernel.org/doc/html/latest/admin-guide/perf-security.html).
+`zerqon-profiler` использует события CPU-clock Linux `perf_event_open`.
+В момент замера ядро ОС записывает стек вызовов — цепочку функций,
+которая привела поток к текущей операции. Каждый поток, существовавший
+при старте записи, получает кольцевой буфер на 64 КиБ. Профилировщик
+находит имена функций по адресам и сохраняет результат в формате
+protobuf `SamplerData`, который понимает spark.
 
-Build Linux binaries with frame pointers and symbols. The repository release profile retains symbols and `.cargo/config.toml` enables Linux frame pointers. Libraries built without frame pointers can produce shorter callchains. Unresolved addresses remain visible as hexadecimal addresses. Inlined function attribution is represented by the enclosing native symbol.
+Потоки, запущенные позже, и отдельная JVM с Java-плагинами в отчёт
+не попадут. Время CPU рабочих потоков и время тика в `/tps` измеряются
+по-разному. По одному показателю нельзя вычислить другой.
+
+Для Linux оставь в сборке символы и указатели кадров стека. В профиле
+release этого проекта символы сохраняются, а `.cargo/config.toml` включает
+указатели кадров. Библиотеки без них могут дать неполные цепочки вызовов.
+Если имя функции найти не удалось, увидишь шестнадцатеричный адрес.
+Встроенные компилятором функции учитываются в составе внешней функции.
 
 ## API
 
-`ProfileSession::start(ProfileConfig)` starts one capture; a second concurrent capture is rejected. `is_finished()` reports automatic completion. `finish()` requests stop and returns the measured profile. Dropping a session stops and joins its worker. Start and finish can perform system calls and symbol resolution; call them from a blocking worker, not the network executor.
+Запускай и завершай запись в рабочем потоке для блокирующих операций.
+Системные вызовы и поиск имён функций могут задержать обработку сети.
 
-`Profile::summary()` exposes actual samples, sampled CPU milliseconds, thread/node counts, duration, observed kernel loss and truncation. `write_spark(path)` writes a raw `.sparkprofile` file atomically without replacing an existing file. `spark_gzip()` prepares the same protobuf in gzip form with a size cap; it does not upload anything.
+| Вызов | Что делает |
+|---|---|
+| `ProfileSession::start(ProfileConfig)` | Начинает запись. Пока она идёт, вторую начать нельзя. |
+| `is_finished()` | Показывает, завершилась ли запись автоматически. |
+| `finish()` | Просит остановить запись и возвращает профиль. Если просто освободить сессию, она остановит рабочий поток и дождётся его завершения. |
+| `Profile::summary()` | Показывает длительность, число замеров, миллисекунды CPU, число потоков и узлов, потери данных в ядре ОС и признак досрочной остановки. |
+| `write_spark(path)` | Атомарно записывает файл `.sparkprofile` без сжатия. Существующий файл не заменяет. |
+| `spark_gzip()` | Возвращает те же данные protobuf, сжатые gzip, с ограничением размера. |
 
-Default bounds: 30 seconds, 100 Hz per thread, 128 threads, 20,000 samples, 4,096 distinct stacks, 64 frames per stack, 65,536 tree nodes and 16 MiB output. Duration is limited to 300 seconds; other configurable bounds have finite upper limits. Reaching the sample/stack bound stops capture and marks it truncated. Ring overflow is reported as kernel sample loss. Empty captures return an error. Byte limits apply to the export and bounded data structures, not all process memory or the symbol resolver's internal cache.
+По умолчанию запись идёт 30 секунд с частотой 100 замеров в секунду
+на поток. Через API можно задать до 300 секунд. Остальные настройки
+тоже имеют верхние границы.
 
-## Independent verification
+| Что ограничено | Значение по умолчанию |
+|---|---:|
+| Потоки | 128 |
+| Замеры | 20 000 |
+| Разные стеки | 4 096 |
+| Кадры в стеке | 64 |
+| Узлы дерева вызовов | 65 536 |
+| Размер отчёта | 16 МиБ |
 
-On a Linux machine that permits profiling its own user-space threads:
+Когда заканчивается место для замеров или разных стеков, запись
+останавливается с пометкой о неполных данных. При переполнении кольцевого
+буфера в отчёте видны потери. Пустая запись считается ошибкой. Лимиты
+в байтах относятся к отчёту и структурам сбора данных. Общая память
+процесса и внутренний кэш поиска имён в них не входят.
+
+<a id="independent-verification"></a>
+## Как проверить файл
+
+На Linux с доступом к perf для собственных пользовательских потоков выполни
 
 ```sh
 cargo test -p zerqon-profiler --locked
@@ -36,16 +87,15 @@ cargo run -p zerqon-profiler --example capture --release --locked -- .cache/nati
 python scripts/test-spark-profile.py .cache/native.sparkprofile
 ```
 
-The example runs two CPU workers and captures their actual stacks. An optional final number limits samples, e.g. `... .cache/limited.sparkprofile 3`. The verifier downloads pinned Google `protoc` and official spark schemas, verifies SHA-256, decodes the file and checks measured stack weights. Downloads remain in `.cache/`.
+Пример нагружает два потока. Чтобы ограничить число замеров, укажи число
+после имени файла, например `... .cache/limited.sparkprofile 3`. Скрипт
+скачает фиксированные версии Google `protoc` и схем spark в `.cache/`,
+сверит SHA-256, декодирует файл и проверит веса стеков. Официальный
+браузерный просмотрщик spark при проверке показал оба рабочих потока.
 
-The exporter uses `application/x-spark-sampler` and the official spark schema at `7ffae3d7ceb69df95480fd03e3f89d979c780fd8`. Metadata identifies the native Rust backend and uses unknown sampler-engine enum value 2 instead of claiming spark's Java or async-profiler engine. The profile contains one aggregated time window and omits unmeasured JVM/GC/tick values. See [upstream attribution](../crates/zerqon-profiler/NOTICE.md).
-
-Automatic uploads are not implemented. Uploading a profile to a viewer exposes its symbols and thread names and must be an explicit action. The official spark browser viewer has also loaded a local capture and rendered both sampled worker threads.
-
-## Русский
-
-Профилировщик снимает настоящие CPU-стеки Rust-процесса через Linux `perf_event_open`. Используются фиксированные кольцевые буферы, ограничения времени, количества потоков, стеков и размера результата. Профиль сохраняется локально в формате spark; автоматической загрузки нет.
-
-На Windows возвращается явная ошибка неподдерживаемой платформы. Java-стеки и время тиков не выдаются за профиль Rust. Права Linux профилировщик не меняет. Замер охватывает потоки, существовавшие при старте; отдельный JVM-процесс Java-плагинов в него не входит.
-
-Для проверки выполните команды выше. Пример действительно нагружает два CPU-потока, а Python-скрипт декодирует результат официальной схемой spark. Счётчики JVM и GC отсутствуют, если они не измерялись. Официальный браузерный viewer spark также загрузил локальный профиль и отобразил оба измеренных потока.
+Тип файла — `application/x-spark-sampler`. Версия схемы spark —
+`7ffae3d7ceb69df95480fd03e3f89d979c780fd8`. В метаданных указан Rust.
+Для поля sampler-engine используется неизвестное схеме значение 2,
+поскольку Java и async-profiler здесь не участвуют. Все замеры собраны
+в один интервал. Данные JVM, сборщика мусора и тиков в него не записываются.
+[Источники и лицензии](../crates/zerqon-profiler/NOTICE.md).

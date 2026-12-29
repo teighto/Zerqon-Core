@@ -22,6 +22,22 @@ impl ItemEdit {
         let mut keys = BTreeSet::new();
         if let Some(menu) = &next.menu {
             keys.extend(menu.positions().into_iter().map(menus::chunk_key));
+            if let MenuKind::Workstation {
+                kind: zerqon_inventory::Workstation::Enchanting,
+                position,
+                ..
+            } = menu.kind
+            {
+                for x in [-2, 2] {
+                    for z in [-2, 2] {
+                        keys.insert(menus::chunk_key([
+                            position[0] + x,
+                            position[1],
+                            position[2] + z,
+                        ]));
+                    }
+                }
+            }
         }
         if let ItemAction::OpenMenu { position } | ItemAction::Bed { position } = &self.action {
             let center = menus::chunk_key(*position);
@@ -71,6 +87,36 @@ impl ItemEdit {
         let mut closed = false;
         let mut new_stacks = Vec::new();
         let original_menu = next.menu.clone();
+        let shelves = |[x, y, z]: [i32; 3]| {
+            let block = |pos: [i32; 3]| {
+                let id = chunks.get(&menus::chunk_key(pos))?.get_block(
+                    pos[0].rem_euclid(16) as u8,
+                    pos[1],
+                    pos[2].rem_euclid(16) as u8,
+                )?;
+                let state = self.rules.as_ref()?.state(StateId(id)).ok()?;
+                world.data.block_type(state.key())
+            };
+            let stations = &inventory.crafting().workstations;
+            let mut power = 0u8;
+            for dx in -2_i32..=2 {
+                for dz in -2_i32..=2 {
+                    if dx.abs() != 2 && dz.abs() != 2 {
+                        continue;
+                    }
+                    for dy in 0..=1 {
+                        if block([x + dx, y + dy, z + dz])
+                            .is_some_and(|id| stations.provides_power(id))
+                            && block([x + dx / 2, y + dy, z + dz / 2])
+                                .is_some_and(|id| stations.transmits_power(id))
+                        {
+                            power += 1;
+                        }
+                    }
+                }
+            }
+            power.min(15)
+        };
         if let Some(menu) = &next.menu {
             let valid = self.alive
                 && menu
@@ -84,6 +130,30 @@ impl ItemEdit {
             if !valid || matches!(&self.action, ItemAction::CloseCurrent) {
                 new_stacks.extend(menus::close_owned(&mut next, inventory.catalog(), true)?);
                 closed = true;
+            } else if let MenuKind::Workstation {
+                kind: zerqon_inventory::Workstation::Enchanting,
+                position,
+                power,
+                ..
+            } = menu.kind
+            {
+                let actual = shelves(position);
+                if power != actual {
+                    if let Some(OpenMenu {
+                        kind: MenuKind::Workstation { power, .. },
+                        ..
+                    }) = &mut next.menu
+                    {
+                        *power = actual;
+                    }
+                    // A shelf moved after the offer was sent. Refresh the
+                    // preview and require a new click before charging levels.
+                    if matches!(self.action, ItemAction::Packet { id: 17, .. }) {
+                        next.inventory.advance_state_id();
+                        let revision = player.current().revision;
+                        return Ok(player.prepare_after(next)?.publish(revision).enqueue()?);
+                    }
+                }
             } else if matches!(&menu.kind, MenuKind::Storage { .. }) {
                 let menu = next.menu.as_mut().expect("active menu");
                 let contents =
@@ -116,8 +186,9 @@ impl ItemEdit {
                 if world.day()?.occupied(bed) {
                     return Err("This bed is occupied".into());
                 }
-                let set_spawn = bed.sets_spawn() && next.respawn_bed != Some(bed.head);
+                let set_spawn = bed.sets_spawn() && (next.forced_spawn || next.respawn_bed != Some(bed.head));
                 if set_spawn {
+                    next.forced_spawn=false;
                     next.respawn_bed = Some(bed.head);
                 }
                 used_bed = Some((bed, set_spawn, policy.creative));
@@ -150,6 +221,7 @@ impl ItemEdit {
                     return Ok(());
                 }
                 location.hunger.eat(food);
+                location.consume(catalog, expected, policy.creative)?;
                 if !policy.creative {
                     let remainder = food
                         .remainder
@@ -169,7 +241,7 @@ impl ItemEdit {
                         new_stacks.extend(inserted.remainder);
                     }
                 }
-                eaten = Some(location.hunger);
+                eaten = Some(location.clone());
                 next.location = Some(location);
             }
             ItemAction::SetGameMode(mode) => {
@@ -199,6 +271,26 @@ impl ItemEdit {
                 let kind = if block.key() == "minecraft:crafting_table" {
                     MenuKind::Crafting {
                         position: *position,
+                    }
+                } else if let Some(kind) = zerqon_inventory::Workstation::from_block(block.key()) {
+                    let power = if kind == zerqon_inventory::Workstation::Enchanting {
+                        if next.enchantment_seed == 0 {
+                            next.enchantment_seed = (Uuid::new_v4().as_u128() as u32).max(1) as i32;
+                        }
+                        shelves(*position)
+                    } else {
+                        0
+                    };
+                    MenuKind::Workstation {
+                        position: *position,
+                        kind,
+                        selected: None,
+                        power,
+                    }
+                } else if block.key() == "minecraft:stonecutter" {
+                    MenuKind::Stonecutter {
+                        position: *position,
+                        selected: None,
                     }
                 } else if menus::anvil_block(block.key()) {
                     MenuKind::Anvil {
@@ -235,6 +327,8 @@ impl ItemEdit {
                 if !closed {
                     if next.menu.as_ref().map(|menu| &menu.contents)
                         == original_menu.as_ref().map(|menu| &menu.contents)
+                        && next.menu.as_ref().map(|menu| &menu.kind)
+                            == original_menu.as_ref().map(|menu| &menu.kind)
                         && next.menu.as_ref().and_then(|menu| menu.cooking.as_ref())
                             == original_menu
                                 .as_ref()
@@ -271,6 +365,18 @@ impl ItemEdit {
                         return Ok(player.prepare_after(next)?.publish(revision).enqueue()?);
                     }
                 } else if !closed {
+                    if *id == 18
+                        && let Some(menu) = &mut next.menu
+                        && menu.layout() == zerqon_inventory::MenuLayout::Brewing
+                    {
+                        new_stacks.extend(menus::advance_cooking(
+                            menu,
+                            world.cooking_epoch,
+                            self.tick,
+                            inventory.crafting(),
+                            inventory.catalog(),
+                        )?);
+                    }
                     let before = if *id == 18
                         && let Some(menu) = &mut next.menu
                         && menu.cooking_kind().is_some()
@@ -297,6 +403,20 @@ impl ItemEdit {
                         body,
                         *can_interact,
                     )?);
+                    if *id == 17
+                        && !matches!(
+                            next.menu.as_ref().map(|menu| &menu.kind),
+                            Some(MenuKind::Workstation {
+                                kind: zerqon_inventory::Workstation::Enchanting,
+                                ..
+                            })
+                        )
+                    {
+                        // Selection buttons are transient. Enchanting also
+                        // changes real input stacks, experience and seed.
+                        let revision = player.current().revision;
+                        return Ok(player.prepare_after(next)?.publish(revision).enqueue()?);
+                    }
                     if let Some((input, output)) = before
                         && let Some(menu) = &mut next.menu
                         && let Some(progress) = &mut menu.cooking
@@ -385,22 +505,12 @@ impl ItemEdit {
                 if source.block_entity(x, position[1], z) != Some(payload.as_slice()) {
                     let chunk = changed.entry(key).or_insert_with(|| (**source).clone());
                     chunk.set_block_entity(x, position[1], z, Some(payload))?;
-                    if let Some(progress) = &menu.cooking {
+                    if menu.cooking.is_some() {
                         let rules = self.rules.as_ref().ok_or("Block rules unavailable")?;
                         let old = chunk
                             .get_block(x, position[1], z)
                             .ok_or("Furnace position unavailable")?;
-                        let replacement = rules.with_properties(
-                            StateId(old),
-                            [(
-                                "lit",
-                                if progress.fuel_left > 0 {
-                                    "true"
-                                } else {
-                                    "false"
-                                },
-                            )],
-                        )?;
+                        let replacement = menus::timed_block_state(menu, rules, old)?;
                         chunk.set_block(x, position[1], z, replacement.0)?;
                         if old != replacement.0 {
                             lighting.record(world.dimension, *position, old, replacement.0);
@@ -481,10 +591,10 @@ impl ItemEdit {
                 .map_err(|_| "Container committed but cache publication failed")?
                 .insert(write.replacement);
         }
-        if let Some(hunger) = eaten {
+        if let Some(meal) = eaten {
             world
                 .players
-                .publish_meal(self.key.uuid, self.key.session_id, hunger)?;
+                .apply_meal(self.key.uuid, self.key.session_id, meal)?;
         }
         publication.enqueue()?;
         if let Some((bed, set_spawn, creative)) = used_bed {
@@ -551,14 +661,14 @@ impl ItemEdit {
     }
 }
 
-fn storage_positions(
+pub(in crate::runtime) fn storage_positions(
     position: [i32; 3],
     block: zerqon_blocks::State<'_>,
     chunks: &BTreeMap<ChunkKey, Arc<zerqon_world::Chunk>>,
     rules: &zerqon_blocks::Catalog,
 ) -> Result<Vec<[i32; 3]>> {
-    if block.key() == "minecraft:barrel"
-        || zerqon_inventory::CookingKind::from_block(block.key()).is_some()
+    if matches!(block.key(), "minecraft:barrel" | "minecraft:hopper")
+        || menus::timed_container(block.key())
         || block.property("type") == Some("single")
     {
         return Ok(vec![position]);

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -21,6 +22,13 @@ spec.loader.exec_module(prepare)
 
 
 class DataPreparationTests(unittest.TestCase):
+    def test_prepared_defaults_cover_the_same_component_ids_as_the_server(self):
+        catalog = Path(__file__).resolve().parents[1] / "crates/zerqon-inventory/src/catalog.rs"
+        function = catalog.read_text(encoding="utf-8").split("fn supported_component(", 1)[1].split("\n}", 1)[0]
+        server = set(re.findall(r'"(minecraft:[a-z0-9_./]+)"', function))
+        self.assertIn("minecraft:potion_contents", server)
+        self.assertEqual(prepare.SUPPORTED_COMPONENTS, server)
+
     def legacy_cache(self, root):
         reports = root / "generated/reports"
         reports.mkdir(parents=True)

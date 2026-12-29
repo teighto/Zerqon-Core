@@ -1,38 +1,58 @@
 # zerqon-world
 
-Rust world primitives for Zerqon. Coordinates use 16×16 chunks, 24 sections and a vertical range of −64 through 319. `Section` stores 4096 `u32` block states in YZX order: `y * 256 + z * 16 + x`. Uniform sections allocate no block storage; mixed sections use a local palette and packed indices.
+<a id="по-русски"></a>
 
-`Chunk::flat(x, z, FlatPalette)` uses caller-supplied registry IDs. Its layers are bedrock at −64, stone through 59, dirt at 60–62, grass at 63, then air. These primitives do not implement vanilla terrain generation, entities, lighting or gameplay.
+Чанк занимает 16×16 блоков по горизонтали и 24 секции по вертикали, от Y = −64 до Y = 319. В `Section` помещается 4 096 состояний блоков типа `u32`. Порядок индексов YZX задаётся формулой `y * 256 + z * 16 + x`. Однородной секции не нужен массив блоков. В смешанной секции хранятся локальная палитра и упакованные индексы.
+
+`Chunk::flat(x, z, FlatPalette)` создаёт плоский тестовый чанк. На Y = −64 лежит бедрок, выше до 59 включительно идёт камень, на 60–62 земля, на 63 дёрн, дальше воздух. ID блоков передаёт вызывающий код. Генерация рельефа vanilla, сущности, освещение и игровые правила в этот пример не входят.
+
+Подставь в `FlatPalette` реальные ID из загруженного реестра 26.3.
 
 ```rust
-use zerqon_world::{Chunk, ChunkWorkers, FlatPalette, WorldStore};
+use zerqon_world::{ChunkWorkers, FlatPalette, WorldStore};
 
-# fn example() -> Result<(), Box<dyn std::error::Error>> {
-let palette = FlatPalette { air: 0, bedrock: 1, stone: 2, dirt: 3, grass: 4 };
-// Replace these example values with the loaded 26.3 registry IDs.
-let workers = ChunkWorkers::new(4, 64)?;
-let mut chunk = workers.try_generate(0, 0, palette)?.wait()?;
-chunk.set_block(0, 64, 0, palette.stone)?;
-let world = WorldStore::open("world")?;
-world.save(&chunk)?;
-workers.shutdown()?;
-# Ok(())
-# }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let palette = FlatPalette { air: 0, bedrock: 1, stone: 2, dirt: 3, grass: 4 };
+    let workers = ChunkWorkers::new(4, 64)?;
+    let mut chunk = workers.try_generate(0, 0, palette)?.wait()?;
+    chunk.set_block(0, 64, 0, palette.stone)?;
+    let world = WorldStore::open("world")?;
+    world.save(&chunk)?;
+    workers.shutdown()?;
+    Ok(())
+}
 ```
 
-`ChunkWorkers` has a fixed thread count and bounded job queue. `try_submit` also supports owned blocking load/generation jobs. A full queue returns `QueueFull`; callers must apply backpressure. Panicking jobs return `WorkerPanicked`. Dropping a ticket discards delivery; it does not cancel a running job. `shutdown` and `Drop` drain accepted jobs and join all worker threads. Jobs must terminate. Bound outstanding tickets at the caller as well: completed results remain owned by their tickets.
+## Потоки и память
 
-`ChunkCache::with_limits(chunks, bytes)` limits retained chunk count and the sum of chunk structs plus their palette allocations. It returns evicted chunks so the caller can save dirty data. This accounting excludes hash-table/allocator overhead and references retained by callers; it is not a process RSS limit.
+`ChunkWorkers` запускает фиксированное число потоков с ограниченной очередью. Через `try_submit` можно передать собственную блокирующую задачу загрузки или генерации со всеми нужными ей данными.
 
-## Storage
+- При `QueueFull` приостанови отправку новых задач. Если задача завершилась паникой, получишь `WorkerPanicked`.
+- Ограничивай число выданных билетов. Каждый билет удерживает готовый результат до получения. Если отбросить билет, уже запущенная задача продолжит работу.
+- `shutdown` и `Drop` дожидаются завершения всех принятых задач и рабочих потоков. Зависшая задача заблокирует остановку.
 
-`WorldStore::open` locks `world.lock` for its lifetime. Current chunks live in `chunks.redb`; each payload uses Zerqon's palette format, coordinates and CRC32. The loader checks size limits, palette lengths and every packed palette index. Missing chunks return `None` in a native world and `MissingImportedChunk` in an imported world. Corruption returns an error.
+`ChunkCache::with_limits(chunks, bytes)` ограничивает число чанков и суммарный размер их структур и палитр. Кэш возвращает вытесненные чанки, чтобы вызывающий код мог сохранить изменения. В лимит не входят расходы хеш-таблицы, аллокатора и ссылки, оставшиеся у вызывающего кода. По этому числу нельзя судить о памяти всего процесса.
 
-`snapshot` and `commit` compare revisions and save the affected chunks with an operation receipt in one durable transaction. Opening an older store migrates its `.zqc` files into the database and preserves the originals. The import tool also writes `.zqc` files while preparing a new destination. See [world storage](../../docs/WORLD_STORAGE.md) for recovery and migration rules.
+<a id="storage"></a>
 
-World simulation owns update ordering. Callers handle transaction conflicts and validate block state IDs against the active registry before sending or changing blocks.
+## Хранилище
 
-## Checks
+`WorldStore::open` удерживает блокировку `world.lock` до закрытия хранилища. Чанки лежат в `chunks.redb`. Каждая запись содержит палитру Zerqon, координаты и CRC32. При чтении проверяются размер записи, длина палитры и каждый упакованный индекс. Повреждение данных возвращает ошибку. Для отсутствующего чанка результат зависит от происхождения мира.
+
+| Мир | Результат |
+| --- | --- |
+| Созданный Zerqon | `None` |
+| Импортированный | `MissingImportedChunk` |
+
+`snapshot` фиксирует ревизии для чтения. `commit` сверяет их и одной транзакцией записывает затронутые чанки и результат операции. По умолчанию изменения сразу сохраняются на диск. При отложенной записи вызывай `WorldStore::sync`. У измерений общая база, поэтому параллельные вызовы `sync` ждут завершения предыдущей синхронизации.
+
+Симуляция мира задаёт порядок обновлений. Вызывающий код обрабатывает конфликты транзакций и сверяет ID состояний с активным реестром, прежде чем менять блоки или отправлять их клиентам.
+
+При открытии старого мира хранилище переносит чанки из `.zqc` в базу и оставляет исходные файлы. Импорт тоже создаёт `.zqc` при подготовке нового каталога. См. [правила переноса и восстановления](../../docs/WORLD_STORAGE.md).
+
+<a id="checks"></a>
+
+## Проверка
 
 ```sh
 cargo test -p zerqon-world --locked
@@ -40,40 +60,51 @@ cargo clippy -p zerqon-world --all-targets --locked -- -D warnings
 cargo run -p zerqon-world --release --locked --example world_bench -- 10000 4
 ```
 
-The benchmark measures synthetic flat generation, decoding and allocated section payload sizes. It does not measure gameplay, network throughput or RSS. Compare runs using the same machine and load.
+`world_bench` измеряет генерацию плоских чанков, декодирование и размер памяти, выделенной под данные секций. Игровая логика, сеть и RSS в замер не входят. Сравнивай результаты на одной машине при одинаковой нагрузке.
 
 ## Ordinary terrain block loading
 
-Create a separate vanilla fixture with a fixed seed:
+Для замера чтения обычного рельефа нужен отдельный мир vanilla с фиксированным seed. Используй `--accept-eula`, только если принимаешь условия Minecraft. Для release-сборки в Linux нужен [набор инструментов musl](../../docs/CONFIGURATION.md).
 
 ```sh
 python scripts/generate-test-world.py --server-jar .cache/vanilla/26.3/server.jar \
   --directory .local/ordinary-vanilla --terrain normal --seed 20261108 --accept-eula
 ```
 
-Import its `world/` into a new `.local/ordinary-import` server directory using the [block import instructions](../../docs/WORLD_IMPORT.md). The commands below select 256 completed chunks and prepare that dedicated store before timing. Linux release builds require the musl toolchain described in the [configuration guide](../../docs/CONFIGURATION.md).
+Создай отдельный каталог для Zerqon.
 
 ```sh
-python scripts/prepare-world-benchmark.py --world .local/ordinary-import/world \
+cargo run --release --locked -- --directory .local/ordinary-import --init
+```
+
+В `.local/ordinary-import/server.properties` задай `level-type=flat` и оставь `level-name=world`. После принятия EULA укажи `eula=true` в `.local/ordinary-import/eula.txt`. Останови исходный сервер. [Импорт блоков](../../docs/WORLD_IMPORT.md) создаст новый мир в `worlds/world`. Этот каталог не должен существовать до импорта.
+
+```sh
+cargo run --release --locked -- --directory .local/ordinary-import \
+  --import-blocks .local/ordinary-vanilla/world
+```
+
+Выбери 256 готовых чанков, подготовь базу и запусти замер. Для результатов нужен новый каталог.
+
+```sh
+python scripts/prepare-world-benchmark.py --world .local/ordinary-import/worlds/world \
   --rectangle 0 0 15 15 --output .local/ordinary-selection.json
 cargo build -p zerqon-world --example ordinary_load_bench --release --locked \
   --target x86_64-unknown-linux-musl
 target/x86_64-unknown-linux-musl/release/examples/ordinary_load_bench \
-  --prepare-store .local/ordinary-import/world .local/ordinary-selection.json
+  --prepare-store .local/ordinary-import/worlds/world .local/ordinary-selection.json
 python scripts/benchmark-world-load.py \
   --binary target/x86_64-unknown-linux-musl/release/examples/ordinary_load_bench \
-  --world .local/ordinary-import/world --selection .local/ordinary-selection.json \
+  --world .local/ordinary-import/worlds/world --selection .local/ordinary-selection.json \
   --settings .local/ordinary-import/server.settings --output .local/ordinary-results
 ```
 
-The Linux driver starts a fresh process for each run with 1, 4 and the configured number of world workers. It measures storage reads and block decoding after an untimed warmup. Database setup, full chunk hash checks and shutdown are outside that timer. CPU totals include setup and shutdown. Peak RSS comes from the executable's Linux counters after closing the database; the separate raw `wait4` value can include the launcher's earlier memory use. The OS page cache is not flushed.
+В Linux скрипт запускает отдельный процесс для каждого прогона с одним, четырьмя и заданным в настройках числом рабочих потоков мира. Перед замером данные прогреваются. Кэш страниц ОС между прогонами остаётся на месте.
 
-This workload excludes terrain generation, pregeneration, biome and light processing, entities and network delivery. The selected chunk bodies are checked before and after every run. Output files retain each result, the median and the full observed range; an existing output directory is refused.
+| Метрика | Что в неё входит |
+| --- | --- |
+| Время чтения | Чтение из хранилища и декодирование блоков после прогрева. Подготовка базы, сверка хешей и остановка исключены |
+| Время CPU | Весь прогон, включая подготовку и остановку |
+| Пик RSS | Счётчики Linux для самого процесса Rust после закрытия базы. Сырое значение `wait4` записано отдельно, так как может включать память запускающего процесса |
 
-## По-русски
-
-Секции хранят блоки компактно; ID берутся из реестра вызывающей стороны. Генератор создаёт плоский тестовый мир с поверхностью Y=63. Рабочие потоки и очередь имеют явные пределы; при заполнении очереди вызывающий код получает ошибку и должен ограничить поступление задач. Кэш возвращает вытесненные чанки для сохранения изменений.
-
-Текущие чанки хранятся в `chunks.redb`. Транзакция сохраняет изменения чанков вместе с результатом операции и проверяет версии прочитанных данных. При переносе старого хранилища исходные `.zqc` сохраняются. Хранилище проверяет CRC и структуру данных и блокирует одновременное открытие мира несколькими процессами. Правила переноса описаны в [документации хранилища](../../docs/WORLD_STORAGE.md).
-
-Для замеров обычного рельефа используйте команды выше: отдельный мир vanilla с заданным seed, импорт блоков, фиксированный набор чанков и подготовка базы. Драйвер Linux повторяет чтение и декодирование с 1, 4 и заданным в конфиге числом потоков. Перед каждым прогоном он прогревает выбранные данные, а до и после сверяет хеши чанков. CPU и память учитываются отдельно: пик RSS берётся из счётчиков Rust-процесса после закрытия базы. Сырое значение `wait4` сохранено отдельно, поскольку в него может попасть память запускатора. Кеш ОС принудительно не очищается. Генерация, предгенерация, освещение, биомы, сущности и отправка по сети в этот замер не входят.
+До и после каждого прогона скрипт сверяет хеши всех выбранных чанков. В результатах остаются отдельные прогоны, медиана и диапазон значений. Генерация и предгенерация рельефа, обработка биомов и света, сущности и отправка по сети здесь не измеряются.

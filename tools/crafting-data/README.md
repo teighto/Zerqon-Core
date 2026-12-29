@@ -1,8 +1,12 @@
-# Original Minecraft 26.3 crafting facts
+<a id="original-minecraft-263-crafting-facts"></a>
 
-This tool queries the pinned original server classes with Java 25. It exports the item crafting remainders and a small recipe-level reference corpus. No Minecraft implementation is reproduced in the Java sources.
+# Рецепты и остатки крафта Minecraft 26.3
 
-From the repository root, with the existing official cache prepared:
+Инструмент получает от оригинальных классов сервера 26.3 список остатков крафта и эталонные результаты для небольшого набора рецептов. Java-код вызывает методы игры напрямую.
+
+## Запуск
+
+Нужны JDK 25 и подготовленные официальные данные. Запускай команды из корня репозитория. Первая обновит файлы, вторая сверит их без записи, третья запустит тесты инструмента.
 
 ```text
 python tools/crafting-data/generate.py
@@ -10,17 +14,21 @@ python tools/crafting-data/generate.py --check
 python tools/crafting-data/test_crafting_data.py
 ```
 
-Use `--java` and `--javac` for explicit Java 25 executable paths. For example in PowerShell:
+Пути к Java можно указать через `--java` и `--javac`. Пример для PowerShell.
 
 ```powershell
 python tools/crafting-data/generate.py --check --java 'C:/Program Files/Java/jdk-25.0.4/bin/java.exe' --javac 'C:/Program Files/Java/jdk-25.0.4/bin/javac.exe'
 ```
 
-`--data` defaults to `.cache/vanilla/26.3`. No downloads or server startup are performed. The runner streams and verifies the bundle SHA-1, nested server SHA-256, and every classpath library SHA-256 from the pinned bundle's library manifest. It uses only those verified libraries, excluding unrelated JARs in the cache. Temporary classes, logs, fixture snapshots and intermediate exports stay under `.cache/crafting-data` and are removed after each run. Java source warnings are errors; `classfile` lint is excluded because the upstream distribution omits some compile-time annotation dependencies. Upstream JOML prints its Java 25 Unsafe deprecation warning.
+По умолчанию `--data` указывает на `.cache/vanilla/26.3`. Скрипт ничего не скачивает и не запускает игровой сервер. При чтении он сверяет SHA-1 дистрибутива, SHA-256 вложенного сервера и SHA-256 каждой библиотеки по манифесту дистрибутива. В classpath попадают только проверенные библиотеки. Посторонние JAR из кэша игнорируются.
 
-## Facts format
+Временные классы, журналы, копии входных примеров и промежуточные файлы находятся в `.cache/crafting-data`. После каждого запуска скрипт их удаляет. Предупреждения в исходниках Java считаются ошибками. Проверка `classfile` отключена, так как в дистрибутиве нет части зависимостей аннотаций времени компиляции. JOML отдельно предупреждает об устаревшем Unsafe в Java 25.
 
-`26.3.json` has schema 1:
+<a id="facts-format"></a>
+
+## Остатки крафта
+
+В файле `26.3.json` используется схема 1. В примере оставлена одна строка остатков.
 
 ```json
 {
@@ -35,17 +43,25 @@ python tools/crafting-data/generate.py --check --java 'C:/Program Files/Java/jdk
 }
 ```
 
-The example shows one remainder; the generated file contains every non-null remainder. Each row is `[consumed_item_name, remainder_item_name, remainder_count]`, sorted by consumed item name. Missing rows mean the original `Item.getCraftingRemainder()` returned null. The exporter calls `ItemStackTemplate.create()` and rejects any remainder containing a component patch; schema 1 cannot silently discard such a patch. `item_count` and version metadata come from the original live registry/version, with explicit checks against the pinned version. `minecraft:use_remainder` is not used.
+Строка `[consumed_item_name, remainder_item_name, remainder_count]` показывает, что останется после расхода одного предмета. Например, после бутылочки мёда остаётся одна пустая бутылочка. Строки отсортированы по имени израсходованного предмета.
 
-## Recipe oracle and offline corpus
+В файл попадают все ненулевые результаты `Item.getCraftingRemainder()`. Если строки нет, метод вернул `null`. Компонент `minecraft:use_remainder` здесь не используется. Экспортёр вызывает `ItemStackTemplate.create()` и останавливается, если у остатка есть изменения компонентов. Схема 1 не умеет их сохранять.
 
-`fixtures.json` contains explicit expectations checked against the original runtime. Each `cases` entry has `name`, `recipe`, `input`, and `expected`. `input` always contains four physical slots in row-major order (top-left, top-right, bottom-left, bottom-right). An empty slot is null. Input items may be a full item name (count 1, empty patch) or an object:
+Число предметов `item_count` и сведения о версии берутся из реестра и классов игры во время запуска. Инструмент сверяет их с закреплённой версией.
+
+<a id="recipe-oracle-and-offline-corpus"></a>
+
+## Как проверяются рецепты
+
+В `fixtures.json` записаны ожидаемые результаты. У каждого примера в `cases` есть имя `name`, рецепт `recipe`, сетка `input` и ожидание `expected`. В сетке всегда четыре слота. Сначала идёт верхний ряд слева направо, затем нижний.
+
+Пустой слот записывается как `null`. Полное имя предмета в строке означает одну штуку без изменений компонентов. Для других случаев используй объект.
 
 ```json
 {"item":"minecraft:honey_bottle","count":16,"components":{}}
 ```
 
-Counts are bounded to 1..99. `components` uses the original `DataComponentPatch.CODEC` JSON format, including removal keys when present. A successful expectation contains:
+Количество задаётся от 1 до 99. Для `components` применяется формат JSON оригинального `DataComponentPatch.CODEC`, включая ключи удаления компонентов. Если рецепт подходит, ожидаемый результат содержит готовый предмет и остатки для всех четырёх слотов.
 
 ```json
 {
@@ -60,32 +76,55 @@ Counts are bounded to 1..99. `components` uses the original `DataComponentPatch.
 }
 ```
 
-A nonmatching expectation is exactly `{"matches":false}`. The oracle does not call `assemble` or `getRemainingItems` for a nonmatch. It also checks that the original queries did not mutate any input stack.
+Если рецепт не подходит, допустимо только `{"matches":false}`. В этом случае инструмент не вызывает `assemble` и `getRemainingItems`. После проверки он убеждается, что исходные стаки не изменились.
 
-Recipes and all 236 item tags are read directly from the verified server JAR. Original `TagFile.CODEC` and `TagLoader.build` resolve the tag definitions, then `prepareTagReload(...).apply()` binds them. Assertions verify nested logs tags, including positive membership, exclusions and counts. Original `Recipe.DIRECT_CODEC`, `CraftingInput.ofPositioned`, `matches`, `assemble` and `getRemainingItems` produce each observation. Only ordinary `ShapedRecipe`/`ShapelessRecipe` are accepted; passing null Level is confined to these implementations. Remainders from trimmed crafting input are mapped back to the original four physical slots.
+### Откуда берутся данные
 
-The 23 cases cover offset and mirror, forbidden rotations, empty/extra/missing inputs, tag membership, item alternatives, shapeless order, repeated ingredients, stack count versus slot multiplicity, input components, honey bottle remainders and a remainder in an offset single slot. They cover eight recipe definitions; they are not an assertion that all ordinary recipes are supported by Zerqon. In particular, the 17 suspicious-stew component outputs are outside this corpus and remain unsupported by the core.
+1. Инструмент читает рецепты и все 236 тегов предметов из проверенного серверного JAR. `TagFile.CODEC` и `TagLoader.build` раскрывают определения, а `prepareTagReload(...).apply()` привязывает их к реестру. Для вложенных тегов брёвен проверяются входящие и исключённые предметы и число элементов.
+2. `Recipe.DIRECT_CODEC` читает определение. Поддерживаются только обычные `ShapedRecipe` и `ShapelessRecipe`. Только для них вместо Level передаётся `null`.
+3. `CraftingInput.ofPositioned` обрезает пустые края сетки. `matches` проверяет рецепт, `assemble` собирает результат, `getRemainingItems` возвращает остатки. Инструмент раскладывает остатки по исходным четырём слотам с учётом смещения.
 
-`codec_cases` separately checks 46 custom variants of the pinned shaped torch and shapeless oak-planks recipes. These variants are test inputs, not unchanged original JAR resources. Each input entry contains `name`, `base_recipe`, `overrides`, `input`, and `expected`. The base must be an existing original ordinary recipe. Overrides replace only the top-level `group`, `category`, `show_notification`, or `result` fields. The original base is decoded successfully before each variant is passed to `Recipe.DIRECT_CODEC` with the real registry context.
+В наборе 23 примера для восьми рецептов. Они проверяют смещение и отражение схемы, запрещённые повороты, пустую сетку, лишние и недостающие предметы, теги и альтернативы, порядок в бесформенных рецептах, повтор ингредиентов и разницу между числом слотов и размером стака. Есть примеры с изменёнными входными компонентами, пустыми бутылочками после мёда и остатком в единственном смещённом слоте.
 
-For rejection, `expected` is exactly `{"accepted":false}`. Missing base resources, unknown input items and malformed fixture structure fail the oracle itself; they cannot satisfy an expected codec rejection. For acceptance, `expected` includes `accepted: true`, `show_notification`, and the ordinary `matches`/`result`/`remainders` observation described above. The accepted variants are also matched and assembled using their input grid.
+Этот набор не охватывает все обычные рецепты. В частности, 17 вариантов подозрительного рагу с компонентами результата сюда не входят. Ядро их пока не поддерживает.
 
-The codec cases confirm shorthand result strings with count 1, explicit empty output components, `show_notification: false` for both recipe kinds, and null optional metadata/result fields. Null `group`, `category`, `show_notification`, result `count`, and result `components` select the original defaults. Invalid object/numeric/boolean/string metadata types and invalid result forms are checked separately. Nonempty output-component support is not implied by these cases.
+### Изменённые рецепты для проверки кодека
 
-`strict_rejections` contains four separately labeled custom variants: result counts `1.0` and `1.5` for each recipe kind. The original codec accepts both and produces count 1. Zerqon's current recipe contract requires positive JSON integers and deliberately rejects these values. Each fixture retains the actual original acceptance and result, plus `rust_reject: true`; it is evidence of this narrow intentional difference, not full codec parity. A strict-rejection fixture must actually be accepted by the original codec.
+`codec_cases` содержит 46 тестовых вариантов двух оригинальных рецептов. У факела есть схема, у дубовых досок её нет. Исходные ресурсы JAR остаются без изменений.
 
-`oracle.json` is generated only after every expectation has passed. It contains:
+Каждая запись задаёт `name`, `base_recipe`, `overrides`, `input` и `expected`. Основа должна быть существующим обычным рецептом. Заменять можно только верхнеуровневые поля `group`, `category`, `show_notification` и `result`. Перед каждым вариантом инструмент успешно декодирует основу, затем передаёт изменённый рецепт в `Recipe.DIRECT_CODEC` с реальным реестром.
 
-- The same schema/version/source provenance, plus the SHA-256 of the exact fixture snapshot used by Java.
-- `recipes`: recipe ID to the original recipe JSON object.
-- `tags`: referenced item tag ID to a sorted array of resolved item IDs. These are flattened facts, suitable for an offline matcher test.
-- `cases`: the same case envelope, with every nonempty `input` normalized to the object form and `expected` populated from the actual original Java observation.
-- `codec_cases`: custom variants with `source: "custom_codec_variant"`, `base_recipe`, the full changed `recipe` JSON, normalized `input`, and the actual codec/matching `expected` observation. These remain separate from `recipes` and `cases`, so a consumer can validate rejected definitions individually without poisoning the valid recipe book.
-- `strict_rejections`: the same custom-variant structure, with `rust_reject: true` and the original accepted observation, for the four intentional numeric-format differences above.
-- `items`: referenced item name to `{id, max_stack, max_damage}` from the original registry and default item stack. `max_damage` is null for a non-damageable item. This includes all resolved alternatives, inputs, outputs and remainders, for an offline test catalog.
-- `components`: input-patch component name to its original registry ID.
-- `item_tags`: the total number of loaded item tags, including tags not included in the compact export.
+| Ожидание | Проверка |
+| --- | --- |
+| `{"accepted":false}` | Кодек должен отклонить определение. Отсутствие основы, неизвестный входной предмет или ошибка структуры примера прерывают сам тест |
+| `accepted: true` | Проверяются `show_notification` и результат `matches`. Для подходящей сетки проверяются также `result` и `remainders` |
 
-`--output` chooses the facts output; `--oracle-output` chooses the corpus output and defaults to `oracle.json` next to the facts file. `--fixtures` supplies a different expectation set; it must contain 1..512 ordinary cases and may contain up to 64 custom codec cases in total across `codec_cases` and `strict_rejections`. `--report` writes another copy of the verified corpus, normally under `.cache`. Output paths must be distinct and cannot overwrite input fixtures. JSON inputs and outputs are bounded to 1 MiB. The fixture is snapshotted before Java runs, so the provenance hash identifies the exact checked bytes. Generation is deterministic; `--check` reruns the original queries and requires exact bytes for both committed artifacts. It does not modify them.
+Оба вида рецептов допускают результат в виде строки с количеством 1, явный пустой набор компонентов и `show_notification: false`. При `null` в `group`, `category`, `show_notification`, `count` или `components` результата применяются исходные значения по умолчанию. Отдельно проверяются недопустимые объекты, числа, логические значения и строки в метаданных, а также неверные формы результата. Поддержка непустых компонентов результата этими тестами не подтверждается.
 
-These checks establish recipe matching, result construction and crafting remainder facts. They do not exercise `InventoryMenu`, `ResultSlot`, result clicks, shift-click, destination capacity, durable inventory commits, close/reconnect, or network behavior. Those require separate integration tests.
+В `strict_rejections` записаны четыре отличия Rust от Java. Для каждого вида рецепта проверяются количества `1.0` и `1.5`. Оригинальный кодек принимает оба числа и выдаёт одну штуку. Zerqon требует положительное целое JSON и отклоняет обе записи. В примере остаются реальный результат Java и пометка `rust_reject: true`. Если Java тоже отклонила запись, тест завершается ошибкой.
+
+## Что хранится в oracle.json
+
+`oracle.json` создаётся после успешной проверки всех ожиданий. Файл содержит схему, версию, контрольные суммы источников и SHA-256 точной копии входных примеров, которую получила Java.
+
+| Поле | Содержимое |
+| --- | --- |
+| `recipes` | ID рецепта и исходный JSON из игры |
+| `tags` | Для каждого используемого тега отсортированный список ID предметов с уже раскрытыми вложенными тегами |
+| `cases` | Исходные примеры с непустыми слотами в форме объектов и фактическими результатами Java в `expected` |
+| `codec_cases` | Изменённые варианты с `source: "custom_codec_variant"`, `base_recipe`, полным JSON `recipe`, приведённым к единому виду `input` и результатом кодека и крафта в `expected` |
+| `strict_rejections` | Варианты того же формата с `rust_reject: true` и принятым Java результатом для четырёх дробных записей |
+| `items` | Имя предмета и `{id, max_stack, max_damage}` из реестра и стандартного стака для всех альтернатив, входов, результатов и остатков. Для предметов без износа `max_damage` равен `null` |
+| `components` | Имя изменённого входного компонента и его ID в реестре |
+| `item_tags` | Число всех загруженных тегов предметов, включая те, что не вошли в экспорт |
+
+Изменённые рецепты хранятся отдельно, чтобы можно было проверять ошибочные определения по одному и загружать корректную книгу рецептов для тестов без Java.
+
+## Файлы и ограничения
+
+- `--output` задаёт путь к файлу остатков. `--oracle-output` задаёт путь к эталонным примерам. По умолчанию это `oracle.json` рядом с файлом остатков.
+- `--fixtures` выбирает другой набор ожиданий. Допускается от 1 до 512 обычных примеров и до 64 изменённых в сумме по `codec_cases` и `strict_rejections`.
+- `--report` сохраняет ещё одну копию проверенного набора, обычно в `.cache`. Пути результатов должны различаться и не могут совпадать с входными примерами. Лимит каждого входного и выходного JSON составляет 1 МиБ.
+- Перед запуском Java создаётся копия входных данных. Хеш относится именно к проверенным байтам. `--check` повторяет запросы и побайтово сравнивает оба файла с репозиторием без перезаписи.
+
+Здесь проверяются подбор рецепта, сборка результата и остатки. Для `InventoryMenu`, `ResultSlot`, кликов по результату, Shift-кликов, свободного места и закрытия меню есть [отдельный тест](../crafting-menu-oracle/README.md). Сохранение инвентаря, повторный вход и сеть Zerqon проверяются отдельно.

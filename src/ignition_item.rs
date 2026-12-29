@@ -16,7 +16,7 @@ pub fn after_ignition(
 ) -> Result<Slot, ItemError> {
     catalog.validate_stack(stack)?;
     if !is_igniter(catalog, stack) {
-        return Err(ItemError::Invalid("item cannot ignite TNT"));
+        return Err(ItemError::Invalid("item cannot ignite blocks"));
     }
     if creative {
         return Ok(Some(stack.clone()));

@@ -17,6 +17,8 @@ pub struct CraftingData {
     pub table_recipes: CraftingRecipes,
     pub remainders: CraftingRemainders,
     pub cooking: zerqon_inventory::CookingBook,
+    pub stonecutting: zerqon_inventory::StonecuttingBook,
+    pub workstations: zerqon_inventory::WorkstationBook,
 }
 
 #[derive(Deserialize)]
@@ -62,8 +64,14 @@ impl CraftingData {
                 "embedded remainder identity differs from the item catalog",
             ));
         }
+        let workstations =
+            zerqon_inventory::WorkstationBook::from_json(catalog, &recipes, &tags, &sync)?;
+        let mut stonecutting = zerqon_inventory::StonecuttingBook::from_json(catalog, &recipes)?;
+        stonecutting.include_workstations(&workstations);
         Ok(Self {
             cooking: load_cooking(catalog, &recipes, &tags)?,
+            stonecutting,
+            workstations,
             recipes: CraftingRecipes::from_json(catalog, &recipes, &tags)?,
             table_recipes: CraftingRecipes::from_json_for_grid(catalog, &recipes, &tags, 3)?,
             remainders: compile_remainders(catalog, &facts.remainders)?,

@@ -159,7 +159,7 @@ fn movement_and_item_use_only_reach_visible_players_in_the_same_dimension() {
             metadata(&packets, actor.id()),
             [
                 &[0, 0, shared, 255][..],
-                &[6, 21, pose, 255],
+                &[6, 20, pose, 255],
                 &[8, 0, hand, 255]
             ]
         );
@@ -205,7 +205,7 @@ fn returning_observer_receives_current_fire_sprint_crouch_and_use_flags_on_spawn
         assert_eq!(packets[0][0], 1, "spawn precedes metadata");
         let entries = metadata(&packets, actor.id());
         assert!(entries.contains(&&[0, 0, 11, 255][..]));
-        assert!(entries.contains(&&[6, 21, 5, 255][..]));
+        assert!(entries.contains(&&[6, 20, 5, 255][..]));
         assert!(entries.contains(&&[8, 0, 3, 255][..]));
         viewer.move_to(position(160.)).unwrap();
         players.tracking_tick().unwrap();
@@ -248,6 +248,6 @@ fn sleep_pose_takes_priority_over_crouch_until_wake_up() {
     assert_eq!(wake[0], entity_packets::sleep_pose(actor.id(), None));
     assert_eq!(
         metadata(&wake, actor.id()).last().copied(),
-        Some(&[6, 21, 5, 255][..])
+        Some(&[6, 20, 5, 255][..])
     );
 }

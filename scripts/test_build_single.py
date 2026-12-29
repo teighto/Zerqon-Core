@@ -1,5 +1,7 @@
 import hashlib
 import importlib.util
+import contextlib
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -25,23 +27,15 @@ class SingleFileTests(unittest.TestCase):
         self.write('libraries/zerqon-java-api-0.0.1.jar', b'api')
         self.write('libraries/zerqon-java-host-0.0.1.jar', b'host')
         self.write('libraries/paper/zerqon-paper-bridge-0.0.1.jar', b'bridge')
-        self.write('libraries/paper/locked.jar', b'dependency')
-        lock = {'artifacts': [{'file': 'locked.jar', 'sha256': hashlib.sha256(b'dependency').hexdigest()}]}
+        self.locked = ['locked.jar'] + [f'library-{i}.jar' for i in range(49)]
+        for name in self.locked:
+            self.write('libraries/paper/' + name, b'dependency')
+        lock = {'artifacts': [{'file': name, 'sha256': hashlib.sha256(b'dependency').hexdigest()} for name in self.locked]}
         self.write('tools/paper-bridge/dependencies.lock.json', json.dumps(lock).encode())
         self.write('libraries/paper/local.jar', b'private')
         self.write('libraries/logs/latest.log', b'unrelated log')
         self.write('libraries/.zerqon-bundle', b'old')
-        self.write('docs/private.md', b'private')
-        self.write('README.md', b'readme')
         self.write('LICENSE', b'license')
-        release = single.RELEASE['allowlist']('0.0.1', 'windows-x86_64', ['locked.jar'])
-        self.helpers = {'docs/INSTALL_SIZE.md', 'docs/PROTOCOL.md'} | {
-            name for name in release
-            if name.startswith(('docs/', 'scripts/', 'tools/', 'crates/')) or name.endswith('.md')
-        }
-        for name in self.helpers:
-            if name != 'tools/paper-bridge/dependencies.lock.json':
-                self.write(name, name.encode())
         for name in ('THIRD-PARTY-NOTICES.txt', 'PAPER-LICENSES.txt'):
             self.write('target/release-notices/' + name, b'notice\n' * 4096)
 
@@ -56,6 +50,9 @@ class SingleFileTests(unittest.TestCase):
                 first = self.root / f'first-{lazy}'
                 second = self.root / f'second-{lazy}'
                 single.stage(first, defer_java=lazy)
+                for extra in ('README.md', 'docs/GAMEPLAY.md', 'scripts/prepare-data.py',
+                              'dist/hello-java-plugin-0.0.1.jar', 'plugins/private.jar'):
+                    self.write(extra, b'unrelated')
                 single.stage(second, defer_java=lazy)
                 name = 'zerqon-lazy.zip' if lazy else 'zerqon-full.zip'
                 self.assertEqual(list(first.iterdir()), [first / name])
@@ -64,17 +61,16 @@ class SingleFileTests(unittest.TestCase):
                     self.assertIsNone(payload.testzip())
                     self.assertCountEqual(payload.namelist(), [
                         'libraries/gson-2.13.2.jar', 'libraries/zerqon-java-api-0.0.1.jar',
-                        'libraries/zerqon-java-host-0.0.1.jar', 'libraries/paper/locked.jar',
+                        'libraries/zerqon-java-host-0.0.1.jar',
+                        *('libraries/paper/' + jar for jar in self.locked),
                         'libraries/paper/zerqon-paper-bridge-0.0.1.jar',
-                        'LICENSE', *self.helpers,
+                        'LICENSE',
                         'PAPER-LICENSES.txt', 'THIRD-PARTY-NOTICES.txt',
                     ])
-                    self.assertIn('docs/GAMEPLAY.md', payload.namelist())
-                    self.assertIn('scripts/protocol-774.py', payload.namelist())
-                    self.assertIn('tools/registry-data/NetworkRegistries.java', payload.namelist())
-                    self.assertIn('tools/paper-bridge/README.md', payload.namelist())
-                    self.assertIn('tools/paper-bridge/dependencies.lock.json', payload.namelist())
-                    self.assertIn('TEST_REPORT.md', payload.namelist())
+                    self.assertEqual(len(payload.namelist()), 57)
+                    for entry in payload.namelist():
+                        source = self.root / ('target/release-notices' if entry.endswith('.txt') else '') / entry
+                        self.assertEqual(payload.read(entry), source.read_bytes())
                     self.assertEqual(payload.read('libraries/paper/locked.jar'), b'dependency')
                     self.assertLess((first / name).stat().st_size, sum(f.file_size for f in payload.infolist()))
 
@@ -85,13 +81,27 @@ class SingleFileTests(unittest.TestCase):
             single.stage(bundle)
         self.assertEqual((bundle / 'untouched').read_bytes(), b'data')
 
-    def test_checksum_matches_the_final_distributed_file(self):
-        executable = self.root / 'zerqon-deferred.exe'
-        executable.write_bytes(b'final executable contents')
-        single.write_checksum(executable)
-        expected = hashlib.sha256(executable.read_bytes()).hexdigest()
-        self.assertEqual((self.root / 'zerqon-deferred.exe.sha256').read_bytes(),
-                         f'{expected}  zerqon-deferred.exe\n'.encode())
+    def test_default_is_lazy_and_eager_is_explicit(self):
+        self.assertTrue(single.parse_args([]).defer_java)
+        self.assertTrue(single.parse_args(['--defer-java']).defer_java)
+        self.assertFalse(single.parse_args(['--eager-java']).defer_java)
+
+    def test_one_file_per_platform_hash_on_stdout_and_no_overwrite(self):
+        built = self.root / 'artifact'
+        built.write_bytes(b'final executable contents')
+        for linux, name in ((True, 'zerqon'), (False, 'zerqon.exe')):
+            output = self.root / ('linux' if linux else 'windows')
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                single.publish(built, output, linux, strip=None)
+            self.assertEqual(list(output.iterdir()), [output / name])
+            self.assertIn(hashlib.sha256(built.read_bytes()).hexdigest(), log.getvalue())
+            self.assertEqual((output / name).read_bytes(), built.read_bytes())
+            (output / name).write_bytes(b'other executable')
+            with self.assertRaises(FileExistsError):
+                single.publish(built, output, linux, strip=None)
+            self.assertEqual((output / name).read_bytes(), b'other executable')
+            self.assertEqual(built.read_bytes(), b'final executable contents')
 
     def test_unverified_dependencies_or_missing_notices_prevent_packaging(self):
         for i, name in enumerate(('libraries/gson-2.13.2.jar', 'libraries/paper/locked.jar',

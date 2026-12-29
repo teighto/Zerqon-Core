@@ -1,9 +1,13 @@
 use zerqon_protocol::codec::put_varint;
 
 pub fn metadata(id: i32, fuse: u16) -> Vec<u8> {
+    motion_metadata(id, fuse, false)
+}
+
+pub fn motion_metadata(id: i32, fuse: u16, paused: bool) -> Vec<u8> {
     let mut packet = vec![101];
     put_varint(id, &mut packet);
-    packet.extend_from_slice(&[5, 8, 0, 8, 1]);
+    packet.extend_from_slice(&[5, 8, u8::from(paused), 8, 1]);
     put_varint(i32::from(fuse), &mut packet);
     packet.push(255);
     packet

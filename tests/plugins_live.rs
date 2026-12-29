@@ -237,7 +237,10 @@ impl Client {
         .await
         .unwrap()
         .unwrap();
-        if matches!(packet[0], 1 | 34 | 35 | 70 | 71 | 78 | 101) {
+        if matches!(
+            packet[0],
+            1 | 34 | 35 | 70 | 71 | 78 | 101 | 104 | 118 | 123
+        ) {
             self.observed.push(packet.clone());
         }
         packet
@@ -865,7 +868,7 @@ async fn creative_building_preserves_orientation_offhand_and_cross_chunk_stair_u
         &mut client,
         104,
         &[([0, 64, 0], 0)],
-        Some("intersects an entity"),
+        None, // Collision is corrected silently. The slot stays air.
     )
     .await;
     use_on(&mut client, 0, [30, 63, 0], 1, [0.5, 1.0, 0.5], 105).await;
@@ -873,7 +876,7 @@ async fn creative_building_preserves_orientation_offhand_and_cross_chunk_stair_u
         &mut client,
         105,
         &[([30, 64, 0], 0)],
-        Some("outside interaction range"),
+        None, // Reconcile out-of-range placement without a chat diagnostic.
     )
     .await;
     item(&mut client, 45, Some(1)).await;
@@ -899,7 +902,7 @@ async fn creative_building_preserves_orientation_offhand_and_cross_chunk_stair_u
         &mut client,
         109,
         &[([16, 64, 2], 5494)],
-        Some("cannot destroy blocks"),
+        None, // A creative sword must not break the stair or spam chat.
     )
     .await;
     item(&mut client, 36, Some(1)).await;
@@ -1278,6 +1281,14 @@ async fn two_clients_replicate_tab_entities_motion_visibility_and_departures() {
     drop(reconnected);
     drop(first);
     server.stop().await;
+}
+
+#[path = "fixtures/vanilla_java.rs"]
+mod vanilla_java;
+
+mod mob_sound_session {
+    use super::*;
+    include!("fixtures/mob_sound_session.rs");
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
 use zerqon_protocol::codec::{get_string, get_varint, put_string, put_varint, take};
+mod variants;
 
 pub fn decode_creative_slot(
     mut data: &[u8],
@@ -395,6 +396,9 @@ fn read_component(
         "minecraft:custom_name" => {
             ComponentValue::CustomName(read_plain_text(data, limits.max_text_bytes)?)
         }
+        "minecraft:item_name" if data.first() == Some(&10) => ComponentValue::TranslatedItemName(
+            variants::translated_name(data, limits.max_text_bytes)?,
+        ),
         "minecraft:item_name" => {
             ComponentValue::ItemName(read_plain_text(data, limits.max_text_bytes)?)
         }
@@ -419,6 +423,60 @@ fn read_component(
             u8::try_from(unsigned(data)?).map_err(|_| ItemError::Invalid("rarity"))?,
         ),
         "minecraft:enchantment_glint_override" => ComponentValue::EnchantmentGlint(boolean(data)?),
+        "minecraft:potion_contents" => ComponentValue::PotionContents(PotionContents::read(data)?),
+        "minecraft:charged_projectiles" => {
+            // 26.3 ItemStackTemplate writes the registry entry before the count.
+            let count = length(data, 3, "crossbow projectiles")?;
+            let mut arrows = Vec::with_capacity(count);
+            for _ in 0..count {
+                let key = catalog.item(ItemId(unsigned(data)?))?.key.as_str();
+                if unsigned(data)? != 1 {
+                    return Err(ItemError::Invalid("crossbow arrow count"));
+                }
+                let added = unsigned(data)?;
+                if unsigned(data)? != 0 {
+                    return Err(ItemError::Invalid("removed arrow component"));
+                }
+                arrows.push(match (key, added) {
+                    ("minecraft:arrow", 0) => ArrowAmmo::Normal,
+                    ("minecraft:spectral_arrow", 0) => ArrowAmmo::Spectral,
+                    ("minecraft:firework_rocket", 0) => ArrowAmmo::Rocket(Fireworks {
+                        flight_duration: 1, explosions: Vec::new(),
+                    }),
+                    ("minecraft:firework_rocket", 1) if catalog.component(ComponentId(unsigned(data)?))?.key == "minecraft:fireworks" =>
+                        ArrowAmmo::Rocket(variants::fireworks(data)?),
+                    ("minecraft:tipped_arrow", 1) if catalog.component(ComponentId(unsigned(data)?))?.key == "minecraft:potion_contents" =>
+                        ArrowAmmo::Tipped(PotionContents::read(data)?),
+                    _ => return Err(ItemError::Invalid("unsupported crossbow projectile")),
+                });
+            }
+            ComponentValue::ChargedProjectiles(arrows)
+        }
+        "minecraft:fireworks" => ComponentValue::Fireworks(variants::fireworks(data)?),
+        "minecraft:firework_explosion" => {
+            ComponentValue::FireworkExplosion(variants::explosion(data)?)
+        }
+        "minecraft:suspicious_stew_effects" => {
+            ComponentValue::SuspiciousStewEffects(variants::stew(data)?)
+        }
+        "minecraft:ominous_bottle_amplifier" => ComponentValue::OminousBottleAmplifier(
+            u8::try_from(unsigned(data)?)
+                .map_err(|_| ItemError::Invalid("ominous bottle amplifier"))?,
+        ),
+        "minecraft:painting/variant" => ComponentValue::PaintingVariant(variants::decoration(
+            data,
+            &catalog.decorations.paintings,
+        )?),
+        "minecraft:trim" => ComponentValue::Trim(ArmorTrim {
+            material: variants::decoration(data, &catalog.decorations.trim_materials)?,
+            pattern: variants::decoration(data, &catalog.decorations.trim_patterns)?,
+        }),
+        "minecraft:banner_patterns" => {
+            ComponentValue::BannerPatterns(variants::banner(data, catalog)?)
+        }
+        "minecraft:tooltip_display" => {
+            ComponentValue::TooltipDisplay(variants::tooltip(data, catalog)?)
+        }
         "minecraft:enchantments" | "minecraft:stored_enchantments" => {
             let count = length(data, MAX_ENCHANTMENTS, "enchantment count")?;
             let mut values = BTreeMap::new();
@@ -438,10 +496,15 @@ fn read_component(
                 ComponentValue::Enchantments(values)
             }
         }
-        "minecraft:custom_data" => {
+        "minecraft:custom_data" | "minecraft:bucket_entity_data" => {
             let original = *data;
             read_custom_data(data)?;
-            ComponentValue::CustomData(original[..original.len() - data.len()].to_vec())
+            let bytes = original[..original.len() - data.len()].to_vec();
+            if key == "minecraft:bucket_entity_data" {
+                ComponentValue::BucketEntityData(bytes)
+            } else {
+                ComponentValue::CustomData(bytes)
+            }
         }
         "minecraft:block_state" => {
             let count = length(data, 32, "block properties")?;
@@ -555,6 +618,83 @@ fn write_component(
         | ComponentValue::RepairCost(value) => put_varint(*value as i32, out),
         ComponentValue::Unbreakable => {}
         ComponentValue::EnchantmentGlint(value) => out.push(u8::from(*value)),
+        ComponentValue::PotionContents(value) => value.write(out)?,
+        ComponentValue::ChargedProjectiles(arrows) => {
+            put_varint(arrows.len() as i32, out);
+            for arrow in arrows {
+                let item = catalog.item_id(arrow.key()).ok_or(ItemError::Invalid("missing arrow"))?;
+                put_varint(item.0 as i32, out);
+                out.push(1);
+                if let ArrowAmmo::Tipped(potion) = arrow {
+                    out.extend_from_slice(&[1, 0]);
+                    let id = catalog.component_id("minecraft:potion_contents")
+                        .ok_or(ItemError::Invalid("missing potion component"))?;
+                    put_varint(id.0 as i32, out);
+                    potion.write(out)?;
+                } else if let ArrowAmmo::Rocket(rocket) = arrow {
+                    if rocket.flight_duration == 1 && rocket.explosions.is_empty() {
+                        out.extend_from_slice(&[0, 0]);
+                    } else {
+                        out.extend_from_slice(&[1, 0]);
+                        let id = catalog.component_id("minecraft:fireworks")
+                            .ok_or(ItemError::Invalid("missing fireworks component"))?;
+                        put_varint(id.0 as i32, out);
+                        put_varint(i32::from(rocket.flight_duration), out);
+                        put_varint(rocket.explosions.len() as i32, out);
+                        for entry in &rocket.explosions {
+                            variants::write_explosion(entry, out);
+                        }
+                    }
+                } else {
+                    out.extend_from_slice(&[0, 0]);
+                }
+            }
+        }
+        ComponentValue::Fireworks(value) => {
+            put_varint(i32::from(value.flight_duration), out);
+            put_varint(value.explosions.len() as i32, out);
+            for entry in &value.explosions {
+                variants::write_explosion(entry, out);
+            }
+        }
+        ComponentValue::FireworkExplosion(value) => variants::write_explosion(value, out),
+        ComponentValue::OminousBottleAmplifier(value) => put_varint(i32::from(*value), out),
+        ComponentValue::SuspiciousStewEffects(values) => {
+            put_varint(values.len() as i32, out);
+            for effect in values {
+                put_varint(i32::from(effect.id), out);
+                put_varint(effect.duration, out);
+            }
+        }
+        ComponentValue::PaintingVariant(value) => {
+            variants::write_decoration(value, &catalog.decorations.paintings, out)?;
+        }
+        ComponentValue::Trim(trim) => {
+            variants::write_decoration(&trim.material, &catalog.decorations.trim_materials, out)?;
+            variants::write_decoration(&trim.pattern, &catalog.decorations.trim_patterns, out)?;
+        }
+        ComponentValue::BannerPatterns(values) => {
+            put_varint(values.len() as i32, out);
+            for entry in values {
+                variants::write_decoration(&entry.pattern, &catalog.decorations.banners, out)?;
+                put_varint(i32::from(entry.color), out);
+            }
+        }
+        ComponentValue::TooltipDisplay(value) => {
+            out.push(u8::from(value.hide_tooltip));
+            put_varint(value.hidden_components.len() as i32, out);
+            for key in &value.hidden_components {
+                let id = catalog
+                    .component_id(key)
+                    .ok_or(ItemError::Invalid("unknown hidden component"))?;
+                put_varint(id.0 as i32, out);
+            }
+        }
+        ComponentValue::TranslatedItemName(value) => {
+            out.extend_from_slice(b"\x0a\x08\x00\x09translate");
+            write_utf(value, out)?;
+            out.push(0);
+        }
         ComponentValue::Enchantments(values) | ComponentValue::StoredEnchantments(values) => {
             put_varint(values.len() as i32, out);
             for (name, level) in values {
@@ -565,7 +705,9 @@ fn write_component(
                 put_varint(i32::from(*level), out);
             }
         }
-        ComponentValue::CustomData(bytes) => out.extend_from_slice(bytes),
+        ComponentValue::CustomData(bytes) | ComponentValue::BucketEntityData(bytes) => {
+            out.extend_from_slice(bytes)
+        }
         ComponentValue::Lore(lines) => {
             put_varint(lines.len() as i32, out);
             for line in lines {

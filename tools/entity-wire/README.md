@@ -1,24 +1,34 @@
-# Minecraft 26.3 entity wire fixtures
+<a id="minecraft-263-entity-wire-fixtures"></a>
 
-`generate.py` checks low-precision vectors with the original `Vec3.LP_STREAM_CODEC`. It reuses the pinned server and library checksum checks from `tools/crafting-data`; Java 25 and prepared local data are required. It downloads nothing and starts no world.
+# Кодирование векторов движения в Minecraft 26.3
+
+`generate.py` сверяет векторы пониженной точности с оригинальным `Vec3.LP_STREAM_CODEC`. Нужны Java 25 и подготовленные локальные данные. Скрипт проверяет контрольные суммы сервера и библиотек через [tools/crafting-data](../crafting-data/README.md). Он ничего не скачивает и не запускает мир.
 
 ```sh
 python tools/entity-wire/generate.py --check
 cargo test -p zerqon-protocol --test velocity --locked
 ```
 
-`inputs.tsv` stores exact IEEE-754 input bits. `26.3.tsv` adds the original encoded bytes and decoded bits for 143 vectors: signed zero, the zero threshold, rounding ties, each axis, extended-scale VarInt boundaries, maximum scale, finite overflow, NaN, infinities and deterministic ordinary samples. Hex bits preserve values that decimal JSON cannot represent reliably.
+В `inputs.tsv` записаны точные входные биты IEEE-754. В `26.3.tsv` к ним добавлены байты после кодирования и биты после декодирования в оригинальной игре. Шестнадцатеричная запись сохраняет значения, которые нельзя надёжно передать десятичными числами JSON.
 
-The original codec converts NaN to zero, clamps components to ±(2^34−1), and uses one zero byte when every component is smaller than 1/32766 in magnitude. Other vectors use six packed bytes plus an optional scale VarInt. The first two packed bytes are written individually; the upper four use big-endian order. The full encoding is at most eleven bytes.
+Всего 143 вектора. Набор охватывает ноль с разным знаком, порог округления до нуля, значения на границах округления, каждую ось, границы расширенного масштаба VarInt, максимальный масштаб, переполнение на конечных числах, NaN, бесконечности и воспроизводимые примеры обычного движения.
 
-The Rust protocol encoder follows those original rules. Live entity-packet constructors additionally reject nonfinite server state. This does not grant authority to client-supplied positions, items or entity IDs.
+## Как кодируется вектор
 
-To regenerate the reference deliberately:
+1. Кодек заменяет NaN нулём и ограничивает каждую компоненту диапазоном ±(2³⁴ − 1).
+2. Если модуль каждой компоненты меньше 1/32766, весь вектор занимает один нулевой байт.
+3. Остальные векторы занимают шесть упакованных байтов и при необходимости ещё один VarInt масштаба. Первые два байта пишутся по отдельности, старшие четыре — старшим байтом вперёд. Общая длина не превышает 11 байт.
+
+Кодировщик Rust следует этим правилам. При создании игровых пакетов сервер дополнительно отклоняет нечисловые и бесконечные значения своего состояния. Позиции, предметы и ID сущностей от клиента по-прежнему требуют серверной проверки.
+
+## Как обновить эталон
+
+`--check` не перезаписывает ожидаемые данные. Для обновления запусти скрипт без этого флага.
 
 ```sh
 python tools/entity-wire/generate.py
 ```
 
-`--java`, `--javac`, `--data`, `--inputs` and `--output` select explicit local paths. `--check` never rewrites the expected file. The Java wrapper also checks truncated inputs and complete consumption; the underlying stream codec itself allows trailing fields.
+Пути можно задать через `--java`, `--javac`, `--data`, `--inputs` и `--output`. Обёртка Java проверяет обрезанные данные и полное чтение входа. Сам потоковый кодек допускает следующие за вектором поля.
 
-Moving item spawn, motion, metadata and collect packets are also checked by the existing `scripts/test-vanilla-codec.py` workflow against original packet codecs. Codec agreement does not establish drop physics, pickup rules or durable item ownership.
+`scripts/test-vanilla-codec.py` отдельно сверяет пакеты появления движущихся предметов, движения, метаданных и подбора с оригинальными кодеками. Физику падения, правила подбора и сохранность предметов эти проверки не подтверждают.

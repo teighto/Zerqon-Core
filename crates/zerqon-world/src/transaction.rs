@@ -24,6 +24,8 @@ pub(crate) const GUARD: &[u8] =
     b"ZERQON_STORAGE_V3\nThis world uses one chunks.redb domain for chunks, players and item drops. Older Zerqon versions must not open it.\n";
 pub const NORMAL_GENERATION_GUARD: &[u8] =
     b"ZERQON_STORAGE_V3_NORMAL_1\nThis world requires native normal generation version 1. Older Zerqon versions must not open it.\n";
+pub const NORMAL_GENERATION_GUARD_V2: &[u8] =
+    b"ZERQON_STORAGE_V3_NORMAL_2\nThis world requires native normal generation version 2. Older Zerqon versions must not open it.\n";
 const CHUNKS: TableDefinition<u64, &[u8]> = TableDefinition::new("chunks");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const RECEIPTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("receipts");
@@ -77,8 +79,12 @@ pub const MAX_PLAYER_RECORD_BYTES: usize = 2 * 1024 * 1024 + 4096;
 const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 
+fn normal_guard(bytes: &[u8]) -> bool {
+    bytes == NORMAL_GENERATION_GUARD || bytes == NORMAL_GENERATION_GUARD_V2
+}
+
 pub(crate) fn is_storage_guard(bytes: &[u8]) -> bool {
-    bytes == GUARD || bytes == GUARD_V2 || bytes == NORMAL_GENERATION_GUARD
+    bytes == GUARD || bytes == GUARD_V2 || normal_guard(bytes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -334,7 +340,7 @@ impl Transactions {
         if !path.try_exists()? {
             let guarded_v3 = if root.join("IMPORT_INCOMPLETE").try_exists()? {
                 let bytes = crate::metadata::read_regular(&root.join("IMPORT_INCOMPLETE"), 4096)?;
-                bytes == GUARD || bytes == NORMAL_GENERATION_GUARD
+                bytes == GUARD || normal_guard(&bytes)
             } else {
                 false
             };
@@ -406,14 +412,12 @@ impl Transactions {
         } else {
             None
         };
-        if identity.schema == 3
-            && guard_bytes.as_deref() != Some(GUARD)
-            && guard_bytes.as_deref() != Some(NORMAL_GENERATION_GUARD)
-        {
+        let normal = guard_bytes.as_deref().is_some_and(normal_guard);
+        if identity.schema == 3 && guard_bytes.as_deref() != Some(GUARD) && !normal {
             return Err(error("V3 database requires its downgrade guard"));
         }
         if identity.schema == 2 {
-            if guard_bytes.as_deref() == Some(NORMAL_GENERATION_GUARD) {
+            if normal {
                 return Err(error("normal generation requires a V3 database"));
             }
             if marked.as_ref().is_some_and(|marker| marker.schema != 2) {

@@ -9,6 +9,16 @@ use zerqon_inventory::{ItemCatalog, MenuLayout, MenuViewState, Slot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuKind {
+    Workstation {
+        position: [i32; 3],
+        kind: zerqon_inventory::Workstation,
+        selected: Option<usize>,
+        power: u8,
+    },
+    Stonecutter {
+        position: [i32; 3],
+        selected: Option<usize>,
+    },
     Anvil {
         position: [i32; 3],
         block: String,
@@ -40,13 +50,23 @@ pub struct OpenMenu {
 impl OpenMenu {
     pub fn positions(&self) -> Vec<[i32; 3]> {
         match &self.kind {
-            MenuKind::Crafting { position } | MenuKind::Anvil { position, .. } => vec![*position],
+            MenuKind::Crafting { position }
+            | MenuKind::Workstation { position, .. }
+            | MenuKind::Anvil { position, .. }
+            | MenuKind::Stonecutter { position, .. } => vec![*position],
             MenuKind::Storage { positions, .. } => positions.clone(),
         }
     }
     pub fn layout(&self) -> MenuLayout {
-        if matches!(self.kind, MenuKind::Anvil { .. }) {
+        if let MenuKind::Workstation { kind, .. } = self.kind {
+            MenuLayout::Workstation(kind)
+        } else if matches!(self.kind, MenuKind::Anvil { .. }) {
             MenuLayout::Anvil
+        } else if matches!(self.kind, MenuKind::Stonecutter { .. }) {
+            MenuLayout::Stonecutter
+        } else if matches!(&self.kind,MenuKind::Storage{block,..} if block=="minecraft:brewing_stand")
+        {
+            MenuLayout::Brewing
         } else if self.cooking_kind().is_some() {
             MenuLayout::Cooking
         } else if matches!(self.kind, MenuKind::Crafting { .. }) {
@@ -63,10 +83,23 @@ impl OpenMenu {
     }
     pub fn new(id: i32, kind: MenuKind, contents: Vec<Slot>, data: &GameData) -> Result<Self> {
         let (key, title) = match &kind {
+            MenuKind::Workstation { kind, .. } => match kind {
+                zerqon_inventory::Workstation::Enchanting => ("minecraft:enchantment", "Enchant"),
+                zerqon_inventory::Workstation::Smithing => ("minecraft:smithing", "Upgrade Gear"),
+                zerqon_inventory::Workstation::Grindstone => {
+                    ("minecraft:grindstone", "Repair & Disenchant")
+                }
+                zerqon_inventory::Workstation::Loom => ("minecraft:loom", "Loom"),
+            },
+            MenuKind::Stonecutter { .. } => ("minecraft:stonecutter", "Stonecutter"),
             MenuKind::Anvil { .. } => ("minecraft:anvil", "Repair & Name"),
             MenuKind::Crafting { .. } => ("minecraft:crafting", "Crafting"),
             MenuKind::Storage { positions, block } => {
-                if let Some(kind) = zerqon_inventory::CookingKind::from_block(block) {
+                if block == "minecraft:brewing_stand" {
+                    ("minecraft:brewing_stand", "Brewing Stand")
+                } else if block == "minecraft:hopper" {
+                    ("minecraft:hopper", "Item Hopper")
+                } else if let Some(kind) = zerqon_inventory::CookingKind::from_block(block) {
                     match kind {
                         zerqon_inventory::CookingKind::Furnace => ("minecraft:furnace", "Furnace"),
                         zerqon_inventory::CookingKind::BlastFurnace => {
@@ -121,6 +154,8 @@ pub fn container_block(key: &str) -> bool {
             | "minecraft:furnace"
             | "minecraft:blast_furnace"
             | "minecraft:smoker"
+            | "minecraft:brewing_stand"
+            | "minecraft:hopper"
     )
 }
 
@@ -149,18 +184,27 @@ pub fn empty_container(world: Uuid, position: [i32; 3], kind: &str) -> Result<Ve
             slots: std::iter::repeat_with(|| None)
                 .take(container_slots(kind))
                 .collect(),
-            cooking: zerqon_inventory::CookingKind::from_block(kind).map(|_| Default::default()),
+            cooking: if kind == "minecraft:brewing_stand" {
+                Some(zerqon_inventory::BrewingBook::initial())
+            } else {
+                zerqon_inventory::CookingKind::from_block(kind).map(|_| Default::default())
+            },
         },
         65536,
     )?)
 }
 
 pub fn container_slots(kind: &str) -> usize {
-    if zerqon_inventory::CookingKind::from_block(kind).is_some() {
+    if matches!(kind, "minecraft:brewing_stand" | "minecraft:hopper") {
+        5
+    } else if zerqon_inventory::CookingKind::from_block(kind).is_some() {
         3
     } else {
         27
     }
+}
+pub fn timed_container(kind: &str) -> bool {
+    kind == "minecraft:brewing_stand" || zerqon_inventory::CookingKind::from_block(kind).is_some()
 }
 pub fn encode_container_state(
     world: Uuid,
@@ -173,12 +217,15 @@ pub fn encode_container_state(
     if world.is_nil()
         || !container_block(kind)
         || slots.len() != container_slots(kind)
-        || (cooking.is_some() != zerqon_inventory::CookingKind::from_block(kind).is_some())
+        || (cooking.is_some() != timed_container(kind))
     {
         return Err("Invalid container identity or size".into());
     }
     if let Some(progress) = cooking {
         progress.validate()?;
+        if kind == "minecraft:brewing_stand" {
+            zerqon_inventory::BrewingBook::validate(progress)?;
+        }
     }
     let slots = slots
         .iter()
@@ -212,12 +259,15 @@ pub fn decode_container_state(
         || stored.position != position
         || stored.kind != kind
         || stored.slots.len() != container_slots(kind)
-        || stored.cooking.is_some() != zerqon_inventory::CookingKind::from_block(kind).is_some()
+        || stored.cooking.is_some() != timed_container(kind)
     {
         return Err("Container record identity differs from its block".into());
     }
     if let Some(progress) = &stored.cooking {
         progress.validate()?;
+        if kind == "minecraft:brewing_stand" {
+            zerqon_inventory::BrewingBook::validate(progress)?;
+        }
     }
     Ok((
         stored
@@ -291,9 +341,25 @@ pub fn at_level(total: u32, next: u32) -> Option<u32> {
         .filter(|n| *n <= i32::MAX as u32)
 }
 
-pub fn experience_packet(total: u32) -> Vec<u8> {
+pub(crate) fn experience_bar(total: u32) -> (u32, f32) {
     let low = experience_level(total);
     let progress = (u64::from(total) - cost(low)) as f32 / (cost(low + 1) - cost(low)) as f32;
+    (low, progress)
+}
+pub(crate) fn experience_points(total: u32) -> u32 {
+    (u64::from(total) - cost(experience_level(total))) as u32
+}
+pub(crate) fn set_points(total: u32, points: u32) -> Option<u32> {
+    let level = experience_level(total);
+    let value = cost(level) + u64::from(points);
+    if value >= cost(level + 1) {
+        return None;
+    }
+    u32::try_from(value).ok()
+}
+
+pub fn experience_packet(total: u32) -> Vec<u8> {
+    let (low, progress) = experience_bar(total);
     let mut out = vec![105];
     out.extend_from_slice(&progress.to_be_bytes());
     zerqon_protocol::codec::put_varint(low as i32, &mut out);
@@ -334,25 +400,36 @@ pub fn advance_cooking(
     crafting: &crate::crafting_data::CraftingData,
     catalog: &ItemCatalog,
 ) -> Result<Vec<zerqon_inventory::ItemStack>> {
-    let Some(kind) = menu.cooking_kind() else {
+    let kind = menu.cooking_kind();
+    if kind.is_none() && menu.layout() != MenuLayout::Brewing {
         return Ok(Vec::new());
-    };
+    }
     let progress = menu.cooking.as_mut().ok_or("Furnace progress is missing")?;
     let ticks = if progress.epoch == epoch && tick.saturating_sub(progress.tick) <= 5 {
         tick.saturating_sub(progress.tick) as u32
     } else {
         1
     };
-    let drops = progress.advance(
-        &mut menu.contents,
-        &zerqon_inventory::CookingContext {
-            kind,
-            book: &crafting.cooking,
+    let drops = if let Some(kind) = kind {
+        progress.advance(
+            &mut menu.contents,
+            &zerqon_inventory::CookingContext {
+                kind,
+                book: &crafting.cooking,
+                catalog,
+                remainders: &crafting.remainders,
+            },
+            ticks,
+        )?
+    } else {
+        crafting.workstations.brewing.advance(
             catalog,
-            remainders: &crafting.remainders,
-        },
-        ticks,
-    )?;
+            &mut menu.contents,
+            progress,
+            &crafting.remainders,
+            ticks,
+        )?
+    };
     progress.tick = if progress.epoch == epoch {
         progress.tick.max(tick)
     } else {
@@ -360,6 +437,44 @@ pub fn advance_cooking(
     };
     progress.epoch = epoch;
     Ok(drops)
+}
+
+pub fn timed_block_state(
+    menu: &OpenMenu,
+    rules: &zerqon_blocks::Catalog,
+    old: u32,
+) -> Result<zerqon_blocks::StateId> {
+    let old = zerqon_blocks::StateId(old);
+    if menu.layout() == MenuLayout::Brewing {
+        let filled = |i: usize| {
+            if menu.contents[i].is_some() {
+                "true"
+            } else {
+                "false"
+            }
+        };
+        Ok(rules.with_properties(
+            old,
+            [
+                ("has_bottle_0", filled(0)),
+                ("has_bottle_1", filled(1)),
+                ("has_bottle_2", filled(2)),
+            ],
+        )?)
+    } else {
+        let progress = menu.cooking.as_ref().ok_or("missing furnace progress")?;
+        Ok(rules.with_properties(
+            old,
+            [(
+                "lit",
+                if progress.fuel_left > 0 {
+                    "true"
+                } else {
+                    "false"
+                },
+            )],
+        )?)
+    }
 }
 
 pub fn storage_positions(menu: Option<&OpenMenu>) -> Vec<([i32; 3], &str)> {
@@ -463,6 +578,8 @@ pub fn valid_blocks(
     rules: &zerqon_blocks::Catalog,
 ) -> bool {
     let expected = match &menu.kind {
+        MenuKind::Workstation { kind, .. } => kind.block(),
+        MenuKind::Stonecutter { .. } => "minecraft:stonecutter",
         MenuKind::Crafting { .. } => "minecraft:crafting_table",
         MenuKind::Storage { block, .. } | MenuKind::Anvil { block, .. } => block,
     };

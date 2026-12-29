@@ -100,8 +100,7 @@ async fn tick_in(state: &State, dimension: zerqon_world::Dimension, tick: u64) -
             if chunk
                 .get_block(x, y, z)
                 .and_then(|state| world.data.container_key(state))
-                .and_then(zerqon_inventory::CookingKind::from_block)
-                .is_some()
+                .is_some_and(menus::timed_container)
             {
                 positions.push([chunk.x * 16 + i32::from(x), y, chunk.z * 16 + i32::from(z)]);
             }
@@ -173,7 +172,7 @@ async fn tick_in(state: &State, dimension: zerqon_world::Dimension, tick: u64) -
                     let Some(block) = worker
                         .data
                         .container_key(old)
-                        .filter(|key| zerqon_inventory::CookingKind::from_block(key).is_some())
+                        .filter(|key| menus::timed_container(key))
                     else {
                         continue;
                     };
@@ -206,19 +205,7 @@ async fn tick_in(state: &State, dimension: zerqon_world::Dimension, tick: u64) -
                         &items,
                     )?;
                     let progress = menu.cooking.as_ref().ok_or("Missing cooking progress")?;
-                    let replacement = rules
-                        .with_properties(
-                            zerqon_blocks::StateId(old),
-                            [(
-                                "lit",
-                                if progress.fuel_left > 0 {
-                                    "true"
-                                } else {
-                                    "false"
-                                },
-                            )],
-                        )?
-                        .0;
+                    let replacement = menus::timed_block_state(&menu, &rules, old)?.0;
                     let mut comparable = progress.clone();
                     let original = before.cooking.as_ref().ok_or("Missing cooking progress")?;
                     comparable.epoch = original.epoch;

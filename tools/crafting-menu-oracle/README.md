@@ -1,6 +1,12 @@
-# Minecraft 26.3 crafting-menu runtime oracle
+<a id="minecraft-263-crafting-menu-runtime-oracle"></a>
 
-This harness connects a small protocol-777 TCP client to the **unmodified original dedicated server** and exercises its real `InventoryMenu` / `ResultSlot` paths. No menu implementation, fake player or fake level is substituted.
+# Проверка личного крафта на сервере Minecraft 26.3
+
+Тестовый TCP-клиент протокола 777 подключается к оригинальному выделенному серверу и работает с настоящими `InventoryMenu` и `ResultSlot`. Меню, игрок и мир работают без подмены игровых классов.
+
+## Запуск
+
+Нужны JDK 25 и подготовленные официальные файлы игры. Прочитай [Minecraft EULA](https://aka.ms/MinecraftEULA) и передавай `--accept-eula` только при согласии с условиями. В последней команде замени `PATH_PRINTED_BY_RUNNER` каталогом, который напечатал скрипт.
 
 ```text
 python tools/crafting-menu-oracle/run.py --accept-eula
@@ -8,53 +14,77 @@ python tools/crafting-menu-oracle/run.py --accept-eula --check
 python tools/crafting-menu-oracle/test_oracle.py --report PATH_PRINTED_BY_RUNNER/report.json
 ```
 
-Read the [Minecraft EULA](https://aka.ms/MinecraftEULA) before supplying `--accept-eula`. Java 25 and the existing official cache are required. `--java`, `--javac`, and `--data` select explicit executables/cache paths. For example in PowerShell:
+Пути можно указать через `--java`, `--javac` и `--data`. Пример для PowerShell.
 
 ```powershell
 python tools/crafting-menu-oracle/run.py --accept-eula --check --java 'C:/Program Files/Java/jdk-25.0.4/bin/java.exe' --javac 'C:/Program Files/Java/jdk-25.0.4/bin/javac.exe'
 ```
 
-The runner verifies the existing bundle, nested server and every classpath library using the same pinned checksums as `tools/crafting-data`. `MenuFacts.java` reads item IDs and default limits from those original classes afresh, so unverified generated reports cannot substitute item identities. Only this small helper is compiled. The actual server classpath contains the original server and verified libraries; no modified server classes or copied runtime are used. Upstream JOML may emit its Java 25 Unsafe deprecation warning.
+Скрипт сверяет дистрибутив, вложенный сервер и каждую библиотеку classpath по тем же контрольным суммам, что и [tools/crafting-data](../crafting-data/README.md). Он компилирует только `MenuFacts.java`. При каждом запуске этот класс заново читает ID предметов и исходные ограничения из классов игры. Подменить эти данные сгенерированным отчётом нельзя.
 
-Each run creates a new flat world under `.cache/crafting-menu-oracle/run-*`, binds only `127.0.0.1` on an ephemeral port, disables online authentication/whitelisting for the isolated test, and limits the Java heap to 768 MiB. No existing world or service is touched. The client is synthetic and uses no account credentials. Logs, the exact fixture snapshot, live item facts and raw packet evidence remain in that run directory. The server is stopped and reaped even on assertion failure. Successful output requires exit code 0, no forced kill, and a stopped log-reader thread.
+В classpath сервера остаются только оригинальный сервер и проверенные библиотеки. Модифицированные классы и копия среды выполнения не нужны. JOML может предупредить об устаревшем Unsafe в Java 25.
 
-## What is exercised
+Каждый запуск создаёт плоский мир в новом каталоге `.cache/crafting-menu-oracle/run-*`. Сервер слушает только `127.0.0.1` на временном порту. Для этого локального теста отключены проверка учётных записей и белый список. Клиенту не нужны данные аккаунта. Лимит кучи Java составляет 768 МиБ. Существующие миры и службы остаются нетронутыми.
 
-The 34 cases cover:
+Скрипт останавливает сервер и дожидается выхода процесса даже при ошибке проверки. Успешный запуск требует кода выхода 0, штатной остановки без принудительного завершения и завершения потока чтения журнала. В каталоге запуска остаются журналы, точная копия примеров, данные предметов и исходные пакеты.
 
-- Left/right result pickup, compatible/incompatible/full/partly full cursor, and shift result pickup with full or partial destination capacity.
-- Ordinary crafting and result clone in Creative, plus rejected clone in Survival.
-- Result swap to the hotbar/offhand and refusal with an occupied hotbar destination.
-- Both result throw buttons, including repeated batch crafting; pickup-all from real inventory/grid slots while excluding the virtual result.
-- Grid drag over two input slots with the result slot ignored.
-- Honey-bottle remainders returning to the grid, merging into inventory, and overflowing into item entities; selected-slot/offhand/main-stack/empty-hotbar ordering.
-- Closing with grid/cursor contents, selected-stack merging, and full-inventory drops in both game modes.
-- Two repeated result clicks using the exact same stale `state_id`, each consuming another available ingredient batch.
+<a id="what-is-exercised"></a>
 
-Setup uses original creative-slot packets, then a console game-mode change. The action itself is a real container packet in the requested mode. A virtual recipe result is never inserted as a real inventory item by the harness.
+## Что проверяют 34 сценария
 
-The observations retain the full vanilla effects. For example, shift crafting with room for only two of four planks consumes one log, inserts two planks and drops two. Creative honey overflow discards the bottle remainder, while closing a full Creative inventory still drops cursor/grid items. A temporary Zerqon `allow_drops=false` policy may reject some operations, but that policy does not change this oracle's expected original behavior or the eventual drop-parity target.
+- Получение результата левой и правой кнопкой. На курсоре может быть совместимый или несовместимый предмет, полный или частичный стак. Shift-клик проверяется при полном и частичном запасе места.
+- Обычный крафт и клонирование результата в творческом режиме, отказ в клонировании в выживании.
+- Обмен результата со слотом быстрого доступа или второй рукой и отказ при занятом слоте панели.
+- Обе кнопки выбрасывания результата, в том числе при повторном крафте. Сбор одинаковых предметов из реальных слотов и сетки исключает виртуальный результат.
+- Распределение предметов перетаскиванием по двум входным слотам. Слот результата игнорируется.
+- Остатки бутылочек мёда в сетке, в инвентаре и на земле. Проверяется порядок заполнения выбранного слота, второй руки, основных стаков и пустых слотов панели.
+- Закрытие меню с предметами в сетке и на курсоре, объединение с выбранным стаком и выпадение при полном инвентаре в обоих режимах.
+- Два клика по результату с одним и тем же устаревшим `state_id`. Каждый клик расходует очередную доступную партию ингредиентов.
 
-## Snapshot synchronization and evidence
+Начальное состояние задаётся пакетами творческого режима. Затем через консоль выбирается нужный режим игры, и клиент отправляет обычный пакет действия в меню. Тест никогда не кладёт виртуальный результат в инвентарь как готовый предмет.
 
-An ordinary observation requests a full authoritative snapshot using a stale-state, slot `-1` no-op click. A following `CHANGE_DESTROY_DIRECTION` packet (ordinal 1) at distant air `(0,319,0)` carries a unique sequence. Its `block_changed_ack` is handled on the same original packet-processing lane and fences the preceding menu work. The client processes all earlier full/delta snapshots until that numbered acknowledgement arrives. This matters because a stale result click produces its own full snapshot, in addition to the requested observation. A command response or network ping alone is not used as a menu barrier. This fence is for menu tests; it must not be inserted into a mining sequence. The actual `ABORT_DESTROY_BLOCK` ordinal is 2.
+Ожидания повторяют поведение оригинала. Если при Shift-крафте помещаются две доски из четырёх, сервер расходует бревно, кладёт две доски в инвентарь и выбрасывает две. В творческом режиме лишняя пустая бутылочка исчезает, но при закрытии полного инвентаря вещи с курсора и из сетки выпадают. При `allow_drops=false` Zerqon может отклонить часть таких действий. Эталонные результаты при этом остаются прежними.
 
-During intermediate quick-craft drag stages the harness sends only the numbered block-action/ACK fence and uses original authoritative deltas. A no-op menu click between drag stages would cancel the real drag; the harness deliberately avoids that. After the ending stage it requests a full snapshot again. Two initial observation requests are also checked to leave contents unchanged.
+<a id="snapshot-synchronization-and-evidence"></a>
 
-Each run's `report.json` contains per-case selected packet bodies, the step boundary indexes and observed state IDs. Packet logs are copied when the case completes, so subsequent cleanup cannot modify earlier evidence. `test_oracle.py` replays those clientbound packets up to every ACK and checks every recorded after-state, including drag stages. Item drops are read from original console `data get entity ... Item` output and aggregated by item name because vanilla may merge nearby item entities.
+## Как клиент дожидается обновления меню
 
-## File formats
+1. Для полного снимка клиент отправляет клик по слоту `-1` с устаревшей ревизией. Такой клик не меняет содержимое. В начале теста это проверяется двумя запросами подряд.
+2. Следом клиент отправляет `CHANGE_DESTROY_DIRECTION` с номером действия 1 и уникальным порядковым номером пакета. Цель — воздух вдали от игрока в точке `(0,319,0)`.
+3. Сервер обрабатывает подтверждение `block_changed_ack` в той же очереди, что и действия в меню. Клиент применяет все полные снимки и отдельные обновления до подтверждения с нужным номером.
 
-`fixtures.json` contains explicit expected observations, originally captured from scoped exploratory original-server runs and then required on every repeat. It has schema 1, Minecraft/protocol identity, and 1..48 named cases. Each case contains:
+Клик по результату с устаревшей ревизией сам вызывает полную синхронизацию. Если остановиться на первом снимке, можно пропустить ответ на запрос наблюдения. Ответ консоли или ping тоже не гарантирует, что очередь меню обработана.
 
-- `gamemode`: `survival` or `creative`.
-- `setup`: four `grid` inputs; `inventory` keyed by menu slot; `cursor`; and `selected` hotbar index 0..8.
-- `actions`: a close action or a click with `slot`, `button`, integer `mode`, and `state_policy` (`current` or `same_stale`). Mode numbers are the original `ContainerInput` ordinals. Drag uses ordinary mode-5 stage packets; `-999` is allowed only for drag boundaries.
-- `expected_before`, `expected_after`: sparse slot maps, cursor and selected index; omitted slots are empty. There is one after-state per action.
-- `expected_dropped`: aggregate original item-entity counts.
+Между этапами перетаскивания лишний клик прервал бы действие. Поэтому на промежуточных шагах клиент отправляет только пронумерованное действие с блоком, ждёт подтверждения и читает изменения от сервера. Полный снимок запрашивается после завершения перетаскивания.
 
-Stacks use `{item, count, components:{}}`; null means empty. This corpus supports default stacks only and explicitly rejects unexpected component patches while decoding. Each case is bounded to eight actions; fixture and canonical JSON are bounded to 1 MiB, frames to the existing protocol helper's 2 MiB limit, and raw run evidence to 16 MiB. Network phases have hard deadlines. `--fixtures` and `--output` allow isolated checks without changing committed fixtures.
+Этот приём предназначен для тестов меню. Не вставляй его в последовательность добычи блока. У `ABORT_DESTROY_BLOCK` номер 2.
 
-`oracle.json` is the deterministic offline corpus. It records source checksums, fixture SHA-256, original item IDs/limits, and cases with `before` / `after` snapshots containing **all 46 slots**, cursor and selected index. `actions`, `gamemode`, and aggregate `dropped` retain their meanings above. The raw revision IDs, timestamps, ephemeral port and packet timings belong only to per-run evidence. `--check` reruns the original server, validates every expectation and compares the canonical bytes without modifying the committed corpus.
+## Как перепроверить результат
 
-These traces establish the listed menu behaviors on the pinned server. They do not establish all recipes, all item components, every drag mode, recipe-book commands, player-save durability, reconnect behavior or Zerqon's TCP/runtime integration. Those remain separate tests.
+В `report.json` для каждого сценария сохранены тела выбранных пакетов, индексы границ шагов и полученные ревизии. После завершения сценария журнал пакетов копируется, чтобы последующая очистка не меняла результат.
+
+`test_oracle.py` повторно применяет входящие пакеты до каждого подтверждения и сверяет состояние после каждого действия, включая шаги перетаскивания. Содержимое выпавших предметов берётся из вывода консольной команды `data get entity ... Item`. Количество суммируется по имени предмета, потому что сервер может объединять соседние сущности.
+
+<a id="file-formats"></a>
+
+## Форматы файлов
+
+`fixtures.json` использует схему 1 и содержит версию игры, протокол и от 1 до 48 именованных сценариев. Ожидания записаны по результатам отдельных запусков оригинального сервера. Каждый повторный прогон обязан их подтвердить.
+
+| Поле | Что указать |
+| --- | --- |
+| `gamemode` | `survival` или `creative` |
+| `setup` | Четыре входа `grid`, `inventory` по номерам слотов меню, `cursor` и индекс панели `selected` от 0 до 8 |
+| `actions` | Закрытие или клик с полями `slot`, `button`, целым `mode` и `state_policy` со значением `current` или `same_stale` |
+| `expected_before`, `expected_after` | Карта занятых слотов, курсор и выбранный индекс. Пропущенные слоты пусты. На каждое действие нужен один снимок после него |
+| `expected_dropped` | Суммарное количество выпавших предметов по каждому имени |
+
+Номера режимов соответствуют порядку значений `ContainerInput`. Перетаскивание использует последовательность обычных пакетов режима 5. Слот `-999` разрешён только в начале и конце перетаскивания.
+
+Формат стака — `{item, count, components:{}}`. Пустое место обозначается `null`. Набор поддерживает только стандартные стаки. Если при чтении обнаружится изменение компонентов, тест завершится ошибкой.
+
+Лимиты составляют восемь действий на сценарий, 1 МиБ на входной и эталонный JSON, 2 МиБ на сетевой кадр и 16 МиБ на исходные данные запуска. У каждого сетевого этапа есть предельное время ожидания. Для отдельной проверки без изменения файлов репозитория укажи `--fixtures` и `--output`.
+
+В `oracle.json` сохраняются контрольные суммы источников, SHA-256 входных примеров, исходные ID и ограничения предметов. Снимки `before` и `after` содержат **все 46 слотов**, курсор и выбранный индекс. Поля `actions` и `gamemode` повторяют сценарий, `dropped` хранит суммарное количество выпавших предметов. Исходные ревизии, время, временный порт и задержки пакетов остаются только в отчёте запуска.
+
+`--check` снова запускает оригинальный сервер, проверяет все ожидания и побайтово сравнивает результат с `oracle.json` без перезаписи. Набор не охватывает все рецепты, компоненты и режимы перетаскивания. Команды книги рецептов, сохранение игрока, повторный вход и работу Zerqon по TCP нужно проверять отдельно.

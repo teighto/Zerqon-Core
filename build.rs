@@ -21,7 +21,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ZERQON_BUNDLE_DIR");
     let output = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("bundle.rs");
     let mut code = String::from("pub static FILES: &[(&str, &[u8])] = &[\n");
-    let mut fingerprint: u64 = 0xcbf2_9ce4_8422_2325;
     if let Ok(root) = env::var("ZERQON_BUNDLE_DIR") {
         let root = PathBuf::from(root);
         println!("cargo:rerun-if-changed={}", root.display());
@@ -35,11 +34,6 @@ fn main() {
                 .expect("bundle file inside its root")
                 .to_string_lossy()
                 .replace('\\', "/");
-            let bytes = fs::read(&file).expect("readable bundle file");
-            for byte in relative.bytes().chain(bytes.iter().copied()) {
-                fingerprint ^= u64::from(byte);
-                fingerprint = fingerprint.wrapping_mul(0x0100_0000_01b3);
-            }
             let absolute = fs::canonicalize(&file).expect("canonical bundle path");
             code.push_str(&format!(
                 "    ({relative:?}, include_bytes!({:?})),\n",
@@ -48,8 +42,5 @@ fn main() {
         }
     }
     code.push_str("];\n");
-    code.push_str(&format!(
-        "pub const FINGERPRINT: &str = \"{fingerprint:016x}\";\n"
-    ));
     fs::write(output, code).expect("write bundle index");
 }

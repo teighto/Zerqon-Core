@@ -224,7 +224,9 @@ impl EntityIds {
     }
 }
 
+type EquipmentWear=(Uuid,i32,u32,Option<(u8,u32)>);
 struct Player {
+    effects: Effects,
     dimension: Dimension,
     // The center in the client's current chunk stream can lag behind movement.
     chunk_center: (i32, i32),
@@ -246,14 +248,21 @@ struct Player {
     spawn_revision: u64,
     sneaking: bool,
     sprinting: bool,
+    falling: bool,
+    gliding: bool,
     hunger: crate::hunger::Hunger,
     use_flags: u8,
-    last_attack: Option<std::time::Instant>,
+    last_attack: Option<u64>,
+    last_swing: Option<u64>,
     armor: ArmorStats,
     armor_wear: u32,
+    guard: shield::Guard,
     air: i32,
     air_shown: i32,
     fire_ticks: i32,
+    frozen_ticks: u8,
+    frost_slowdown: u8,
+    freeze_phase: u8,
     flags_shown: u8,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -261,6 +270,8 @@ pub struct Surroundings {
     pub eyes_in_water: bool,
     pub in_water: bool,
     pub in_lava: bool,
+    pub in_powder_snow: bool,
+    pub frost_support: bool,
     pub fire: u8,
     pub cactus: bool,
     pub hot_floor: bool,
@@ -269,6 +280,18 @@ pub struct Surroundings {
 }
 
 const MAX_AIR: i32 = 300;
+const FULLY_FROZEN: u8 = 140;
+const FREEZE_DAMAGE_INTERVAL: u8 = 40;
+
+fn frozen_packet(id: i32, ticks: u8) -> Bytes {
+    let mut packet = vec![101];
+    zerqon_protocol::codec::put_varint(id, &mut packet);
+    // Entity.DATA_TICKS_FROZEN in 26.3 uses the INT serializer.
+    packet.extend_from_slice(&[7, 1]);
+    zerqon_protocol::codec::put_varint(i32::from(ticks), &mut packet);
+    packet.push(255);
+    packet.into()
+}
 
 fn air_packet(id: i32, air: i32) -> Bytes {
     let mut packet = vec![101];
@@ -281,8 +304,11 @@ fn air_packet(id: i32, air: i32) -> Bytes {
 
 fn shared_flags(player: &Player) -> u8 {
     u8::from(player.fire_ticks > 0)
+        | if player.effects.has(13) { 0x20 } else { 0 }
+        | if player.effects.has(23) { 0x40 } else { 0 }
         | if player.sneaking { 0x02 } else { 0 }
         | if player.sprinting { 0x08 } else { 0 }
+        | if player.gliding { 0x80 } else { 0 }
 }
 
 fn flags_packets(player: &Player) -> Vec<Bytes> {
@@ -292,6 +318,7 @@ fn flags_packets(player: &Player) -> Vec<Bytes> {
 fn environment_death(kind: &str, name: &str) -> String {
     match kind {
         "drown" => format!("{name} drowned"),
+        "freeze" => format!("{name} froze to death"),
         "lava" => format!("{name} tried to swim in lava"),
         "in_fire" => format!("{name} went up in flames"),
         "on_fire" => format!("{name} burned to death"),
@@ -308,6 +335,19 @@ pub struct ArmorStats {
     pub toughness: f32,
     pub knockback_resistance: f32,
     pub worn: bool,
+    pub freeze_immune: bool,
+    pub elytra: bool,
+    pub shield_slots: [Option<u8>; 2],
+    pub axe: bool,
+    pub protection: u8,
+    pub fire_protection: u8,
+    pub blast_protection: u8,
+    pub projectile_protection: u8,
+    pub feather_falling: u8,
+    pub sharpness: u8,
+    pub fire_aspect: u8,
+    pub knockback: u8,
+    pub respiration: u8,
 }
 
 impl ArmorStats {
@@ -326,17 +366,22 @@ impl ArmorStats {
 }
 
 fn wear_armor(player: &mut Player, amount: f32) -> f32 {
+    wear_armor_with(player,amount,0)
+}
+
+fn wear_armor_with(player:&mut Player,amount:f32,special:u8)->f32{
     if player.armor.worn {
         let wear = ((amount / 4.0).floor() as u32).max(1);
         player.armor_wear = player.armor_wear.saturating_add(wear).min(4096);
     }
-    player.armor.absorb(amount)
+    player.reduce_damage(player.armor.enchanted(player.armor.absorb(amount),special))
 }
 
 fn movement_pose(id: i32, flags: u8) -> Bytes {
     let mut pose = vec![101];
     zerqon_protocol::codec::put_varint(id, &mut pose);
-    pose.extend_from_slice(&[6, 21, if flags & 0x02 != 0 { 5 } else { 0 }, 255]);
+    let value = if flags & 0x80 != 0 { 1 } else if flags & 0x02 != 0 { 5 } else { 0 };
+    pose.extend_from_slice(&[6, 20, value, 255]);
     pose.into()
 }
 
@@ -367,15 +412,69 @@ struct ReplicatedPlayer {
     use_flags: u8,
     spawn_revision: u64,
 }
+mod effects;
+mod shield;
+pub(crate) mod throwables;
+pub(crate) mod ranged;
 mod tracking;
 mod vitals;
+pub(crate) use effects::{Effects,EffectChange};
 impl Player {
+    fn strike(
+        &self,
+        tick: u64,
+        (base, speed): (f32, f32),
+        world: &impl zerqon_entities::WorldQuery,
+    ) -> crate::combat::Strike {
+        let strength = crate::combat::attack_strength(self.last_attack, tick, speed);
+        let critical = strength > 0.9
+            && self.falling
+            && !self.gliding
+            && !self.position.on_ground
+            && !self.sprinting
+            && !self.effects.has(14)
+            && {
+                let [x, y, z] = self.position.xyz.map(|value| value.floor() as i32);
+                !world.water_at(x, y, z) && !world.climbable_at(x, y, z)
+            };
+        let normal = self.effects.attack(base) * (0.2 + strength * strength * 0.8);
+        let bonus=if self.armor.sharpness>0 {0.5*(1.0+f32::from(self.armor.sharpness))*strength}else{0.0};
+        crate::combat::Strike {
+            strength,
+            critical,
+            amount: if critical { normal * 1.5 + bonus } else { normal + bonus },
+        }
+    }
+    fn combat_pose(&self, id: i32) -> Option<(GameMode, [f64; 3])> {
+        if self.id != id || !self.active || self.health <= 0.0 || self.sleep.is_some() {
+            return None;
+        }
+        let mut eye = self.position.xyz;
+        // Avatar dimensions in 26.3 are floats, even though positions are doubles.
+        eye[1] += f64::from(if self.gliding { 0.4_f32 } else if self.sneaking { 1.27_f32 } else { 1.62_f32 });
+        Some((self.game_mode, eye))
+    }
+
+    fn combat_size(&self) -> (f64, f64) {
+        let (width, height) = if self.sleep.is_some() {
+            (0.2_f32, 0.2_f32)
+        } else if self.gliding {
+            (0.6, 0.6)
+        } else if self.sneaking {
+            (0.6, 1.5)
+        } else {
+            (0.6, 1.8)
+        };
+        (f64::from(width), f64::from(height))
+    }
+
     fn saved_location(&self) -> crate::player_record::SavedLocation {
         crate::player_record::SavedLocation {
             xyz: self.position.xyz,
             yaw: self.position.yaw,
             pitch: self.position.pitch,
             health: self.health,
+            effects: self.effects.clone(),
             hunger: self.hunger,
             dimension: self.dimension,
         }
@@ -391,8 +490,9 @@ impl Player {
     }
 }
 pub struct Players {
+    pub(crate) rules:crate::runtime::rules::Rules,
     inner: Mutex<BTreeMap<Uuid, Player>>,
-    replicated: Mutex<BTreeMap<Uuid, ReplicatedPlayer>>,
+    replicated: Mutex<tracking::Frame>,
     tracking_dirty: AtomicBool,
     capacity: usize,
     radius: f64,
@@ -438,7 +538,19 @@ impl Players {
         let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         Ok(inner
             .values()
-            .filter(|p| p.active && p.health > 0.0)
+            .filter(|p| {
+                // Creative players do not need terrain samples. They can still
+                // fall into the void or need a reset after changing modes.
+                p.active
+                    && p.health > 0.0
+                    && (p.game_mode == GameMode::Survival
+                        || p.position.xyz[1] < f64::from(p.dimension.min_y() - 64)
+                        || p.air != MAX_AIR
+                        || p.air_shown != MAX_AIR
+                        || p.fire_ticks > 0
+                        || p.frozen_ticks > 0
+                        || p.flags_shown != shared_flags(p))
+            })
             .map(|p| EnvironmentTarget {
                 uuid: p.identity.uuid,
                 id: p.id,
@@ -500,6 +612,7 @@ impl Players {
                 .filter(|p| p.id == id && p.active)
                 .ok_or(PlayerError::Unavailable)?;
             player.game_mode = mode;
+            player.gliding = false;
             player.profile = profile_packet(&player.identity, mode);
         }
         let mut tab = vec![71, 4, 1];
@@ -552,19 +665,22 @@ impl Players {
     }
     pub fn hunger_tick(&self) -> Result<(), PlayerError> {
         let difficulty = self.difficulty();
+        let regen=self.rules.enabled(crate::runtime::rules::Rule::Regen);
         let tick = self.ticks.fetch_add(1, Ordering::Relaxed) + 1;
         let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         let mut updates = vitals::Updates::default();
         let mut starved = Vec::new();
-        for player in inner
-            .values_mut()
-            .filter(|p| p.active && p.health > 0.0 && p.game_mode == GameMode::Survival)
-        {
+        for player in inner.values_mut().filter(|p| p.active && p.health > 0.0) {
+            player.tick_guard(&mut updates);
+            player.tick_effects(tick, &mut updates, &mut starved);
+            if player.game_mode != GameMode::Survival || player.health <= 0.0 {
+                continue;
+            }
             let before = (player.health, player.hunger.level, player.hunger.saturation);
-            if difficulty == crate::config::Difficulty::Peaceful {
+            if regen && difficulty == crate::config::Difficulty::Peaceful {
                 player.hunger.peaceful_tick(&mut player.health, tick);
             }
-            player.hunger.tick(&mut player.health, difficulty);
+            player.hunger.tick(&mut player.health, difficulty,regen);
             let mut own = Vec::new();
             let mut others = Vec::new();
             if player.health == 0.0 {
@@ -597,6 +713,9 @@ impl Players {
         &self,
         samples: &[(Uuid, i32, Surroundings)],
     ) -> Result<(), PlayerError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
         let now = std::time::Instant::now();
         let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         let mut updates = vitals::Updates::default();
@@ -609,13 +728,17 @@ impl Players {
                 continue;
             };
             let survival = player.game_mode == GameMode::Survival;
+            if around.in_water || around.in_lava || player.effects.has(24) {
+                player.gliding = false;
+            }
             let mut hurt = None;
+            let previous_frost = player.frozen_ticks;
             if around.below_world {
                 hurt = Some((4.0, "out_of_world", false));
             }
             if survival {
-                if around.eyes_in_water {
-                    player.air -= 1;
+                if around.eyes_in_water && !player.effects.has(12) && !player.effects.has(28) {
+                    if player.armor.respiration==0 || (Uuid::new_v4().as_u128() % (u128::from(player.armor.respiration)+1))==0 {player.air -= 1;}
                     if player.air <= -20 {
                         player.air = 0;
                         hurt.get_or_insert((2.0, "drown", false));
@@ -623,19 +746,19 @@ impl Players {
                 } else {
                     player.air = (player.air + 4).min(MAX_AIR);
                 }
-                if around.in_water {
+                if around.in_water || around.in_powder_snow {
                     player.fire_ticks = 0;
                 }
-                if around.in_lava {
+                if around.in_lava && !player.effects.has(11) {
                     player.fire_ticks = player.fire_ticks.max(300);
                     hurt.get_or_insert((4.0, "lava", true));
                 }
-                if around.fire > 0 && !around.in_water {
+                if around.fire > 0 && !around.in_water && !player.effects.has(11) {
                     player.fire_ticks = player.fire_ticks.max(160);
                     hurt.get_or_insert((f32::from(around.fire), "in_fire", true));
                 }
                 if player.fire_ticks > 0 {
-                    if player.fire_ticks % 20 == 0 {
+                    if player.fire_ticks % 20 == 0 && !player.effects.has(11) {
                         hurt.get_or_insert((1.0, "on_fire", false));
                     }
                     player.fire_ticks -= 1;
@@ -643,18 +766,50 @@ impl Players {
                 if around.cactus {
                     hurt.get_or_insert((1.0, "cactus", true));
                 }
-                if around.hot_floor && player.position.on_ground && !player.sneaking {
+                if around.hot_floor
+                    && player.position.on_ground
+                    && !player.sneaking
+                    && !player.effects.has(11)
+                {
                     hurt.get_or_insert((1.0, "hot_floor", true));
                 }
                 if around.in_wall {
                     hurt.get_or_insert((1.0, "in_wall", false));
                 }
+                player.freeze_phase = (player.freeze_phase + 1) % FREEZE_DAMAGE_INTERVAL;
+                player.frozen_ticks = if player.fire_ticks > 0 || around.in_lava || around.fire > 0
+                {
+                    0
+                } else if around.in_powder_snow && !player.armor.freeze_immune {
+                    (player.frozen_ticks + 1).min(FULLY_FROZEN)
+                } else {
+                    player.frozen_ticks.saturating_sub(2)
+                };
+                if player.frozen_ticks == FULLY_FROZEN && player.freeze_phase == 0 {
+                    hurt.get_or_insert((1.0, "freeze", false));
+                }
             } else {
                 player.air = MAX_AIR;
                 player.fire_ticks = 0;
+                player.frozen_ticks = 0;
+                player.freeze_phase = 0;
             }
             let mut own: Vec<Bytes> = Vec::new();
             let mut others: Vec<Bytes> = Vec::new();
+            if player.frozen_ticks != previous_frost {
+                let frost = frozen_packet(player.id, player.frozen_ticks);
+                own.push(frost.clone());
+                others.push(frost);
+            }
+            let slowdown = if around.frost_support {
+                player.frozen_ticks
+            } else {
+                0
+            };
+            if slowdown != player.frost_slowdown {
+                player.frost_slowdown = slowdown;
+                own.push(player.effects.speed(player.id, slowdown));
+            }
             if player.air != player.air_shown {
                 player.air_shown = player.air;
                 own.push(air_packet(player.id, player.air));
@@ -667,9 +822,18 @@ impl Players {
             }
             if let Some((amount, kind, armored)) = hurt
                 && now >= player.invulnerable_until
+                && match kind{
+                    "drown"=>self.rules.enabled(crate::runtime::rules::Rule::Drowning),
+                    "freeze"=>self.rules.enabled(crate::runtime::rules::Rule::Freeze),
+                    "in_fire"|"on_fire"|"hot_floor"|"lava"=>self.rules.enabled(crate::runtime::rules::Rule::Fire),
+                    _=>true
+                }
             {
+                let special=if matches!(kind,"in_fire"|"on_fire"|"lava"|"hot_floor"){player.armor.fire_protection}else{0};
                 let amount = if armored {
-                    wear_armor(player, amount)
+                    wear_armor_with(player, amount,special)
+                } else if kind != "out_of_world" {
+                    player.reduce_damage(player.armor.enchanted(amount,special))
                 } else {
                     amount
                 };
@@ -710,6 +874,7 @@ impl Players {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn publish_meal(
         &self,
         uuid: Uuid,
@@ -737,6 +902,8 @@ impl Players {
             .get_mut(&uuid)
             .filter(|p| p.id == id)
             .ok_or(PlayerError::Unavailable)?;
+        player.guard.raised = None;
+        player.guard.sync_release=false;
         if player.use_flags == flags {
             return Ok(());
         }
@@ -770,73 +937,103 @@ impl Players {
             .collect())
     }
 
-    /// Resolves a melee hit on another player; returns false when `target` is not a player.
+    pub(crate) fn combat_pose(
+        &self,
+        uuid: Uuid,
+        id: i32,
+    ) -> Result<Option<(GameMode, [f64; 3])>, PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        Ok(inner.get(&uuid).and_then(|player| player.combat_pose(id)))
+    }
+
+    pub(crate) fn begin_mob_attack(
+        &self,
+        uuid: Uuid,
+        id: i32,
+        weapon: (f32, f32),
+        world: &impl zerqon_entities::WorldQuery,
+    ) -> Result<crate::combat::Strike, PlayerError> {
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let player = inner
+            .get_mut(&uuid)
+            .filter(|p| p.combat_pose(id).is_some())
+            .ok_or(PlayerError::Unavailable)?;
+        let now = self.ticks.load(Ordering::Relaxed);
+        let strike = player.strike(now, weapon, world);
+        if strike.amount > 0.0 {
+            player.last_attack = Some(now);
+        }
+        Ok(strike)
+    }
+
+    /// None delegates a non-player target to mob combat. The terrain view must
+    /// be an in-memory snapshot: the reach check runs under the players lock.
     pub(crate) fn attack_player(
         &self,
         attacker: (Uuid, i32),
         target: i32,
         weapon: (f32, f32),
         pvp: bool,
+        world: &impl zerqon_entities::WorldQuery,
     ) -> Result<Option<bool>, PlayerError> {
-        let now = std::time::Instant::now();
         let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
-        let Some(victim_uuid) = inner
+        let now = std::time::Instant::now();
+        let Some((&victim_uuid, victim)) = inner
             .iter()
             .find(|(_, player)| player.id == target && player.active)
-            .map(|(uuid, _)| *uuid)
         else {
             return Ok(None);
         };
-        let Some(source) = inner
-            .get_mut(&attacker.0)
-            .filter(|player| player.id == attacker.1 && player.active && player.health > 0.0)
-        else {
+        let Some(source) = inner.get(&attacker.0) else {
             return Ok(Some(false));
         };
-        let ticks = source
-            .last_attack
-            .map_or(1200.0, |last| (now - last).as_secs_f32() * 20.0);
-        source.last_attack = Some(now);
+        let Some((mode, eye)) = source.combat_pose(attacker.1) else {
+            return Ok(Some(false));
+        };
+        if !pvp
+            || victim_uuid == attacker.0
+            || victim.dimension != source.dimension
+            || victim.health <= 0.0
+            || victim.game_mode != GameMode::Survival
+            || now < victim.invulnerable_until
+        {
+            return Ok(Some(false));
+        }
+        let (width, height) = victim.combat_size();
+        if !crate::combat::can_reach(world, mode, eye, victim.position.xyz, width, height) {
+            return Ok(Some(false));
+        }
+        let tick = self.ticks.load(Ordering::Relaxed);
+        let crate::combat::Strike {
+            strength,
+            critical,
+            amount,
+        } = source.strike(tick, weapon, world);
+        if amount <= 0.0 {
+            return Ok(Some(false));
+        }
         let (dimension, origin, sprinting, name) = (
             source.dimension,
             source.position,
             source.sprinting,
             source.identity.name.clone(),
         );
-        let Some(victim) = inner.get_mut(&victim_uuid).filter(|victim| {
-            pvp && victim_uuid != attacker.0
-                && victim.dimension == dimension
-                && victim.health > 0.0
-                && victim.game_mode == GameMode::Survival
-                && now >= victim.invulnerable_until
-        }) else {
-            return Ok(Some(false));
-        };
-        let eye = [origin.xyz[0], origin.xyz[1] + 1.62, origin.xyz[2]];
-        let nearest = [
-            eye[0].clamp(victim.position.xyz[0] - 0.3, victim.position.xyz[0] + 0.3),
-            eye[1].clamp(victim.position.xyz[1], victim.position.xyz[1] + 1.8),
-            eye[2].clamp(victim.position.xyz[2] - 0.3, victim.position.xyz[2] + 0.3),
-        ];
-        if (0..3)
-            .map(|axis| (eye[axis] - nearest[axis]).powi(2))
-            .sum::<f64>()
-            > 36.0
-        {
-            return Ok(Some(false));
+        let weapon_effects=source.armor;
+        let victim = inner
+            .get_mut(&victim_uuid)
+            .ok_or(PlayerError::Unavailable)?;
+        if victim.block_with_shield(origin.xyz,amount,weapon_effects.axe){
+            if let Some(attacker)=inner.get_mut(&attacker.0){ attacker.last_attack=Some(tick); }
+            return Ok(Some(true));
         }
-        let (base, speed) = weapon;
-        let strength = ((ticks + 0.5) / (20.0 / speed)).clamp(0.0, 1.0);
-        let critical = strength > 0.9 && !origin.on_ground && !sprinting;
-        let mut amount = base * (0.2 + strength * strength * 0.8);
-        if critical {
-            amount *= 1.5;
-        }
-        let knockback = if sprinting && strength > 0.9 {
+        let knockback = (if sprinting && strength > 0.9 {
             0.9
         } else {
             0.4
-        } * victim.armor.knockback();
+        } + 0.5*f64::from(weapon_effects.knockback)*f64::from(strength)) * victim.armor.knockback();
+        if weapon_effects.fire_aspect>0 && !victim.effects.has(11){
+            victim.fire_ticks=victim.fire_ticks.max(i32::from(weapon_effects.fire_aspect)*80);
+        }
         let yaw = f64::from(origin.yaw).to_radians();
         let impulse = [
             -yaw.sin() * knockback,
@@ -862,6 +1059,7 @@ impl Players {
         enqueue(victim, packets);
         let (position, health) = (victim.position, victim.health);
         if let Some(source) = inner.get_mut(&attacker.0) {
+            source.last_attack = Some(tick);
             source.hunger.exhaust(0.1);
         }
         let sound = if critical {
@@ -890,7 +1088,7 @@ impl Players {
         if critical {
             let mut packet = vec![2];
             zerqon_protocol::codec::put_varint(target, &mut packet);
-            packet.push(4);
+            packet.push(1);
             shared.push(packet.into());
         }
         for observer in inner.values().filter(|player| {
@@ -917,8 +1115,22 @@ impl Players {
         damage: f32,
         attacker: (i32, &str, bool),
     ) -> Result<(), PlayerError> {
+        self.mob_attack_with_effect(id, origin, damage, attacker, None)
+    }
+
+    pub(crate) fn mob_attack_with_effect(
+        &self,
+        id: i32,
+        origin: [f64; 3],
+        damage: f32,
+        attacker: (i32, &str, bool),
+        kind: Option<zerqon_entities::MobKind>,
+    ) -> Result<(), PlayerError> {
+        use crate::config::Difficulty;
+        use zerqon_entities::MobKind;
         let (attacker_id, killer, ranged) = attacker;
-        let damage = self.difficulty().scale_mob_damage(damage);
+        let difficulty = self.difficulty();
+        let damage = difficulty.scale_mob_damage(damage);
         if damage <= 0.0 {
             return Ok(());
         }
@@ -940,12 +1152,14 @@ impl Players {
         }) else {
             return Ok(());
         };
+        if player.block_with_shield(origin,damage,false){return Ok(())}
         let dx = player.position.xyz[0] - origin[0];
         let dz = player.position.xyz[2] - origin[2];
         let length = dx.hypot(dz).max(0.01);
         let push = 0.4 * player.armor.knockback();
         let impulse = [dx / length * push, 0.35, dz / length * push];
-        let damage = wear_armor(player, damage);
+        let projectile=if ranged{player.armor.projectile_protection}else{0};
+        let damage = wear_armor_with(player, damage,projectile);
         player.health = (player.health - damage).max(0.0);
         player.hunger.exhaust(0.1);
         player.invulnerable_until =
@@ -957,6 +1171,22 @@ impl Players {
                 .map_err(|_| PlayerError::Invalid)?
                 .into(),
         ];
+        let status = match (kind, ranged) {
+            (Some(MobKind::Husk), false) => Some((16, 140 * i32::from(difficulty.id()))),
+            (Some(MobKind::WitherSkeleton), false) => Some((19, 200)),
+            (Some(MobKind::CaveSpider), false) => match difficulty {
+                Difficulty::Normal => Some((18, 140)),
+                Difficulty::Hard => Some((18, 300)),
+                _ => None,
+            },
+            (Some(MobKind::Stray), true) => Some((1, 600)),
+            (Some(MobKind::Bogged), true) => Some((18, 100)),
+            (Some(MobKind::Parched), true) => Some((17, 600)),
+            _ => None,
+        };
+        if let Some((effect, ticks)) = status {
+            player.add_combat_effect(effect, 0, ticks, &mut packets);
+        }
         let death = (player.health == 0.0).then(|| {
             format!(
                 "{} was {} by {killer}",
@@ -1007,6 +1237,8 @@ impl Players {
             return Ok(false);
         };
         player.travel = dimension.filter(|dimension| *dimension != player.dimension);
+        player.falling = false;
+        player.gliding = false;
         player.position = position;
         player.wake.send_replace(Some(position));
         self.tracking_dirty.store(true, Ordering::Relaxed);
@@ -1034,6 +1266,21 @@ impl Players {
         }) else {
             return Ok(false);
         };
+        let amount = if force {
+            amount
+        } else {
+            let amount = if kind == "minecraft:fall" {
+                if !self.rules.enabled(crate::runtime::rules::Rule::Fall){return Ok(false)}
+                player.fall_damage(amount)
+            } else {
+                amount
+            };
+            let special=if matches!(kind,"minecraft:fall"|"minecraft:ender_pearl"){player.armor.feather_falling}else{0};
+            player.reduce_damage(player.armor.enchanted(amount,special))
+        };
+        if amount <= 0.0 {
+            return Ok(false);
+        }
         player.health = (player.health - amount).max(0.0);
         if !force {
             player.invulnerable_until = now + std::time::Duration::from_millis(500);
@@ -1120,7 +1367,9 @@ impl Players {
             ) else {
                 continue;
             };
-            let damage = wear_armor(player, effect.damage);
+            if player.block_with_shield(center,effect.damage,false){continue}
+            let blast=player.armor.blast_protection;
+            let damage = wear_armor_with(player, effect.damage,blast);
             player.health = (player.health - damage).max(0.0);
             player.hunger.exhaust(0.1);
             let mut packets: Vec<Bytes> = vec![
@@ -1171,17 +1420,24 @@ impl Players {
     pub fn set_armor(&self, uuid: Uuid, id: i32, armor: ArmorStats) -> Result<(), PlayerError> {
         let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         if let Some(player) = inner.get_mut(&uuid).filter(|player| player.id == id) {
+            player.guard.equipment_changed(&armor);
+            player.gliding &= armor.elytra;
             player.armor = armor;
         }
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn take_armor_wear(&self) -> Result<Vec<(Uuid, i32, u32)>, PlayerError> {
+        Ok(self.take_wear()?.into_iter().map(|(uuid,id,n,_)|(uuid,id,n)).collect())
+    }
+
+    pub(crate) fn take_wear(&self)->Result<Vec<EquipmentWear>,PlayerError>{
         let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         Ok(inner
             .iter_mut()
-            .filter(|(_, player)| player.armor_wear > 0)
-            .map(|(uuid, player)| (*uuid, player.id, std::mem::take(&mut player.armor_wear)))
+            .filter(|(_, player)| player.armor_wear > 0 || player.guard.wear.is_some())
+            .map(|(uuid, player)| (*uuid, player.id, std::mem::take(&mut player.armor_wear),player.guard.wear.take()))
             .collect())
     }
 
@@ -1240,10 +1496,10 @@ impl Players {
             .collect();
         self.tracking_dirty.store(false, Ordering::Relaxed);
         drop(inner);
-        tracking::publish(self, &previous, &current, &destinations);
+        tracking::publish(self, &mut previous, &current, &destinations);
         // Failed enqueues permanently disconnect their observer. Every remaining
         // observer has the same last-enqueued baseline, in its reliable FIFO.
-        *previous = current;
+        previous.members = current;
         Ok(())
     }
     pub fn snapshots_in(&self, dimension: Dimension) -> Result<Vec<PlayerSnapshot>, PlayerError> {
@@ -1278,6 +1534,50 @@ impl Players {
             .get(&uuid)
             .filter(|player| player.active)
             .map(player_snapshot))
+    }
+
+    /// A client discards a hook if its owner has not spawned there yet.
+    /// Only include viewers from the last published player-tracking frame.
+    pub(crate) fn fishing_view(
+        &self,
+        uuid: Uuid,
+        id: i32,
+        viewers: bool,
+    ) -> Result<Option<crate::fishing::Owner>, PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let Some(player) = inner.get(&uuid).filter(|p| {
+            p.id == id && p.active && p.health > 0.0 && p.travel.is_none() && p.sleep.is_none()
+        }) else {
+            return Ok(None);
+        };
+        let mut owner = crate::fishing::Owner {
+            xyz: player.position.xyz,
+            dimension: player.dimension,
+            revision: player.spawn_revision,
+            viewers: Vec::new(),
+        };
+        drop(inner);
+        if viewers {
+            owner.viewers.push((uuid, id, owner.revision));
+            let frame = self
+                .replicated
+                .lock()
+                .map_err(|_| PlayerError::Unavailable)?;
+            if let Some(subject) = frame.members.get(&uuid).filter(|p| {
+                p.id == id && p.dimension == owner.dimension && p.spawn_revision == owner.revision
+            }) {
+                owner
+                    .viewers
+                    .extend(frame.members.iter().filter_map(|(&key, p)| {
+                        (key != uuid && self.sees(p, subject)).then_some((
+                            key,
+                            p.id,
+                            p.spawn_revision,
+                        ))
+                    }));
+            }
+        }
+        Ok(Some(owner))
     }
 
     pub fn query_snapshot(&self, uuid: Uuid) -> Result<Option<PlayerSnapshot>, PlayerError> {
@@ -1342,7 +1642,8 @@ impl Players {
     pub fn new(capacity: usize, radius: f64, player_type: i32, ids: Arc<EntityIds>) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(BTreeMap::new()),
-            replicated: Mutex::new(BTreeMap::new()),
+            replicated: Mutex::new(tracking::Frame::default()),
+            rules:Default::default(),
             tracking_dirty: AtomicBool::new(false),
             capacity,
             radius,
@@ -1411,13 +1712,21 @@ impl Players {
                 health: 20.0,
                 hunger: Default::default(),
                 sprinting: false,
+                falling: false,
+                gliding: false,
                 use_flags: 0,
                 last_attack: None,
+                effects: Effects::default(),
+                last_swing: None,
                 armor: ArmorStats::default(),
                 armor_wear: 0,
+                guard: Default::default(),
                 air: MAX_AIR,
                 air_shown: MAX_AIR,
                 fire_ticks: 0,
+                frozen_ticks: 0,
+                frost_slowdown: 0,
+                freeze_phase: 0,
                 flags_shown: 0,
                 invulnerable_until: std::time::Instant::now(),
                 spawn_revision: 0,
@@ -1453,6 +1762,31 @@ impl Players {
             },
         )
     }
+    pub(crate) fn suggest_names(&self, prefix: &str, limit: usize) -> Vec<String> {
+        if prefix.len() > 16
+            || !prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Vec::new();
+        }
+        self.inner.lock().map_or_else(
+            |_| Vec::new(),
+            |inner| {
+                inner
+                    .values()
+                    .filter(|player| player.active)
+                    .map(|player| &player.identity.name)
+                    .filter(|name| {
+                        name.get(..prefix.len())
+                            .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+                    })
+                    .take(limit)
+                    .cloned()
+                    .collect()
+            },
+        )
+    }
     pub fn send_to(&self, uuid: Uuid, packet: Bytes) -> Result<bool, PlayerError> {
         let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         let Some(player) = inner.get(&uuid).filter(|player| player.active) else {
@@ -1476,6 +1810,38 @@ impl Players {
         }
         Ok(true)
     }
+    pub(crate) fn swing(
+        &self,
+        uuid: Uuid,
+        id: i32,
+        hand: zerqon_inventory::Hand,
+        missed: bool,
+    ) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let Some(actor) = inner.get_mut(&uuid).filter(|p| p.combat_pose(id).is_some()) else {
+            return Ok(());
+        };
+        let tick = self.ticks.load(Ordering::Relaxed);
+        if missed {
+            actor.last_attack = Some(tick);
+        }
+        if actor
+            .last_swing
+            .is_some_and(|last| tick.saturating_sub(last) < 3)
+        {
+            return Ok(());
+        }
+        actor.last_swing = Some(tick);
+        let (dimension, pos) = (actor.dimension, actor.position);
+        let packet = Bytes::from(entity_packets::swing_hand(id, hand));
+        for observer in inner.values().filter(|p| {
+            p.active && p.id != id && p.dimension == dimension && self.visible(p.position, pos)
+        }) {
+            enqueue(observer, vec![packet.clone()]);
+        }
+        Ok(())
+    }
+
     pub fn broadcast_in(&self, dimension: Dimension, packet: Bytes) -> Result<(), PlayerError> {
         let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         for player in inner
@@ -1514,6 +1880,8 @@ impl Players {
         let before_change = outbound.len();
         player.dimension = dimension;
         player.travel = None;
+        player.falling = false;
+        player.gliding = false;
         player.position = position;
         player.chunk_center = crate::world_view::center(position.xyz[0], position.xyz[2]);
         player.sleep = None;
@@ -1634,6 +2002,9 @@ impl PlayerHandle {
             .spawn_revision
             .checked_add(1)
             .ok_or(PlayerError::Capacity)?;
+        player.effects = Effects::default();
+        player.gliding = false;
+        player.guard=Default::default();
         player.health = 20.0;
         player.sleep = None;
         player.hunger = Default::default();
@@ -1642,7 +2013,11 @@ impl PlayerHandle {
         player.air = MAX_AIR;
         player.air_shown = MAX_AIR;
         player.fire_ticks = 0;
+        player.frozen_ticks = 0;
+        player.frost_slowdown = 0;
+        player.freeze_phase = 0;
         player.flags_shown = 0;
+        player.falling = false;
         player.position = position;
         player.chunk_center = crate::world_view::center(position.xyz[0], position.xyz[2]);
         player.invulnerable_until = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -1706,6 +2081,7 @@ impl PlayerHandle {
         let [x, _, z] = player.position.xyz;
         player.chunk_center = crate::world_view::center(x, z);
         player.active = true;
+        player.send_initial_effects();
         self.players.tracking_dirty.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -1770,6 +2146,12 @@ impl PlayerHandle {
             {
                 player.hunger.exhaust(if sprinting { 0.2 } else { 0.05 });
             }
+        }
+        if position.on_ground || position.xyz[1] != player.position.xyz[1] {
+            player.falling = !position.on_ground && position.xyz[1] < player.position.xyz[1];
+        }
+        if position.on_ground {
+            player.gliding = false;
         }
         player.position = position;
         self.players.tracking_dirty.store(true, Ordering::Relaxed);
@@ -1879,10 +2261,49 @@ fn spawn_packets(uuid: Uuid, player: &ReplicatedPlayer, kind: i32) -> PacketBatc
 #[cfg(test)]
 mod tests {
     mod chunk_updates;
+    mod melee;
     mod metadata;
 
     use super::*;
     use zerqon_protocol::codec::get_varint;
+
+    #[test]
+    fn fishing_owner_changes_on_round_trip_and_only_has_current_viewers() {
+        let players = Players::new(2, 128., 0, Arc::new(EntityIds::default()));
+        let (angler, incoming, _) = connect(&players, 9, "Angler");
+        let (observer, _other, _) = connect(&players, 10, "Bank");
+        angler.activate().unwrap();
+        observer.activate().unwrap();
+        let owner = || {
+            players
+                .fishing_view(angler.uuid, angler.id(), true)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(owner().viewers.len(), 1, "observer lacks the owner spawn");
+        players.tracking_tick().unwrap();
+        let cast = owner();
+        assert_eq!(cast.viewers.len(), 2);
+        for world in [Dimension::Nether, Dimension::Overworld] {
+            players
+                .change_dimension(
+                    angler.uuid,
+                    angler.id(),
+                    world,
+                    Position::default(),
+                    &incoming,
+                )
+                .unwrap();
+            let after = owner();
+            assert_ne!(after.revision, cast.revision, "old cast must stay invalid");
+            assert_eq!(after.viewers.len(), 1);
+            players.tracking_tick().unwrap();
+            assert_eq!(
+                owner().viewers.len(),
+                if world == Dimension::Overworld { 2 } else { 1 }
+            );
+        }
+    }
 
     #[test]
     fn dimension_transition_rejects_late_source_batches_but_retains_global_traffic() {
@@ -2510,7 +2931,11 @@ mod tests {
                         }
                         assert!(data.is_empty());
                     }
-                    35 => motion.push(get_varint(&mut data).unwrap()),
+                    54 => {
+                        motion.push(get_varint(&mut data).unwrap());
+                        // Grounded, 1 block east, no vertical or Z motion.
+                        assert_eq!(data, [1, 0x10, 0, 0, 0, 0, 0]);
+                    }
                     _ => panic!("unexpected tracking packet"),
                 }
             }
@@ -2533,7 +2958,12 @@ mod tests {
             })
             .unwrap();
         players.tracking_tick().unwrap();
-        assert_eq!(drain(&mut group[1].1)[0][0], 35);
+        let movement = drain(&mut group[1].1);
+        assert_eq!(movement.len(), 1);
+        assert_eq!(movement[0][0], 54);
+        let mut data = &movement[0][1..];
+        assert_eq!(get_varint(&mut data).unwrap(), ids[0]);
+        assert_eq!(data, [1, 0x68, 0, 0, 0, 0, 0]);
         assert!(group[20].1.is_empty());
     }
 
@@ -2652,7 +3082,7 @@ mod tests {
             }
         }
         times.sort_by(f64::total_cmp);
-        assert_eq!(players.replicated.lock().unwrap().len(), 64);
+        assert_eq!(players.replicated.lock().unwrap().members.len(), 64);
         assert_eq!(references, 64 * 63 * 2);
         assert_eq!(shared_payloads, 128);
         println!(
@@ -2913,6 +3343,7 @@ pub struct WorldPlayers {
 }
 
 impl WorldPlayers {
+    pub(crate) fn rules(&self)->&crate::runtime::rules::Rules{&self.players.rules}
     pub fn new(players: Arc<Players>, dimension: Dimension) -> Self {
         Self { players, dimension }
     }

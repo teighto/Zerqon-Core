@@ -53,6 +53,7 @@ pub fn sample(chunks: &Columns, blocks: &Catalog, xyz: [f64; 3], min_y: i32) -> 
                 };
                 match state.key() {
                     "minecraft:lava" => around.in_lava = true,
+                    "minecraft:powder_snow" => around.in_powder_snow = true,
                     "minecraft:fire" => around.fire = around.fire.max(1),
                     "minecraft:soul_fire" => around.fire = 2,
                     "minecraft:cactus" => around.cactus = true,
@@ -72,6 +73,7 @@ pub fn sample(chunks: &Columns, blocks: &Catalog, xyz: [f64; 3], min_y: i32) -> 
         !name.contains("glass")
             && !name.contains("leaves")
             && name != "minecraft:barrier"
+            && name != "minecraft:powder_snow"
             && state.collision().is_ok_and(|shapes| {
                 shapes
                     == [zerqon_blocks::Aabb {
@@ -80,7 +82,9 @@ pub fn sample(chunks: &Columns, blocks: &Catalog, xyz: [f64; 3], min_y: i32) -> 
                     }]
             })
     });
-    around.hot_floor = key(x, (xyz[1] - 0.2).floor() as i32, z)
-        .is_some_and(|state| state.key() == "minecraft:magma_block");
+    if let Some(floor) = key(x, (xyz[1] - 0.2).floor() as i32, z) {
+        around.hot_floor = floor.key() == "minecraft:magma_block";
+        around.frost_support = !floor.is_air();
+    }
     around
 }

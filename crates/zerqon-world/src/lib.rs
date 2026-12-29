@@ -11,7 +11,7 @@ mod storage;
 mod transaction;
 mod workers;
 
-pub use cache::{ChunkCache, NeighborhoodVersion};
+pub use cache::{ChunkCache, ChunkIndex, NeighborhoodVersion};
 pub use chunk::{Chunk, FlatPalette, MIN_Y, SECTION_COUNT, WORLD_HEIGHT};
 pub use dimensions::{
     Dimension, END_SPAWN, EndGenerator, EndPalette, NETHER_CEILING, NETHER_LAVA_LEVEL,
@@ -19,14 +19,14 @@ pub use dimensions::{
 };
 pub use file_lock::ExclusiveFileLock;
 pub use metadata::{GenerationPolicy, SpawnPoint, WorldMetadata};
-pub use normal::{NORMAL_SEA_LEVEL, NormalGenerator, NormalPalette};
+pub use normal::{NORMAL_SEA_LEVEL, NormalGenerator, NormalPalette, NormalVersion};
 pub use section::{SECTION_VOLUME, Section};
 pub use storage::WorldStore;
 pub use transaction::{
     ChunkKey, ChunkSnapshot, ChunkWrite, CommitError, CommitReceipt, CommittedChunk, CommittedDrop,
     CommittedPlayer, DomainReceipt, DomainSnapshot, DropData, DropKey, DropSnapshot, DropWrite,
     MAX_DOMAIN_READS, MAX_DOMAIN_WRITES, MAX_PLAYER_RECORD_BYTES, NORMAL_GENERATION_GUARD,
-    PlayerKey, PlayerSnapshot, PlayerWrite,
+    NORMAL_GENERATION_GUARD_V2, PlayerKey, PlayerSnapshot, PlayerWrite,
 };
 pub use workers::{ChunkTicket, ChunkWorkers};
 

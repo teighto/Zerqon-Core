@@ -249,10 +249,10 @@ pub fn sleep_pose(id: i32, bed: Option<[i32; 3]>) -> Vec<u8> {
     put_varint(id, &mut out);
     out.extend_from_slice(&[
         6,
-        21,
+        20,
         if bed.is_some() { 2 } else { 0 },
         14,
-        15,
+        11,
         u8::from(bed.is_some()),
     ]);
     if let Some([x, y, z]) = bed {
@@ -315,7 +315,7 @@ pub fn install(registries: Registries) {
     let _ = REGISTRIES.set(registries);
 }
 
-fn registries() -> Option<&'static Registries> {
+pub(crate) fn registries() -> Option<&'static Registries> {
     REGISTRIES.get()
 }
 
@@ -372,6 +372,28 @@ pub fn creeper_swell(id: i32, active: bool) -> Vec<u8> {
     packet
 }
 
+pub fn creeper_ignited(id: i32, active: bool) -> Vec<u8> {
+    let mut packet = vec![101];
+    put_varint(id, &mut packet);
+    packet.extend_from_slice(&[18, 8, u8::from(active), 255]);
+    packet
+}
+
+pub fn sulfur_cube(id: i32, baby: bool, from_bucket: bool) -> Vec<u8> {
+    let mut packet = vec![101];
+    put_varint(id, &mut packet);
+    packet.extend_from_slice(&[
+        18,
+        1,
+        if baby { 1 } else { 2 },
+        20,
+        8,
+        u8::from(from_bucket),
+        255,
+    ]);
+    packet
+}
+
 pub fn mob_flags(id: i32, aggressive: bool) -> Vec<u8> {
     let mut packet = vec![101];
     put_varint(id, &mut packet);
@@ -387,9 +409,14 @@ pub fn enderman_creepy(id: i32, active: bool) -> Vec<u8> {
 }
 
 pub fn swing(id: i32) -> Vec<u8> {
-    let mut packet = vec![2];
+    swing_hand(id, zerqon_inventory::Hand::Main)
+}
+
+pub fn swing_hand(id: i32, hand: zerqon_inventory::Hand) -> Vec<u8> {
+    // SwingAnimation.DEFAULT in Java 26.3 is WHACK for six ticks.
+    let mut packet = vec![123];
     put_varint(id, &mut packet);
-    packet.push(0);
+    packet.extend_from_slice(&[u8::from(hand == zerqon_inventory::Hand::Off), 1, 6]);
     packet
 }
 

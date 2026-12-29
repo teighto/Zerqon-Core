@@ -56,6 +56,8 @@ def summarize(directory):
         movement_packets=sum(moves),
         keepalive_replies=sum(c["keepalives_answered"] for c in clients),
         received_position_sync=sum(c["packets_received"].get("play:35", 0) for c in clients),
+        received_relative_movement=sum(c["packets_received"].get(f"play:{kind}", 0)
+                                       for c in clients for kind in (54, 55, 57)),
         received_head_rotation=sum(c["packets_received"].get("play:85", 0) for c in clients),
         min_moves_per_session=min(moves), max_moves_per_session=max(moves),
         min_max_excursion_blocks=min(c["max_excursion_blocks"] for c in clients),

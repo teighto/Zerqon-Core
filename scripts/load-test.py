@@ -17,6 +17,8 @@ It validates the full view of each player and the union of those views in
 the server cache before moving groups of 20 on separate radial paths.
 Set --view-distance to the server radius (1..8). With --require-mobs at least
 one client must see a supported mob both before and after the warmup.
+Spread records the primary world clock, up to two independent worker clocks,
+and per-worker process CPU during movement, excluding login and teardown.
 Example: python3 scripts/load-test.py --port 25570 --clients 16 --duration 60
 Tests: python3 -m unittest discover -s scripts -p test_load_test.py
 """
@@ -676,7 +678,7 @@ class Client:
                 self.metrics.sample('block_ack_round_trip', latency)
                 pending['future'].set_result({'ok': pending['seen'] and pending['rejection'] is None,
                                               'reason': pending['rejection'] or 'expected block update absent before acknowledgement'})
-        elif kind == 115 and self.index == 0 and self.args.scenario == 'spread':
+        elif kind == 115 and self.args.scenario == 'spread' and self.index == self.shared.get('clock_index', 0):
             self.observe_game_clock(body)
         elif kind == 124:
             text = text_component(body)
@@ -718,7 +720,7 @@ class Client:
         # A dense movement tick may carry thousands of tiny frames. Read one
         # bounded batch at a time and retain only an unfinished frame across reads.
         data = bytearray()
-        count_only = {35: 'play:35', 85: 'play:85', 101: 'play:101', 104: 'play:104'}
+        count_only = {kind: f'play:{kind}' for kind in (35, 54, 55, 57, 85, 101, 104)}
         while chunk := await self.reader.read(65536):
             self.metrics.wire_rx += len(chunk)
             data.extend(chunk)
@@ -846,6 +848,10 @@ class Client:
                 now = time.monotonic()
                 elapsed = now - started
                 if elapsed >= duration:
+                    # The first client to reach the common deadline marks the
+                    # end of this worker's CPU window before connection cleanup.
+                    if self.args.scenario == 'spread' and 'worker_end' not in self.shared:
+                        self.shared['worker_end'] = now, time.process_time()
                     break
                 mode = self.args.scenario
                 phase = ('idle' if elapsed < duration / 3 else 'move' if elapsed < 2 * duration / 3 else 'edit') if mode == 'mixed' else mode
@@ -1103,6 +1109,9 @@ async def run_group(args, indices, barrier=None, cancel=None, mob_counts=None):
     status = {}
     watcher = None
     if args.scenario == 'spread':
+        # run_crowd assigns worker i every Nth client, starting with i.
+        worker = clients[0].index
+        shared['clock_index'] = worker if worker < 3 else None
         watcher = asyncio.create_task(watch_spread(asyncio.current_task(), clients, shared, cancel, status))
     try:
         await asyncio.gather(*(client.join() for client in clients))
@@ -1111,6 +1120,8 @@ async def run_group(args, indices, barrier=None, cancel=None, mob_counts=None):
         elif barrier is not None:
             await asyncio.to_thread(barrier.wait)
         shared['started'] = time.monotonic()
+        if args.scenario == 'spread':
+            cpu_start = time.process_time()
         await asyncio.gather(*(client.workload(shared['started']) for client in clients))
     except (asyncio.CancelledError, threading.BrokenBarrierError, ValueError, OSError) as error:
         if args.scenario != 'spread' and not isinstance(error, asyncio.CancelledError):
@@ -1126,9 +1137,19 @@ async def run_group(args, indices, barrier=None, cancel=None, mob_counts=None):
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
         await asyncio.gather(*(client.close() for client in clients))
-        if args.scenario == 'spread' and clients and clients[0].index == 0:
-            status['game_clock'] = clients[0].game_clock_report()
-            status['clock_trace'] = clients[0].clock_trace
+        if args.scenario == 'spread':
+            if 'worker_end' in shared:
+                end, cpu_end = shared['worker_end']
+                seconds = end - shared['started']
+                cpu = cpu_end - cpu_start
+                status['worker_cpu'] = {
+                    'worker': worker, 'clients': len(clients),
+                    'cpu_seconds': round(cpu, 6), 'wall_seconds': round(seconds, 6),
+                    'cpu_pct_one_core': round(100 * cpu / seconds, 3),
+                }
+            if shared['clock_index'] is not None:
+                status['game_clock'] = clients[0].game_clock_report()
+                status['clock_trace'] = clients[0].clock_trace
         results = [client.report() for client in clients]
         incomplete = [c.name for c in clients if c.joined and (
             (c.index == 0 and not c.tps)
@@ -1185,6 +1206,12 @@ def save_report(args, groups, started):
             'movement_start_utc': status.get('movement_start_utc'),
             'game_clock': status.get('game_clock'),
             'clock_trace': status.get('clock_trace', []),
+            'worker_clocks': [
+                {'worker': i, 'movement_start_utc': group[4].get('movement_start_utc'),
+                 'game_clock': group[4].get('game_clock'), 'clock_trace': group[4].get('clock_trace', [])}
+                for i, group in enumerate(groups[1:3], 1)
+            ],
+            'worker_cpu': [group[4]['worker_cpu'] for group in groups if 'worker_cpu' in group[4]],
             'warmup_seconds': args.warmup_seconds,
             'unexpected_chunk_packets': sum(c['unexpected_chunk_packets'] for c in results),
             'movement_packets': sum(c['movement_packets'] for c in results),

@@ -74,11 +74,12 @@ impl State {
     }
 
     fn refresh_commands(&self, uuid: Uuid) {
-        let names = self.command_names(self.player_level(uuid));
+        let level = self.player_level(uuid);
+        let names = self.command_names(level);
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let _ = self
             .players
-            .send_to(uuid, packets::command_tree(&names).into());
+            .send_to(uuid, packets::command_tree(&names, level).into());
     }
 
     fn broadcast_chat(&self, line: &str) -> Result<()> {
@@ -364,6 +365,7 @@ impl State {
 
     pub(super) async fn operator_command(
         &self,
+        source: CommandSource<'_>,
         args: &[String],
         grant: bool,
     ) -> Result<Vec<String>> {
@@ -404,6 +406,21 @@ impl State {
         };
         self.refresh_commands(uuid);
         tracing::info!(operator = %name, granted = grant, changed, "Operator list updated");
+        if changed {
+            self.notify_operators(
+                source,
+                if grant {
+                    "commands.op.success"
+                } else {
+                    "commands.deop.success"
+                },
+                &[&name],
+                None,
+            )?;
+            if matches!(source, CommandSource::Player { .. }) {
+                return Ok(vec![]);
+            }
+        }
         Ok(vec![match (grant, changed) {
             (true, true) => format!("Made {name} a server operator"),
             (true, false) => format!("{name} is already an operator"),
@@ -531,6 +548,14 @@ impl State {
     pub(super) async fn save_command(&self) -> Result<Vec<String>> {
         if let Some(inventories) = &self.inventories {
             inventories.checkpoint_all().await?;
+        }
+        for world in self
+            .world
+            .iter()
+            .chain(self.realms.iter().map(|realm| &realm.world))
+        {
+            world.save_fluid_ticks().await?;
+            world.save_redstone_ticks().await?;
         }
         if let Some(world) = &self.world {
             world.check_available()?;

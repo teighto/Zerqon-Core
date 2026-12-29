@@ -100,13 +100,16 @@ async fn java_veto_leaves_both_inputs_and_levels_untouched() {
             .unwrap()
             .contains("Anvil cost: 42 levels")
     );
-    let before = client.snapshot.slots.clone();
+    let before = client.snapshot.clone();
     let mut click = crafting_click_body(2, 0, 1, client.snapshot.state, false);
     click[0] = client.container as u8;
     client.send(18, &click).await;
-    client.chat_containing("Anvil transaction cancelled").await;
-    client.ordered_snapshot().await;
-    assert_eq!(client.snapshot.slots, before);
+    let corrected = timeout(Duration::from_secs(8), client.sync())
+        .await
+        .expect("missing inventory correction after anvil veto");
+    assert_same_inventory(&corrected, &before);
+    assert_eq!(client.menu_data.get(&0), Some(&39));
+    assert_same_inventory(&client.ordered_snapshot().await, &before);
     assert_eq!(client.experience, 5345);
     client.close_menu().await;
     assert_eq!(client.snapshot.slots.iter().flatten().count(), 2);

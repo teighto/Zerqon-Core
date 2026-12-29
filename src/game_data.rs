@@ -94,7 +94,7 @@ pub struct GameData {
     menu_types: BTreeMap<String, i32>,
     block_types: BTreeMap<String, i32>,
     block_entity_states: BTreeMap<u32, i32>,
-    container_types: [Option<i32>; 6],
+    container_types: [Option<i32>; 8],
 }
 
 impl GameData {
@@ -107,6 +107,8 @@ impl GameData {
             "minecraft:furnace",
             "minecraft:blast_furnace",
             "minecraft:smoker",
+            "minecraft:brewing_stand",
+            "minecraft:hopper",
         ]
         .into_iter()
         .zip(self.container_types)
@@ -192,6 +194,8 @@ impl GameData {
             "minecraft:furnace",
             "minecraft:blast_furnace",
             "minecraft:smoker",
+            "minecraft:brewing_stand",
+            "minecraft:hopper",
         ]
         .map(|key| block_entities.get(key).copied());
         let block_entity_states = blocks

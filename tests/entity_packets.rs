@@ -62,7 +62,7 @@ fn living_entity_feedback_matches_original_26_3_wire_fields() {
     );
     assert_eq!(
         entity_packets::sleep_pose(300, None),
-        [101, 172, 2, 6, 21, 0, 14, 15, 0, 255]
+        [101, 172, 2, 6, 20, 0, 14, 11, 0, 255]
     );
     assert_eq!(
         entity_packets::no_gravity(300, false),
@@ -407,7 +407,19 @@ fn mob_feedback_packets_follow_the_original_layouts() {
         [101, 7, 16, 1, 0xff, 0xff, 0xff, 0xff, 0x0f, 255]
     );
     assert_eq!(entity_packets::mob_flags(7, true), [101, 7, 15, 0, 4, 255]);
-    assert_eq!(entity_packets::swing(7), [2, 7, 0]);
+    assert_eq!(
+        entity_packets::creeper_ignited(7, true),
+        [101, 7, 18, 8, 1, 255]
+    );
+    assert_eq!(
+        entity_packets::sulfur_cube(7, false, true),
+        [101, 7, 18, 1, 2, 20, 8, 1, 255]
+    );
+    assert_eq!(entity_packets::swing(7), [123, 7, 0, 1, 6]);
+    assert_eq!(
+        entity_packets::swing_hand(7, zerqon_inventory::Hand::Off),
+        [123, 7, 1, 1, 6]
+    );
     assert_eq!(entity_packets::arrow_in_ground(7), [101, 7, 10, 8, 1, 255]);
     assert_eq!(
         entity_packets::enderman_creepy(7, true),

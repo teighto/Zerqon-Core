@@ -1,31 +1,52 @@
-# Block data export
+<a id="block-data-export"></a>
 
-`generate.py` runs `BlockDataExporter.java` against the original Minecraft 26.3 server and creates the compact data used by `zerqon-blocks`. The exporter is a development tool. The Rust runtime reads its embedded asset directly.
+# Экспорт данных блоков
 
-Requirements: Python 3 and a Java 25 JDK. Prepare the existing `.cache/vanilla/26.3` data first with the repository's data preparation command. Then run from the repository root:
+`generate.py` запускает `BlockDataExporter.java` с оригинальным сервером Minecraft 26.3 и готовит компактный каталог для `zerqon-blocks`. При работе сервера Rust читает встроенные данные напрямую.
+
+## Проверка и обновление
+
+Нужны Python 3 и JDK 25. В корне репозитория запусти `python scripts/prepare-data.py`, чтобы подготовить `.cache/vanilla/26.3`. Для других путей используй `--data PATH`, `--java PATH` и `--javac PATH`.
+
+Для проверки без перезаписи файлов выполни команды ниже.
 
 ```sh
 python tools/block-data/generate.py --check
 python tools/block-data/generate-light.py --check
+python tools/block-data/generate-fire.py --check
 ```
 
-To regenerate the asset and original stair fixtures:
+`--check` сравнивает заново полученные данные, контрольную сумму каталога и эталонные примеры ступеней с файлами репозитория. Чтобы обновить эти файлы, выполни команды без флага.
 
 ```sh
 python tools/block-data/generate.py
 python tools/block-data/generate-light.py
+python tools/block-data/generate-fire.py
 ```
 
-Use `--data PATH`, `--java PATH` and `--javac PATH` for other local locations. The exporter checks both official server JAR hashes before loading their classes. `--check` compares the regenerated facts, original stair fixtures and asset checksum without modifying repository outputs.
+## Что попадает в каталог
 
-The light exporter records emission and dampening in `light-26.3.bin`. It evaluates the public face-occlusion API for each pair of distinct light profiles. `light-faces-26.3.bin` contains a one-byte profile count, a profile ID per block state and a row-major matrix of blocked directions for each source and destination pair. Bits 0 through 5 mean west, east, north, south, down and up. Only numeric propagation rules are embedded. The geometry used for these queries stays in the Java process.
+Экспорт сохраняет ID реестров, допустимые значения свойств, области столкновения, соответствие предметов блокам и поддерживаемые варианты поведения. Для проверки снега экспортёр берёт тег `minecraft:snow` из проверенного JAR и вызывает `SnowyBlock.updateShape` для 180 вариантов соседства.
 
-The outputs contain factual registry IDs, property domains, collision boxes, item mappings and supported behavior categories. The exporter binds the original `minecraft:snow` tag directly from the verified JAR and evaluates 180 snowy-neighbor cases using its `SnowyBlock.updateShape` method. No Minecraft JAR or decompiled source is included in the repository. Dynamic collision shapes remain flagged and are not used as ordinary static geometry. Special item destruction methods remain unsupported even when their default TOOL component would otherwise permit mining.
+Для огня `FireFacts.java` проверяет, служит ли верхняя грань опорой и цепляется ли пламя за блок сбоку. В `fire-26.3.bin` на эти ответы отведено по два бита на каждое из 35 723 состояний.
 
-Pinned inputs:
+Динамические формы отмечены отдельно. Использовать их как обычные статические области нельзя. Особые методы разрушения блоков предметами пока не поддерживаются, даже если исходный компонент TOOL разрешает добычу.
 
-- Bundled server SHA-1: `33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c`
-- Nested server SHA-256: `a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6`
-- Minecraft 26.3, protocol 777; [official release](https://www.minecraft.net/en-us/article/minecraft-java-edition-26-3).
+## Освещение
 
-Source code in this directory belongs to Zerqon and uses the repository's GPL-3.0-only license. Obtain the official game files separately under their own terms.
+`light-26.3.bin` хранит излучение и ослабление света. Для каждой пары профилей экспортёр проверяет через открытый API игры, перекрывают ли смежные грани путь свету. Геометрия остаётся в процессе Java. В `light-faces-26.3.bin` записываются только числа в следующем порядке.
+
+1. Число профилей в одном байте.
+2. ID профиля для каждого состояния блока.
+3. Матрица закрытых направлений по строкам для каждой пары «источник — приёмник». Биты 0–5 соответствуют западу, востоку, северу, югу, низу и верху.
+
+## Версия и лицензия
+
+До загрузки классов экспортёр сверяет обе контрольные суммы [Minecraft 26.3](https://www.minecraft.net/en-us/article/minecraft-java-edition-26-3), протокол 777.
+
+| Файл | Контрольная сумма |
+| --- | --- |
+| Серверный дистрибутив, SHA-1 | `33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c` |
+| Вложенный серверный JAR, SHA-256 | `a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6` |
+
+Код в этом каталоге принадлежит Zerqon и распространяется по лицензии GPL-3.0-only. Репозиторий не содержит JAR Minecraft или декомпилированный код игры. Официальные файлы игры нужно получить отдельно на условиях правообладателя.

@@ -485,8 +485,40 @@ fn bossbar_update_uses_separate_title_and_health_operations() {
 }
 
 #[test]
-fn command_tree_has_executable_literals_and_greedy_arguments() {
-    let out = packets::command_tree(&["tps", "spark"]);
+fn completions_follow_the_allowlist_and_limit_online_matches() {
+    let names = ["help", "?", "msg", "time"].map(str::to_owned);
+    for (input, expected) in [
+        ("/?", &["?"][..]),
+        ("/? ti", &["time"][..]),
+        ("/help ?", &["?"][..]),
+        ("/help ga", &[][..]),
+        ("/time ", &["query"][..]),
+        ("/gamemode c", &[][..]),
+    ] {
+        let out = packets::commands::suggestions(31, input, &names, 0, |_, _| unreachable!());
+        let mut data = out.as_slice();
+        assert_eq!(get_varint(&mut data).unwrap(), 15);
+        assert_eq!(get_varint(&mut data).unwrap(), 31);
+        let start = get_varint(&mut data).unwrap();
+        let length = get_varint(&mut data).unwrap();
+        assert_eq!((start + length) as usize, input.len());
+        assert_eq!(get_varint(&mut data).unwrap() as usize, expected.len());
+        for value in expected {
+            assert_eq!(get_string(&mut data, 128).unwrap(), *value);
+            assert_eq!(take(&mut data, 1).unwrap(), [0]);
+        }
+        assert!(data.is_empty());
+    }
+    let out = packets::commands::suggestions(11, "/msg ", &names, 0, |prefix, limit| {
+        assert_eq!((prefix, limit), ("", 100));
+        (0..110).map(|id| format!("Player{id}")).collect()
+    });
+    assert_eq!(&out[..5], &[15, 11, 5, 0, 100]);
+}
+
+#[test]
+fn plugin_commands_have_executable_literals_and_greedy_arguments() {
+    let out = packets::command_tree(&["plugin_a", "plugin_b"], 0);
     let mut body = out.as_slice();
     assert_eq!(get_varint(&mut body).unwrap(), 16);
     assert_eq!(get_varint(&mut body).unwrap(), 5);
@@ -494,7 +526,7 @@ fn command_tree_has_executable_literals_and_greedy_arguments() {
     assert_eq!(get_varint(&mut body).unwrap(), 2);
     assert_eq!(get_varint(&mut body).unwrap(), 1);
     assert_eq!(get_varint(&mut body).unwrap(), 3);
-    for name in ["tps", "spark"] {
+    for name in ["plugin_a", "plugin_b"] {
         assert_eq!(take(&mut body, 1).unwrap(), &[5]);
         assert_eq!(get_varint(&mut body).unwrap(), 1);
         get_varint(&mut body).unwrap();
@@ -699,7 +731,32 @@ fn export_vanilla_decoder_fixtures() {
         ("event".into(), packets::game_event(13, 0.0)),
         (
             "commands".into(),
-            packets::command_tree(&["tps", "tpsbar", "spark"]),
+            packets::command_tree(
+                &[
+                    "tps",
+                    "tpsbar",
+                    "spark",
+                    "gamemode",
+                    "help",
+                    "tp",
+                    "give",
+                    "givebook",
+                    "time",
+                    "weather",
+                    "difficulty",
+                    "whitelist",
+                    "kill",
+                    "summon",
+                    "setblock",
+                    "fill",
+                    "xp",
+                    "op",
+                    "ban",
+                    "msg",
+                    "plugin_a",
+                ],
+                4,
+            ),
         ),
         (
             "player_info_add".into(),

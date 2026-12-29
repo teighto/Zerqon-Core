@@ -84,7 +84,7 @@ public final class PacketDecoder {
         return result.freeze();
     }
 
-    private static RegistryAccess registries(Path data) throws Exception {
+    static RegistryAccess registries(Path data) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         require(BlockState.CODEC.parse(JsonOps.INSTANCE,new JsonPrimitive("minecraft:grass_block")).getOrThrow() == Blocks.GRASS_BLOCK.defaultBlockState(), "Bare block names use default state");

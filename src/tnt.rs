@@ -44,9 +44,20 @@ impl IgnitionReservation {
             .prepared
             .take()
             .ok_or("TNT ignition was not prepared")?;
+        // Flint and steel and fire charges both prime the same fuse. Only
+        // the committed interaction plays the sound, never a later resync.
+        let sound = entity_packets::sound_entity(
+            "minecraft:entity.tnt.primed",
+            4, // BLOCKS
+            entity.id,
+            1.0,
+            1.0,
+            entity.uuid.as_u128() as i64,
+        )
+        .map(|packet| (entity.id, Bytes::from(packet)));
         self.live.active.insert(entity.id, entity);
         self.service.counters(&self.live);
-        self.service.synchronize(&mut self.live, false)
+        self.service.synchronize(&mut self.live, false, sound)
     }
 }
 
@@ -57,8 +68,25 @@ struct Primed {
     body: Body,
     fuse: u16,
     paused: bool,
+    motion_changed: bool,
 }
 impl Primed {
+    fn client_velocity(&self) -> [f64; 3] {
+        if self.paused || self.fuse == 0 {
+            [0.; 3]
+        } else {
+            self.body.velocity
+        }
+    }
+
+    fn metadata(&self) -> Bytes {
+        if self.paused || self.fuse == 0 {
+            tnt_packets::motion_metadata(self.id, self.fuse.max(20), true).into()
+        } else {
+            tnt_packets::metadata(self.id, self.fuse).into()
+        }
+    }
+
     fn position(&self) -> [f64; 3] {
         self.body.position
     }
@@ -174,7 +202,7 @@ impl TntService {
         live.active.clear();
         self.paused.store(0, Ordering::Relaxed);
         self.counters(&live);
-        self.synchronize(&mut live, false)?;
+        self.synchronize(&mut live, false, None)?;
         Ok(count)
     }
 
@@ -192,10 +220,13 @@ impl TntService {
         }
         let mut entity = self.primed(position.map(|value| value.floor() as i32), fuse)?;
         entity.body.position = position;
+        if fuse == 0 {
+            entity.body.velocity = [0.; 3];
+        }
         let id = entity.id;
         live.active.insert(id, entity);
         self.counters(&live);
-        self.synchronize(&mut live, false)?;
+        self.synchronize(&mut live, false, None)?;
         Ok(id)
     }
 
@@ -242,7 +273,7 @@ impl TntService {
             })
             .collect();
         self.players.dispatch_batches(batches)?;
-        self.synchronize(&mut live, tick.is_multiple_of(10))
+        self.synchronize(&mut live, tick.is_multiple_of(10), None)
     }
 
     fn primed(&self, block: [i32; 3], fuse: u16) -> Result<Primed> {
@@ -264,6 +295,7 @@ impl TntService {
             },
             fuse,
             paused: false,
+            motion_changed: false,
         })
     }
 
@@ -271,6 +303,7 @@ impl TntService {
         let keys: Vec<_> = live
             .active
             .values()
+            .filter(|entity| entity.fuse > 0)
             .flat_map(|entity| {
                 let swept = entity.body.swept();
                 let min = [
@@ -317,6 +350,7 @@ impl TntService {
         let bodies: Vec<_> = live
             .active
             .values()
+            .filter(|entity| entity.fuse > 0)
             .map(|entity| (entity.id, entity.body))
             .collect();
         let motions = self
@@ -344,11 +378,19 @@ impl TntService {
         for (id, motion) in motions {
             if let Some(entity) = live.active.get_mut(&id) {
                 if let Some(body) = motion {
+                    entity.motion_changed |= entity.paused
+                        || entity.fuse == 1
+                        || entity.body.on_ground != body.on_ground
+                        || entity.body.velocity.iter().any(|speed| speed.abs() > 0.5)
+                        || [0, 2].into_iter().any(|axis| {
+                            entity.body.velocity[axis] != 0.0 && body.velocity[axis] == 0.0
+                        });
                     entity.body = body;
                     entity.fuse = entity.fuse.saturating_sub(1);
                     entity.paused = false;
                 } else {
                     paused += 1;
+                    entity.motion_changed |= !entity.paused;
                     entity.paused = true;
                 }
             }
@@ -386,18 +428,32 @@ impl TntService {
                 if chain.len() == free {
                     continue;
                 }
-                let fuse = 10
-                    + ((position[0] as u32).wrapping_mul(31)
-                        ^ (position[1] as u32).wrapping_mul(17)
-                        ^ position[2] as u32)
-                        % 20;
-                chain.push(self.primed(position, fuse as u16)?);
+                let mut primed = self.primed(position, FUSE)?;
+                // Use different random bits from the launch angle, not a
+                // pattern fixed to the coordinates of the TNT blocks.
+                primed.fuse =
+                    FUSE / 8 + ((primed.uuid.as_u128() >> 96) % u128::from(FUSE / 4)) as u16;
+                chain.push(primed);
             }
             if let Some(edit) = edits.last_mut() {
                 edit.2 = self.data.flat.air;
             }
         }
-        let damage = self.damage.prepare(center).await?;
+        // Exposure must see the terrain before destruction. TNT blocks
+        // primed by this blast only participate in subsequent explosions.
+        let targets: Vec<_> = live
+            .active
+            .values()
+            .filter(|other| {
+                other.fuse > 0 && crate::blast_damage::within_blast(center, other.position())
+            })
+            .map(|other| other.id)
+            .collect();
+        let damage = if targets.is_empty() {
+            self.damage.prepare(center).await?
+        } else {
+            self.damage.prepare_with_tnt(center, true).await?
+        };
         let changed = if edits.is_empty() {
             0
         } else {
@@ -410,6 +466,15 @@ impl TntService {
             }
         };
         live.active.remove(&entity.id);
+        for id in targets {
+            if let Some(other) = live.active.get_mut(&id)
+                && let Some(impulse) = damage.tnt_impulse(other.position())
+                && impulse != [0.; 3]
+            {
+                other.body.push(impulse);
+                other.motion_changed = true;
+            }
+        }
         for primed in chain {
             live.active.insert(primed.id, primed);
         }
@@ -434,7 +499,12 @@ impl TntService {
         );
     }
 
-    fn synchronize(&self, live: &mut Live, refresh_fuses: bool) -> Result<()> {
+    fn synchronize(
+        &self,
+        live: &mut Live,
+        refresh_fuses: bool,
+        ignition: Option<(i32, Bytes)>,
+    ) -> Result<()> {
         let players = self.players.snapshots()?;
         let observers: BTreeSet<_> = players
             .iter()
@@ -465,14 +535,19 @@ impl TntService {
                             entity.uuid,
                             self.type_id,
                             entity.position(),
-                            entity.body.velocity,
+                            entity.client_velocity(),
                             0.0,
                             0.0,
                         )?
                         .into(),
                     );
-                    packets.push(tnt_packets::metadata(entity.id, entity.fuse.max(20)).into());
-                } else if refresh_fuses {
+                    packets.push(entity.metadata());
+                    if let Some((source, sound)) = &ignition
+                        && source == id
+                    {
+                        packets.push(sound.clone());
+                    }
+                } else if refresh_fuses || entity.motion_changed {
                     packets.push(
                         entity_packets::position_sync(
                             entity.id,
@@ -484,9 +559,9 @@ impl TntService {
                         .into(),
                     );
                     packets.push(
-                        entity_packets::entity_motion(entity.id, entity.body.velocity)?.into(),
+                        entity_packets::entity_motion(entity.id, entity.client_velocity())?.into(),
                     );
-                    packets.push(tnt_packets::metadata(entity.id, entity.fuse.max(20)).into());
+                    packets.push(entity.metadata());
                 }
             }
             *previous = current;
@@ -495,6 +570,9 @@ impl TntService {
             }
         }
         self.players.dispatch_batches(batches)?;
+        for entity in live.active.values_mut() {
+            entity.motion_changed = false;
+        }
         Ok(())
     }
 }

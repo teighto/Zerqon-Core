@@ -15,6 +15,20 @@ pub struct Body {
 }
 
 impl Body {
+    pub fn push(&mut self, impulse: [f64; 3]) {
+        for (speed, delta) in self.velocity.iter_mut().zip(impulse) {
+            *speed += delta;
+        }
+        // Bound chunk lookups even when thousands of simultaneous blasts stack.
+        let length = self.velocity.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if length > 32.0 {
+            self.velocity = self.velocity.map(|v| v * (32.0 / length));
+        }
+        if self.velocity[1] > 0.0 {
+            self.on_ground = false;
+        }
+    }
+
     pub fn bounds(self) -> Aabb {
         Aabb {
             min: [
@@ -39,8 +53,11 @@ impl Body {
     }
 
     pub fn swept(self) -> Aabb {
+        self.swept_by(self.requested())
+    }
+
+    fn swept_by(self, velocity: [f64; 3]) -> Aabb {
         let bounds = self.bounds();
-        let velocity = self.requested();
         Aabb {
             min: std::array::from_fn(|axis| bounds.min[axis] + velocity[axis].min(0.0)),
             max: std::array::from_fn(|axis| bounds.max[axis] + velocity[axis].max(0.0)),
@@ -63,8 +80,36 @@ pub struct Terrain {
 
 impl Terrain {
     pub fn step(&self, body: &mut Body, scratch: &mut Vec<Aabb>) -> Result<(), PhysicsError> {
+        let requested = body.requested();
+        let speed = requested.iter().map(|v| v.abs()).fold(0.0, f64::max);
+        if !speed.is_finite() || speed > 32.0 + GRAVITY {
+            return Err(PhysicsError::Limit);
+        }
+        if speed <= 0.5 {
+            self.collect(body.swept(), scratch)?;
+            return step(body, scratch);
+        }
+        // Check fast diagonal paths in short sweeps. Keep the original body
+        // on missing terrain and apply gravity, drag and friction once per tick.
+        let count = (speed * 2.0).ceil() as u32;
+        let mut next = *body;
+        next.on_ground = false;
+        next.velocity = requested;
+        for _ in 0..count {
+            let part = next.velocity.map(|v| v / f64::from(count));
+            self.collect(next.swept_by(part), scratch)?;
+            move_part(&mut next, part, scratch)?;
+            if next.velocity == [0.; 3] {
+                break;
+            }
+        }
+        finish(&mut next);
+        *body = next;
+        Ok(())
+    }
+
+    fn collect(&self, swept: Aabb, scratch: &mut Vec<Aabb>) -> Result<(), PhysicsError> {
         scratch.clear();
-        let swept = body.swept();
         let minimum = swept.min.map(|value| value.floor() as i32 - 1);
         let maximum = swept.max.map(|value| value.ceil() as i32 + 1);
         if !swept.valid()
@@ -109,32 +154,42 @@ impl Terrain {
                 }
             }
         }
-        step(body, scratch)
+        Ok(())
     }
 }
 
 pub fn step(body: &mut Body, colliders: &[Aabb]) -> Result<(), PhysicsError> {
     let requested = body.requested();
+    let mut next = *body;
+    next.on_ground = false;
+    next.velocity = requested;
+    move_part(&mut next, requested, colliders)?;
+    finish(&mut next);
+    *body = next;
+    Ok(())
+}
+
+fn move_part(body: &mut Body, requested: [f64; 3], colliders: &[Aabb]) -> Result<(), PhysicsError> {
     let displacement = clip_motion(body.bounds(), requested, colliders)?;
-    let mut velocity = requested;
     for axis in 0..3 {
         if displacement[axis] != requested[axis] {
-            velocity[axis] = 0.0;
+            body.velocity[axis] = 0.0;
         }
     }
-    let on_ground = requested[1] < 0.0 && displacement[1] != requested[1];
-    for value in &mut velocity {
+    body.on_ground |= requested[1] < 0.0 && displacement[1] != requested[1];
+    body.position = std::array::from_fn(|axis| body.position[axis] + displacement[axis]);
+    Ok(())
+}
+
+fn finish(body: &mut Body) {
+    for value in &mut body.velocity {
         *value *= DRAG;
     }
-    if on_ground {
-        velocity[0] *= 0.7;
-        velocity[1] *= -0.5;
-        velocity[2] *= 0.7;
+    if body.on_ground {
+        body.velocity[0] *= 0.7;
+        body.velocity[1] *= -0.5;
+        body.velocity[2] *= 0.7;
     }
-    body.position = std::array::from_fn(|axis| body.position[axis] + displacement[axis]);
-    body.velocity = velocity;
-    body.on_ground = on_ground;
-    Ok(())
 }
 
 #[cfg(test)]

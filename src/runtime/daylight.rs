@@ -257,8 +257,11 @@ impl Daylight {
 }
 
 impl World {
-    pub(crate) fn dark_outside(&self) -> Result<bool> {
-        Ok(self.day()?.dark())
+    pub(crate) fn mob_daylight(&self) -> Result<(bool, bool)> {
+        let day = self.day()?;
+        // A storm permits sleeping, but does not turn daytime into night.
+        let night = (13_000..23_000).contains(&(day.clock.solar % DAY));
+        Ok((night, !day.dark()))
     }
     pub(crate) fn rain_at(&self, x: i32, z: i32) -> Result<bool> {
         Ok(self.dimension == zerqon_world::Dimension::Overworld
@@ -285,11 +288,16 @@ impl World {
     }
     pub(crate) fn time_packet(&self) -> Result<Vec<u8>> {
         let clock = self.day()?.clock;
-        Ok(crate::packets::world_time(
+        let mut packet=crate::packets::world_time(
             clock.game,
             clock.solar,
             self.data.overworld_clock,
-        ))
+        );
+        if self.data.overworld_clock.is_some() && !self.players.rules().enabled(super::rules::Rule::Time){
+            let speed=packet.len()-4;
+            packet[speed..].copy_from_slice(&0f32.to_be_bytes());
+        }
+        Ok(packet)
     }
     pub(crate) async fn save_clock(self: &Arc<Self>) -> Result<()> {
         let world = self.clone();
@@ -592,7 +600,7 @@ pub(crate) async fn tick(state: &State, tick: u64) -> Result<()> {
     let sleepers = {
         let mut day = world.day()?;
         let previous = day.clock.weather;
-        day.clock.weather.tick();
+        if state.players.rules.enabled(super::rules::Rule::Weather){day.clock.weather.tick();}
         let weather = day.clock.weather;
         if previous.raining != weather.raining {
             world.players.broadcast(
@@ -610,7 +618,7 @@ pub(crate) async fn tick(state: &State, tick: u64) -> Result<()> {
             }
         }
         day.clock.game = day.clock.game.saturating_add(1).min(MAX_TIME);
-        day.clock.solar = day.clock.solar.saturating_add(1).min(MAX_TIME);
+        if state.players.rules.enabled(super::rules::Rule::Time){day.clock.solar = day.clock.solar.saturating_add(1).min(MAX_TIME);}
         if tick.is_multiple_of(5) {
             day.sleepers.clone()
         } else {
@@ -663,7 +671,8 @@ pub(crate) async fn tick(state: &State, tick: u64) -> Result<()> {
                 }
             }
             tracing::trace!(living, ready, "Sleep check");
-            if living > 0 && ready == living {
+            let needed=(living*state.players.rules.get(super::rules::Rule::Sleep)as usize).div_ceil(100).max(1);
+            if living > 0 && ready>=needed {
                 let mut day = world.day()?;
                 day.clock.solar = ((day.clock.solar / DAY + 1) * DAY).min(MAX_TIME);
                 if day.clock.weather.raining {

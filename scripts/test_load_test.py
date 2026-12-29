@@ -222,6 +222,18 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await leader.handle_play(115, bytes(7))
 
+    async def test_spread_uses_only_the_designated_second_worker_clock(self):
+        opts = load.parse_args(['--scenario', 'spread', '--duration', '10'])
+        shared = {'started': 100., 'clock_index': 2}
+        observer, other = (load.Client(opts, index, shared) for index in (2, 18))
+        with patch.object(load, 'time') as clock:
+            for elapsed, ticks in [(0.25, 100), (1.25, 120)]:
+                clock.monotonic.return_value = shared['started'] + elapsed
+                for client in (observer, other):
+                    await client.handle_play(115, struct.pack('>qB', ticks, 0))
+        self.assertEqual(observer.game_clock_report()['tps'], 20)
+        self.assertEqual(other.clock_trace, [])
+
     async def test_join_profiles_check_every_member_and_reject_truncation(self):
         opts = load.parse_args(['--scenario', 'spread', '--clients', '1'])
         shared = {'names': {'ZLoad263_00'}, 'foreign_player': False}
@@ -278,6 +290,7 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
                 load.run_group(args, range(10)), 2)
         self.assertTrue(interrupted)
         self.assertIn('MiB available', status['error'])
+        self.assertNotIn('worker_cpu', status)
         self.assertTrue(all(c['connection_closed'] and not c['movement_packets'] for c in results))
 
     async def test_spread_checks_cache_and_all_workers_before_movement(self):
@@ -341,6 +354,8 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
                         if index == 0:
                             game_ticks += 20
                             send(115, struct.pack('>qB', game_ticks, 0))
+                        if index == 1:
+                            send(115, struct.pack('>qB', 10000 + game_ticks, 0))
                         self.assertEqual(len(joined), 33)
                         self.assertGreaterEqual(len(commands), 4)
                         px, py, pz = struct.unpack('>ddd', packet[1:25])
@@ -389,6 +404,20 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(clock['first_game_tick'], 20)
                 self.assertEqual(clock['tick_delta'], 20 * (clock['samples'] - 1))
                 self.assertAlmostEqual(clock['tps'], clock['tick_delta'] / clock['elapsed_seconds'])
+                secondary = report['spread']['worker_clocks']
+                self.assertEqual(len(secondary), report['client_processes'] - 1)
+                for extra in secondary:
+                    self.assertEqual(extra['worker'], 1)
+                    self.assertGreaterEqual(extra['game_clock']['first_game_tick'], 10000)
+                    self.assertEqual(len(extra['clock_trace']), extra['game_clock']['samples'])
+                cpu = report['spread']['worker_cpu']
+                self.assertEqual([entry['worker'] for entry in cpu], list(range(report['client_processes'])))
+                self.assertEqual(sum(entry['clients'] for entry in cpu), 33)
+                for entry in cpu:
+                    self.assertGreaterEqual(entry['cpu_seconds'], 0)
+                    self.assertGreaterEqual(entry['wall_seconds'], 1)
+                    self.assertAlmostEqual(entry['cpu_pct_one_core'],
+                                           100 * entry['cpu_seconds'] / entry['wall_seconds'], places=2)
                 required = 18 if radius == 1 else 357
                 self.assertEqual(report['spread']['cache_before_movement'], required)
                 self.assertFalse(report['spread']['unexpected_chunk_packets'])

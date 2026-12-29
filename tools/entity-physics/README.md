@@ -1,14 +1,24 @@
-# Original collision checks
+<a id="original-collision-checks"></a>
 
-The oracle invokes the original Minecraft 26.3 `Entity.collide` method. It does not reimplement the step-selection algorithm in Java. `FixtureLevel` supplies fixed block shapes and an empty entity-collision list; unrelated world operations throw if called. A probe entity uses the original pig, cow or zombie dimensions and their original step-height attributes. The fixture seeds its previous on-ground state directly, without running a world tick.
+# Проверка столкновений с блоками
+
+Тест сравнивает движение мобов в Rust с результатом оригинального `Entity.collide` из Minecraft 26.3. Решение о подъёме на ступеньку принимает сама игра.
+
+Нужны подготовленные данные 26.3 и JDK 25. При необходимости укажи пути через `--java`, `--javac` и `--data`. Перед запуском скрипт сверяет SHA-256 сервера.
 
 ```sh
 python scripts/test-entity-physics.py
 cargo test -p zerqon-entities --test collision --locked
 ```
 
-The script requires prepared 26.3 data and a Java 25 JDK. `--java`, `--javac` and `--data` select their locations. It verifies the pinned server SHA-256 before running. Use `--write` only to regenerate the checked-in fixtures deliberately.
+Используй `--write`, только если нужно обновить эталонные данные в репозитории.
 
-The 438 scenes cover bottom/top slabs, both stair treads, headroom, negative coordinates, falling, ledges, horizontal axis order, tiny displacements and seeded combinations of blocks. Each case records the original full collision result and the original static clipper result. Rust resolves the same block states through its embedded shape catalog and compares both results.
+## Что проверяется
 
-This checks terrain collision and step selection. Entity pushing, fluid travel, dynamic collision contexts, jumping AI and full living-entity travel behavior are outside these fixtures. The Java sources are test harnesses; no Minecraft JAR or decompiled source is distributed here.
+В `FixtureLevel` заданы формы блоков. Список столкновений с другими сущностями пуст, а обращение к остальным функциям мира вызывает ошибку. Тестовая сущность получает размеры и высоту шага настоящей свиньи, коровы или зомби. Признак контакта с землёй на предыдущем тике задаётся напрямую, без запуска тика мира.
+
+В наборе 438 сцен. Они охватывают верхние и нижние плиты, обе ступени лестничного блока, высоту потолка, отрицательные координаты, падение, уступы, порядок движения по горизонтальным осям, малые смещения и сочетания блоков с фиксированным seed.
+
+Для каждой сцены сохранены два результата оригинальной игры. Первый учитывает движение целиком, второй — только ограничение движения статическими формами. Rust находит те же состояния блоков во встроенном каталоге и сверяет оба результата.
+
+Тест не охватывает толчки между сущностями, движение в жидкости, динамические условия столкновений, решения ИИ о прыжке и все особенности движения живых существ. Java-код здесь только запускает проверки. JAR Minecraft и декомпилированного кода игры в каталоге нет.

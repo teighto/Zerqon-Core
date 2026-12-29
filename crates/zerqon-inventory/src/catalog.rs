@@ -126,6 +126,8 @@ pub struct ComponentDef {
 #[derive(Debug, Clone)]
 pub struct ItemCatalog {
     pub(crate) enchantments: crate::enchantments::EnchantmentRegistry,
+    pub(crate) decorations: crate::variants::Decorations,
+    pub(crate) potion_names: HashMap<String,u8>,
     items: HashMap<ItemId, ItemDef>,
     item_names: HashMap<String, ItemId>,
     components: HashMap<ComponentId, ComponentDef>,
@@ -155,6 +157,8 @@ impl ItemCatalog {
         }
         #[derive(Deserialize)]
         struct Registries {
+            #[serde(rename = "minecraft:potion", default)]
+            potions: Option<Registry>,
             #[serde(rename = "minecraft:item")]
             items: Registry,
             #[serde(rename = "minecraft:data_component_type")]
@@ -240,7 +244,9 @@ impl ItemCatalog {
                         .clone(),
                 ));
             }
-            if let Some((food, remainder)) = crate::food::from_components(&defaults.components)? {
+            if let Some((food, remainder)) =
+                crate::food::from_components(&key, &defaults.components)?
+            {
                 foods.push((id, food, remainder));
             }
             if defaults.components.contains_key("minecraft:cooking_fuel") {
@@ -273,7 +279,11 @@ impl ItemCatalog {
                 defaults
                     .components
                     .into_iter()
-                    .filter(|(key, _)| supported_component(key))
+                    // Workstations read these vanilla properties. They remain
+                    // read-only and cannot be patched by a creative packet.
+                    .filter(|(key, _)| supported_component(key) || matches!(key.as_str(),
+                        "minecraft:enchantable" | "minecraft:provides_banner_patterns"
+                        | "minecraft:provides_trim_material"))
                     .collect::<BTreeMap<_, _>>(),
             );
             items.push(ItemDef {
@@ -293,6 +303,21 @@ impl ItemCatalog {
             })
             .collect();
         let mut catalog = Self::from_definitions(items, components)?;
+        if let Some(potions)=registries.potions {
+            let mut seen=HashSet::new();
+            for (name,entry) in potions.entries{
+                if entry.protocol_id>=46 || !seen.insert(entry.protocol_id) || !valid_identifier(&name){
+                    return Err(ItemError::Invalid("invalid potion registry"));
+                }
+                catalog.potion_names.insert(name,entry.protocol_id as u8);
+            }
+        }
+        if catalog.component_id("minecraft:painting/variant").is_some()
+            || catalog.component_id("minecraft:banner_patterns").is_some()
+            || catalog.component_id("minecraft:trim").is_some()
+        {
+            catalog.decorations = crate::variants::Decorations::load(directory)?;
+        }
         if catalog.component_id("minecraft:enchantments").is_some() || !repairs.is_empty() {
             catalog.enchantments =
                 crate::enchantments::EnchantmentRegistry::load(directory, &catalog, repairs)?;
@@ -338,6 +363,8 @@ impl ItemCatalog {
         }
         let mut result = Self {
             enchantments: Default::default(),
+            decorations: Default::default(),
+            potion_names:Default::default(),
             items: HashMap::new(),
             item_names: HashMap::new(),
             components: HashMap::new(),
@@ -558,7 +585,7 @@ impl ItemCatalog {
                     "component type mismatch or add/remove overlap",
                 ));
             }
-            validate_value(value)?;
+            validate_value(self, value)?;
             if let ComponentValue::Enchantments(enchantments)
             | ComponentValue::StoredEnchantments(enchantments) = value
                 && enchantments
@@ -596,6 +623,17 @@ pub(crate) fn supported_component(key: &str) -> bool {
             | "minecraft:enchantments"
             | "minecraft:stored_enchantments"
             | "minecraft:custom_data"
+            | "minecraft:bucket_entity_data"
+            | "minecraft:potion_contents"
+            | "minecraft:charged_projectiles"
+            | "minecraft:fireworks"
+            | "minecraft:firework_explosion"
+            | "minecraft:painting/variant"
+            | "minecraft:banner_patterns"
+            | "minecraft:trim"
+            | "minecraft:tooltip_display"
+            | "minecraft:ominous_bottle_amplifier"
+            | "minecraft:suspicious_stew_effects"
             | "minecraft:block_state"
     )
 }
@@ -616,7 +654,7 @@ pub(crate) fn valid_identifier(key: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
-fn validate_value(value: &ComponentValue) -> Result<(), ItemError> {
+fn validate_value(catalog: &ItemCatalog, value: &ComponentValue) -> Result<(), ItemError> {
     let valid = match value {
         ComponentValue::MaxStackSize(value) => (1..=99).contains(value),
         ComponentValue::MaxDamage(value) => (1..=i32::MAX as u32).contains(value),
@@ -627,11 +665,54 @@ fn validate_value(value: &ComponentValue) -> Result<(), ItemError> {
         ComponentValue::Lore(lines) => crate::wire::lore_fits(lines),
         ComponentValue::ItemModel(value) => valid_identifier(value),
         ComponentValue::Rarity(value) => *value <= 3,
+        ComponentValue::PotionContents(value) => value.valid(),
+        ComponentValue::ChargedProjectiles(arrows) => {
+            arrows.len() <= 3 && arrows.iter().all(|arrow| match arrow {
+                crate::ArrowAmmo::Tipped(potion) => potion.valid(),
+                crate::ArrowAmmo::Rocket(rocket) => rocket.valid(),
+                _ => true,
+            })
+        }
+        ComponentValue::Fireworks(value) => value.valid(),
+        ComponentValue::FireworkExplosion(value) => value.valid(),
+        ComponentValue::OminousBottleAmplifier(value) => *value <= 4,
+        ComponentValue::SuspiciousStewEffects(values) => {
+            values.len() <= crate::variants::MAX_EFFECTS
+                && values
+                    .iter()
+                    .all(|effect| effect.id < 40 && effect.duration >= 0)
+        }
+        ComponentValue::PaintingVariant(value) => catalog.decorations.paintings.contains(value),
+        ComponentValue::Trim(trim) => {
+            catalog.decorations.trim_materials.contains(&trim.material)
+                && catalog.decorations.trim_patterns.contains(&trim.pattern)
+        }
+        ComponentValue::BannerPatterns(values) => {
+            values.len() <= crate::variants::MAX_LAYERS
+                && values.iter().all(|layer| {
+                    layer.color < 16 && catalog.decorations.banners.contains(&layer.pattern)
+                })
+        }
+        ComponentValue::TooltipDisplay(value) => {
+            let mut seen = HashSet::new();
+            value.hidden_components.len() <= crate::variants::MAX_HIDDEN
+                && value
+                    .hidden_components
+                    .iter()
+                    .all(|name| seen.insert(name) && catalog.component_id(name).is_some())
+        }
+        ComponentValue::TranslatedItemName(value) => {
+            !value.is_empty()
+                && value.len() <= 256
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.-/".contains(&c))
+        }
         ComponentValue::Unbreakable | ComponentValue::EnchantmentGlint(_) => true,
         ComponentValue::Enchantments(values) | ComponentValue::StoredEnchantments(values) => {
             values.len() <= crate::MAX_ENCHANTMENTS && values.values().all(|v| *v > 0)
         }
-        ComponentValue::CustomData(bytes) => {
+        ComponentValue::CustomData(bytes) | ComponentValue::BucketEntityData(bytes) => {
             crate::wire::validate_custom_data(bytes)?;
             true
         }

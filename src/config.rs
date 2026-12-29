@@ -739,38 +739,83 @@ pub fn migrate_world_layout(
     Ok(Some(target))
 }
 
-pub fn set_property(path: &Path, key: &str, value: &str) -> Result<(), ConfigError> {
-    let text = read_config(path)?;
-    let mut found = false;
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(|line| {
-            let matches = line
-                .split_once('=')
-                .is_some_and(|(name, _)| name.trim() == key && !line.trim_start().starts_with('#'));
-            if matches {
-                found = true;
-                format!("{key}={value}")
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect();
-    if !found {
-        lines.push(format!("{key}={value}"));
+fn property_snapshot(path: &Path) -> Result<String, ConfigError> {
+    let absolute = std::env::current_dir()?.join(path);
+    for ancestor in absolute.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor)?;
+        #[cfg(windows)]
+        let linked = {
+            use std::os::windows::fs::MetadataExt;
+            metadata.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let linked = metadata.file_type().is_symlink();
+        if linked {
+            return Err(ConfigError::Invalid(
+                "server.properties path contains a link or reparse point".into(),
+            ));
+        }
     }
-    let mut content = lines.join("\n");
-    content.push('\n');
+    read_config(path)
+}
+
+pub fn set_property(path: &Path, key: &str, value: &str) -> Result<(), ConfigError> {
+    let text = property_snapshot(path)?;
+    Properties::parse(&text)?;
+    // Replace just the value. Preserve comments, unknown keys, spaces,
+    // mixed line endings and the absence of a final newline in legacy files.
+    let mut content = String::with_capacity(text.len());
+    let mut found = false;
+    for line in text.split_inclusive('\n') {
+        if let Some((name, tail)) = line.split_once('=')
+            && name.trim() == key
+        {
+            let raw = tail.trim_end_matches(['\r', '\n']);
+            let start = raw.len() - raw.trim_start().len();
+            let end = raw.trim_end().len().max(start);
+            content.push_str(&line[..name.len() + 1 + start]);
+            content.push_str(value);
+            content.push_str(&tail[end..]);
+            found = true;
+        } else {
+            content.push_str(line);
+        }
+    }
+    if !found {
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        if !text.is_empty() && !text.ends_with('\n') {
+            content.push_str(newline);
+        }
+        content.push_str(key);
+        content.push('=');
+        content.push_str(value);
+        if text.is_empty() || text.ends_with('\n') {
+            content.push_str(newline);
+        }
+    }
     if content.len() > MAX_CONFIG_BYTES {
         return Err(ConfigError::Invalid(format!(
             "{} exceeds the 1 MiB configuration limit",
             path.display()
         )));
     }
+    Properties::parse(&content)?;
+    if text == content {
+        return Ok(());
+    }
     let parent = path.parent().unwrap_or(Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(content.as_bytes())?;
+    #[cfg(unix)]
+    temporary
+        .as_file()
+        .set_permissions(fs::metadata(path)?.permissions())?;
     temporary.as_file().sync_all()?;
+    if property_snapshot(path)? != text {
+        return Err(ConfigError::Invalid(
+            "server.properties changed during the update".into(),
+        ));
+    }
     temporary
         .persist(path)
         .map_err(|error| ConfigError::Io(error.error))?;
@@ -864,6 +909,46 @@ mod tests {
             fs::write(&config, text).unwrap();
             assert_eq!(Settings::load(&config).is_ok(), valid, "{text}");
         }
+    }
+
+    #[test]
+    fn property_updates_keep_legacy_layout_and_the_other_admin_setting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("server.properties");
+        let old = "# gamemode=creative\r\nmotd=X=Y\r\n! ignored=true\n  white-list = false  \r\ncustom-key=ok";
+        fs::write(&path, old).unwrap();
+        set_property(&path, "gamemode", "survival").unwrap();
+        set_property(&path, "white-list", "true").unwrap();
+        let expected = format!(
+            "{}\r\ngamemode=survival",
+            old.replace("= false  ", "= true  ")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        let parsed = Properties::load(&path).unwrap();
+        assert!(parsed.white_list);
+        assert_eq!(parsed.game_mode, crate::game_mode::GameMode::Survival);
+        assert_eq!(parsed.motd, "X=Y");
+        assert!(set_property(&path, "gamemode", "bogus").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_writes_refuse_linked_property_files_and_parent_directories() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let actual = root.path().join("original");
+        fs::create_dir(&actual).unwrap();
+        let original = actual.join("server.properties");
+        fs::write(&original, "gamemode=survival\n").unwrap();
+        let file_link = root.path().join("server.properties");
+        symlink(&original, &file_link).unwrap();
+        let dir_link = root.path().join("linked");
+        symlink(&actual, &dir_link).unwrap();
+        assert!(set_property(&file_link, "gamemode", "creative").is_err());
+        assert!(set_property(&dir_link.join("server.properties"), "white-list", "true").is_err());
+        assert_eq!(fs::read_to_string(original).unwrap(), "gamemode=survival\n");
+        assert!(file_link.is_symlink());
     }
 
     #[test]

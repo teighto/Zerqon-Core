@@ -4,6 +4,9 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+mod stonecutter;
+mod workstation;
+
 pub const MENU_SLOT_COUNT: usize = 46;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +81,10 @@ struct DragState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotAccess {
+    Brewing,
+    Workstation(crate::Workstation),
     Anvil,
+    Stonecutter,
     Generic,
     PersonalCrafting,
     Container { top: usize, crafting: bool },
@@ -94,18 +100,26 @@ impl SlotAccess {
     }
     fn result(self, index: usize) -> bool {
         (index == 0 && self.crafting())
+            || matches!(self, Self::Workstation(kind) if kind.has_result() && index == kind.inputs())
+            || (self == Self::Stonecutter && index == 1)
             || (matches!(self, Self::Cooking | Self::Anvil) && index == 2)
     }
     fn end(self) -> usize {
         match self {
+            Self::Workstation(kind) => kind.top() + 36,
+            Self::Brewing => 41,
             Self::Container { top, .. } => top + 36,
+            Self::Stonecutter => 38,
             Self::Cooking | Self::Anvil => 39,
             _ => MENU_SLOT_COUNT,
         }
     }
     fn main(self) -> usize {
         match self {
+            Self::Workstation(kind) => kind.top(),
+            Self::Brewing => 5,
             Self::Container { top, .. } => top,
+            Self::Stonecutter => 2,
             Self::Cooking | Self::Anvil => 3,
             _ => 9,
         }
@@ -115,7 +129,8 @@ impl SlotAccess {
     }
     fn offhand(self) -> usize {
         match self {
-            Self::Container { .. } | Self::Cooking | Self::Anvil => self.end(),
+            Self::Workstation(_) | Self::Brewing => self.end(),
+            Self::Container { .. } | Self::Cooking | Self::Anvil | Self::Stonecutter => self.end(),
             _ => 45,
         }
     }
@@ -129,18 +144,24 @@ impl SlotAccess {
     fn writable(self, index: usize) -> bool {
         index < self.end()
             && match self {
+                Self::Workstation(kind) => !kind.has_result() || index != kind.inputs(),
+                Self::Brewing => true,
                 Self::Generic => index >= 9,
                 Self::PersonalCrafting => index >= 1,
                 Self::Container { crafting, .. } => !crafting || index != 0,
                 Self::Cooking => true,
                 Self::Anvil => index != 2,
+                Self::Stonecutter => index != 1,
             }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuLayout {
+    Brewing,
+    Workstation(crate::Workstation),
     Anvil,
+    Stonecutter,
     Storage,
     Crafting,
     Cooking,
@@ -198,21 +219,27 @@ impl PlayerInventory {
         }
         let crafting = layout == MenuLayout::Crafting;
         let anvil = layout == MenuLayout::Anvil;
+        let stonecutter = layout == MenuLayout::Stonecutter;
+        let workstation = matches!(layout, MenuLayout::Workstation(kind) if kind.has_result());
         if (crafting && contents.len() != 9)
+            || matches!(layout, MenuLayout::Workstation(kind) if contents.len() != kind.inputs())
             || (anvil && contents.len() != 2)
+            || (stonecutter && contents.len() != 1)
             || (layout == MenuLayout::Cooking && contents.len() != 3)
+            || (layout == MenuLayout::Brewing && contents.len() != 5)
             || (layout == MenuLayout::Storage
+                && contents.len() != 5
                 && (!(9..=54).contains(&contents.len()) || !contents.len().is_multiple_of(9)))
         {
             return Err(InventoryError::WrongContainer);
         }
-        let top = contents.len() + usize::from(crafting || anvil);
+        let top = contents.len() + usize::from(crafting || anvil || stonecutter || workstation);
         let mut slots = Vec::with_capacity(top + 37);
         if crafting {
             slots.push(None);
         }
         slots.extend_from_slice(contents);
-        if anvil {
+        if anvil || stonecutter || workstation {
             slots.push(None);
         }
         slots.extend_from_slice(&self.slots[9..45]);
@@ -223,8 +250,14 @@ impl PlayerInventory {
             selected: self.selected,
             state_id: self.state_id,
             drag: view.drag.clone(),
-            access: if anvil {
+            access: if let MenuLayout::Workstation(kind) = layout {
+                SlotAccess::Workstation(kind)
+            } else if layout == MenuLayout::Brewing {
+                SlotAccess::Brewing
+            } else if anvil {
                 SlotAccess::Anvil
+            } else if stonecutter {
+                SlotAccess::Stonecutter
             } else if layout == MenuLayout::Cooking {
                 SlotAccess::Cooking
             } else {
@@ -265,7 +298,13 @@ impl PlayerInventory {
         recipes: &CraftingRecipes,
         remainders: &CraftingRemainders,
     ) -> Result<InventoryEffects, InventoryError> {
-        if menu.layout == MenuLayout::Anvil {
+        if matches!(
+            menu.layout,
+            MenuLayout::Anvil
+                | MenuLayout::Stonecutter
+                | MenuLayout::Workstation(_)
+                | MenuLayout::Brewing
+        ) {
             return Err(InventoryError::WrongContainer);
         }
         let MenuSlots {
@@ -316,8 +355,11 @@ impl PlayerInventory {
             projected.close_crafting(catalog, policy)?.drops
         } else {
             let mut drops = Vec::new();
-            if layout == MenuLayout::Anvil {
-                for index in 0..2 {
+            if matches!(
+                layout,
+                MenuLayout::Anvil | MenuLayout::Stonecutter | MenuLayout::Workstation(_)
+            ) {
+                for index in 0..contents.len() {
                     if let Some(input) = projected.slots[index].take() {
                         projected.return_to_inventory(
                             catalog,
@@ -1042,7 +1084,10 @@ impl PlayerInventory {
             return Ok(());
         };
         let supported = if source <= 8
-            || matches!(access, SlotAccess::Container { .. } | SlotAccess::Anvil)
+            || matches!(
+                access,
+                SlotAccess::Container { .. } | SlotAccess::Anvil | SlotAccess::Stonecutter
+            )
             || (access == SlotAccess::PersonalCrafting && catalog.armor(stack.item()).is_some())
         {
             catalog.supports_generic_click(&stack)?
@@ -1062,6 +1107,7 @@ impl PlayerInventory {
             return Ok(());
         }
         let destinations: Vec<_> = match access {
+            SlotAccess::Stonecutter if source == 0 => (2..38).rev().collect(),
             SlotAccess::Anvil => {
                 if source < 2 {
                     (3..39).rev().collect()
@@ -1391,7 +1437,12 @@ impl PlayerInventory {
         if cursor.count() < maximum
             && !matches!(
                 access,
-                SlotAccess::Container { .. } | SlotAccess::Cooking | SlotAccess::Anvil
+                SlotAccess::Container { .. }
+                    | SlotAccess::Cooking
+                    | SlotAccess::Anvil
+                    | SlotAccess::Stonecutter
+                    | SlotAccess::Workstation(_)
+                    | SlotAccess::Brewing
             )
         {
             let first_unsupported = if access == SlotAccess::PersonalCrafting {
@@ -1453,6 +1504,16 @@ fn slot_limit(
     stack: &ItemStack,
 ) -> Result<u8, InventoryError> {
     let maximum = catalog.effective_max_stack(stack)?;
+    if access == SlotAccess::Brewing && index < 3 {
+        return Ok(1);
+    }
+    if matches!(
+        access,
+        SlotAccess::Workstation(crate::Workstation::Enchanting)
+    ) && index == 0
+    {
+        return Ok(1);
+    }
     if access == SlotAccess::PersonalCrafting
         && let Some(slot) = crate::EquipSlot::from_index(index)
     {

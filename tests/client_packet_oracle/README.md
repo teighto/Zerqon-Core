@@ -1,48 +1,54 @@
-# Minecraft 26.3 client packet oracle
+<a id="minecraft-263-client-packet-oracle"></a>
 
-This tool uses the original Mojang codecs from the pinned 26.3 server JAR. It checks shared client decoders and selected gameplay packet formats: IDs 0, 1, 7, 8, 18, 28, 30–33, 40, 41, 54, 57 and 66.
+# Проверка клиентских пакетов Minecraft 26.3
+
+Инструмент сверяет клиентские пакеты с оригинальными кодеками Mojang из закреплённой версии серверного JAR 26.3. Для проверки нужны JDK 25 и подготовленные данные в `.cache/vanilla/26.3`. Другие пути можно указать через `--java`, `--javac` и `--data`.
 
 ```sh
 python scripts/test-client-packet-codec.py
 cargo test -p zerqon --test client_packet_data --locked
 ```
 
-Java 25 JDK and prepared `.cache/vanilla/26.3` data are required for the original-code check. Use `--java`, `--javac` and `--data` for other locations. The script verifies the nested server SHA-256 before loading it and reuses the inventory oracle's registry initialization and item-field normalization.
+Перед загрузкой скрипт сверяет SHA-256 вложенного серверного JAR. Для инициализации реестров и приведения полей предметов к общему формату он использует код из [проверки инвентаря](../inventory_oracle/README.md).
 
-`fixtures.json` contains 97 cases with decoded fields, packet bodies, packet IDs and uncompressed frames. It includes three teleport acknowledgements with nonzero/negative coordinates, every movement flag combination, signed-command metadata, flying intent with reserved ability bits, all player actions and both use-on booleans. The Java check compares all decoded fields, verifies framing and rejects a truncated or extended body for each case. Its exhaustion check wraps the original codec; it does not claim each Mojang codec rejects trailing bytes itself.
+В `fixtures.json` записано 97 примеров. Каждый содержит разобранные поля, тело, ID пакета и несжатый кадр. Среди них три подтверждения телепортации с ненулевыми и отрицательными координатами, все сочетания флагов движения, метаданные подписанных команд, попытки полёта с зарезервированными битами, все действия игрока и оба логических поля использования предмета на блоке.
 
-The Rust integration test exercises the actual shared decoders for 80 cases. Movement and attack packets are currently parsed inside the connection handler, so they have original-code fixtures here but are not claimed as shared-decoder integration coverage. Signed command parsing checks the envelope; cryptographic signatures, timestamp freshness and the last-seen message chain still need separate session-level validation.
+Java сверяет все поля и обрамление каждого пакета, затем проверяет, что укороченное или дополненное тело вызывает ошибку. Лишние байты отслеживает обёртка вокруг кодека. Сам кодек Mojang может их пропустить.
 
-Regenerate fixtures only when deliberately updating the pinned protocol:
+Интеграционный тест Rust проверяет 80 примеров общими декодерами сервера. Движение и атака разбираются прямо в обработчике соединения. Для них есть эталонные данные Java, но они не входят в эти 80 примеров.
+
+Пересоздавай примеры только при смене закреплённой версии протокола.
 
 ```sh
 python scripts/test-client-packet-codec.py --export tests/client_packet_oracle/fixtures.json
 ```
 
-## Audit results
+<a id="audit-results"></a>
 
-| ID | Exact body |
-|---:|---|
-| 0 | VarInt teleport ID, 3 doubles for position, 2 floats for yaw/pitch |
-| 1 | VarInt target entity ID |
-| 7 | UTF-8 command string, maximum 32,767 UTF-16 code units |
-| 8 | Command string, timestamp i64, salt i64, argument signatures, last-seen update |
-| 18 | Container/state VarInts, slot i16, button i8, mode VarInt, changed-slot hashes, carried hash |
-| 28 | Keepalive nonce i64 |
-| 30 | Position: 3 doubles, flags byte |
-| 31 | Position: 3 doubles, yaw/pitch: 2 floats, flags byte |
-| 32 | Yaw/pitch: 2 floats, flags byte |
-| 33 | Flags byte |
-| 40 | Flags byte; only bit1 supplies flying intent |
-| 41 | Action VarInt, packed position i64, face byte, sequence VarInt |
-| 54 | Selected hotbar slot i16 |
-| 57 | Slot i16, untrusted length-delimited ItemStack |
-| 66 | Hand VarInt, packed position i64, face VarInt, 3 local-hit floats, inside bool, border-hit bool, sequence VarInt |
+## Поля пакетов в порядке передачи
 
-Movement flags: bit0 on-ground, bit1 horizontal collision. The handler currently uses the on-ground flag; horizontal-collision gameplay is not added by this oracle.
+| ID | Тело пакета |
+| ---: | --- |
+| 0 | ID телепортации VarInt, позиция из 3 double, поворот и наклон из 2 float |
+| 1 | ID цели VarInt |
+| 7 | Команда в UTF-8 длиной до 32 767 кодовых единиц UTF-16 |
+| 8 | Строка команды, время i64, соль i64, подписи аргументов, данные о последних сообщениях |
+| 18 | ID контейнера и ревизия VarInt, слот i16, кнопка i8, режим VarInt, хэши изменённых слотов, хэш предмета на курсоре |
+| 28 | Контрольное число keepalive i64 |
+| 30 | Позиция из 3 double, байт флагов |
+| 31 | Позиция из 3 double, поворот и наклон из 2 float, байт флагов |
+| 32 | Поворот и наклон из 2 float, байт флагов |
+| 33 | Байт флагов движения |
+| 40 | Байт способностей игрока. Только бит 1 задаёт запрос полёта |
+| 41 | Действие VarInt, упакованная позиция i64, байт грани, номер действия VarInt |
+| 54 | Выбранный слот панели быстрого доступа i16 |
+| 57 | Слот i16, полученный от клиента ItemStack с указанием длин компонентов. Требует проверки |
+| 66 | Рука VarInt, упакованная позиция i64, грань VarInt, 3 локальные координаты попадания float, флаги попадания изнутри и в границу мира bool, номер действия VarInt |
 
-Player abilities use a different flags byte. `decode_player_abilities` requires exactly one byte and reads only bit1; other bits do not grant permissions. The five original-decoder cases use flags 0, 2, 13, 15 and 255. Reserved-bit inputs are supplied directly because the original encoder normalizes them to 0 or 2. The server separately checks whether the player may fly.
+**Движение.** Бит 0 означает контакт с землёй, бит 1 — горизонтальное столкновение. Обработчик учитывает контакт с землёй. Проверка пакета не добавляет игровую логику горизонтального столкновения.
 
-Signed commands have up to eight argument signatures. Each entry is a name of at most 16 UTF-16 units followed by 256 signature bytes. Last-seen data is an offset VarInt, three little-endian bitset bytes for 20 acknowledgements, then a checksum byte. Negative offsets and set bits above bit19 are rejected by vanilla's message-chain validator; Zerqon's envelope parser rejects them too, without pretending to verify the chain.
+**Полёт.** `decode_player_abilities` принимает ровно один байт и читает только бит 1. Сервер отдельно проверяет право на полёт. Остальные биты прав не дают. Оригинальный декодер проверяется на значениях 0, 2, 13, 15 и 255. Значения с зарезервированными битами передаются напрямую, потому что оригинальный кодировщик оставляет только 0 или 2.
 
-The audit exposed an incomplete teleport acknowledgement parser and unchecked trailing/truncated command/keepalive packets. Their shared Rust parsers now have exact-length and boundary tests. Packet syntax does not by itself prove permission checks, gameplay or secure-chat compatibility.
+**Подписанные команды.** Допустимо до восьми подписей аргументов. Каждая запись содержит имя длиной до 16 кодовых единиц UTF-16 и 256 байт подписи. Затем идут смещение VarInt, 20 подтверждений в трёх байтах little-endian и байт контрольной суммы. Отрицательные смещения и биты выше 19 отклоняются как в валидаторе цепочки сообщений vanilla, так и при разборе пакета Zerqon. Подписи, актуальность времени и всю цепочку сообщений нужно проверять отдельно в сеансе игрока.
+
+Проверка выявила неполный разбор подтверждения телепортации и пропущенные ошибки длины в командах и keepalive. Теперь общие декодеры Rust проверяются на точную длину и граничные значения. Эти тесты не проверяют права, игровую логику или совместимость с защищённым чатом.

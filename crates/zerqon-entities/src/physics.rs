@@ -171,7 +171,16 @@ pub(crate) fn try_overlaps(
     kind: MobKind,
     world: &impl WorldQuery,
 ) -> Result<bool, PhysicsError> {
-    let bounds = body_bounds(position, kind);
+    try_overlaps_scaled(position, kind, 1.0, world)
+}
+
+pub(crate) fn try_overlaps_scaled(
+    position: [f64; 3],
+    kind: MobKind,
+    scale: f64,
+    world: &impl WorldQuery,
+) -> Result<bool, PhysicsError> {
+    let bounds = scaled_bounds(position, kind, scale);
     let mut boxes = ShapeBuffer::default();
     collect(bounds, world, &mut boxes)?;
     Ok(boxes
@@ -432,6 +441,45 @@ fn move_body(
         std::array::from_fn(|axis| position[axis] + allowed[axis]),
         std::array::from_fn(|axis| allowed[axis] != requested[axis]),
     )
+}
+
+/// Check a visible part of the target's body within the supplied reach.
+/// A low obstacle can hide the closest point without covering the head.
+pub fn can_reach_box(
+    eye: [f64; 3],
+    feet: [f64; 3],
+    width: f64,
+    height: f64,
+    reach: f64,
+    world: &impl WorldQuery,
+) -> bool {
+    if !eye.into_iter().chain(feet).all(f64::is_finite)
+        || ![width, height, reach]
+            .into_iter()
+            .all(|n| n.is_finite() && n > 0.0 && n <= 64.0)
+        || [feet[0], feet[2]]
+            .into_iter()
+            .any(|v| !(-super::BORDER..super::BORDER).contains(&v))
+    {
+        return false;
+    }
+    let half = width * 0.5;
+    let nearest = [
+        eye[0].clamp(feet[0] - half, feet[0] + half),
+        eye[1].clamp(feet[1], feet[1] + height),
+        eye[2].clamp(feet[2] - half, feet[2] + half),
+    ];
+    let close = |p| super::distance_squared(eye, p) <= reach * reach;
+    if !close(nearest) {
+        return false;
+    }
+    if line_clear(eye, nearest, world) {
+        return true;
+    }
+    [0.5, 0.95, 0.05].into_iter().any(|fraction| {
+        let p = [feet[0], feet[1] + height * fraction, feet[2]];
+        close(p) && line_clear(eye, p, world)
+    })
 }
 
 pub(crate) fn line_clear(first: [f64; 3], second: [f64; 3], world: &impl WorldQuery) -> bool {

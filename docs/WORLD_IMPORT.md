@@ -1,105 +1,119 @@
-# Vanilla world import
+<a id="vanilla-world-import"></a>
 
-Zerqon imports completed overworld block states and source metadata from **Minecraft Java Edition 26.3, DataVersion 5023** into a new native world. The original spawn, source identity and generator description are recorded in `world-metadata.json`. A new UUID identifies the Zerqon world; vanilla does not provide that UUID.
+# Как перенести блоки из мира Minecraft
 
-This is **not a complete world migration**. Source game mode, difficulty, game time, rules, clocks and generator are retained, not activated. Vanilla entities, player inventories, chest contents, other dimensions, biomes, lighting, scheduled ticks and datapack behavior are not yet restored. `full_world_import` remains `false`.
+<a id="по-русски"></a>
 
-## Source and destination
+Zerqon читает **Java Edition 26.3, DataVersion 5023**. Ты получишь блоки готовых чанков Верхнего мира, точку появления и направление взгляда. Часы начнут отсчёт с игрового времени исходного мира. У копии будет свой UUID.
 
-Stop the source server and retain a backup. The destination must not exist and must be outside the source world. Import requires valid gzip NBT `level.dat` and `data/minecraft/world_gen_settings.dat`, both for 26.3 / 5023. It recognizes `region/` and the modern `dimensions/minecraft/overworld/region/` layout; ambiguity is rejected.
+**Инвентари игроков, вещи в сундуках, мобы и другие измерения останутся в архиве.** Режим игры и сложность задаются в `server.properties`. Правила, погода, биомы, свет, отложенные обновления блоков, генератор и датапаки исходного мира в игру не переносятся.
 
-Only an overworld spawn with the standard `minecraft:overworld` dimension type is currently supported. Its original block position, yaw and pitch are preserved. Non-finite rotations, unsupported dimensions and out-of-bounds coordinates fail explicitly. Bounded summaries of available namespaced game rules, clocks, weather, overworld border and chunk tickets are read as source metadata; their behavior is not implemented by that parsing.
+<a id="source-and-destination"></a>
 
-Source links, reparse points and special files are rejected. An existing `session.lock` is checked and held without rewriting its contents. Unix additionally uses a Java-compatible POSIX record lock; a hard-linked session.lock is rejected because closing an alias could release that lock. Stop external editors as well: size/timestamp changes during copying are errors, but this is not a live-filesystem snapshot mechanism.
+## Как запустить импорт
 
-## Raw data retention
+1. Останови исходный сервер, закрой редакторы карты и сделай резервную копию. Подготовь место для полной копии файлов и базы Zerqon.
+2. Создай настройки **вне исходного мира**. В Windows замени `./zerqon` на `.\zerqon.exe`.
 
-The importer keeps an inert source snapshot:
+   ```sh
+   ./zerqon --directory import-test --init
+   ```
 
-```text
-world-metadata.json
-import-report.json
-source-data/manifest.json
-source-data/files/level.dat
-source-data/files/data/minecraft/world_gen_settings.dat
-source-data/files/dimensions/minecraft/overworld/region/...
-```
+3. Прочти [Minecraft EULA](https://aka.ms/MinecraftEULA). Если согласен, укажи `eula=true` в `import-test/eula.txt`.
+4. В `import-test/server.properties` задай две строки. Папки `import-test/worlds/copy` ещё не должно быть.
 
-Other regular files and directories, including player data, other dimensions, datapacks, unknown files and unsupported payloads inside MCA, are retained there as well. `session.lock` is operational and is not copied. No `level.dat` is placed at the native root, which remains protected by the foreign-world guard.
+   ```properties
+   level-name=copy
+   level-type=flat
+   ```
 
-The manifest records original relative paths, byte sizes and SHA-256 digests. Native metadata records the manifest digest and source identity hashes. Terrain is read from this retained snapshot after copying. Data is not executed or silently converted into supported behavior. Preserving a chest's NBT does not make its inventory available in the game.
+   Оставь `flat` и после импорта. С `normal` сервер потребует файл своего генератора. Плоские чанки за границей карты не появятся.
+5. Вместо `/path/to/vanilla/world` укажи папку с `level.dat`.
 
-`import-report.json` separates `applied`, `retained` and `not_supported`. Applied entries describe native blocks, stored identity/spawn metadata and generation policy. Retention records the snapshot location, file count and bytes. Existing counts of omitted block entities, ticks, biome/light sections and unfinished chunks remain available.
+   ```sh
+   ./zerqon --directory import-test --import-blocks /path/to/vanilla/world
+   ```
 
-Failed or cancelled imports retain `IMPORT_INCOMPLETE`; opening such a destination fails. Metadata and the final report are each published before the marker is removed. An `import-report.json` file alone does not mean the import finished. Retry into a new directory after correcting the error; do not remove the marker by hand. Source files are never deleted.
+6. Дождись `Block import complete`, проверь `import-test/worlds/copy/import-report.json` и запусти сервер.
 
-The first server startup migrates imported chunk files into the current [transactional store](WORLD_STORAGE.md). Its versioned downgrade guard also uses the name `IMPORT_INCOMPLETE`; this specific guard is accepted only alongside a valid storage database. It is distinct from a failed-import marker.
+   ```sh
+   ./zerqon --directory import-test
+   ```
 
-## No substitute terrain
+### Что должно быть в исходном мире
 
-Imported worlds use `GenerationPolicy::ExistingOnly`. Loading an absent chunk returns `WorldError::MissingImportedChunk { x, z }`; saving a new chunk outside the imported set also fails. Missing or skipped source terrain must never silently become Zerqon's flat generator.
+- `level.dat` и `data/minecraft/world_gen_settings.dat` в формате NBT со сжатием gzip, оба версии 26.3 / 5023.
+- Одна папка регионов, `region/` или `dimensions/minecraft/overworld/region/`. При двух вариантах импорт остановится.
+- Точка появления в стандартном `minecraft:overworld` с допустимыми координатами и конечными углами поворота. При запуске сервер проверит, что чанк этой точки читается.
 
-The runtime starts players at the stored spawn, including yaw and pitch, and validates that its chunk is present and readable before starting. Chunk streaming skips absent imported chunks and counts only the packets actually sent. It propagates corruption and I/O errors instead of treating them as missing terrain.
+Ссылки, точки повторной обработки Windows и специальные файлы запрещены. Если есть `session.lock`, Zerqon удерживает блокировку без перезаписи файла. В Unix он также проверяет совместимую с Java блокировку POSIX и отклоняет жёсткие ссылки на `session.lock`. Изменение размера файла или времени его записи прерывает копирование. Не редактируй мир во время импорта.
 
-The bounded per-connection chunk queue stores coordinates. The socket writer requests the current chunk snapshot immediately before sending it, so an older queued snapshot cannot overwrite a newer block change already delivered to that client.
+<a id="raw-data-retention"></a>
 
-Players can move within delivered imported terrain. A movement whose swept horizontal footprint reaches an absent or unloading chunk is corrected to the last accepted position; it does not generate substitute terrain or routinely disconnect the player. The check uses bounded in-memory chunk sets, accepts at most 64 blocks per horizontal axis per movement packet, and gates interactions until the client acknowledges the correction. It is a terrain-availability guard, not vanilla collision, physics or anti-cheat.
+## Что лежит в новой папке
 
-Legacy native `.zqc` worlds without import metadata retain `NativeFlat`. Old imports without the new metadata are rejected; reimport the source into a new directory instead of guessing its spawn or generator.
+| Файл | Что в нём |
+|---|---|
+| `world-metadata.json` | UUID, точка появления, параметры генератора, хеши источника и списка файлов. Доступные сведения о правилах, часах, погоде, границе мира и загрузке чанков. |
+| `import-report.json` | Что применено (`applied`), сохранено в копии (`retained`) и пропущено (`not_supported`). Здесь же число файлов, их размер, счётчики пропущенных чанков, данных блоков, биомов, света и обновлений. |
+| `source-data/files/` | Исходные файлы и папки, кроме `session.lock`. Включает `level.dat`, регионы MCA, данные игроков, датапаки и остальные измерения. |
+| `source-data/manifest.json` | Относительные пути, размеры и SHA-256 файлов. |
 
-## Formats and limits
+Zerqon читает блоки из этой копии. Он не меняет оригинал и не запускает содержимое архива. Не клади `level.dat` в корень нового мира. Сервер примет его за чужой мир и остановится.
 
-Region compression supports gzip (1), zlib (2), and uncompressed NBT (3). External `.mcc`, LZ4, other DataVersions and unknown block states still fail explicitly. Unfinished generation chunks are counted and skipped. Current 26.3 string/compound/mixed palettes and packed long arrays are supported.
+**Если импорт прервался**, папка останется с меткой `IMPORT_INCOMPLETE`. Даже готовый отчёт не гарантирует завершения. Устрани причину, выбери новое `level-name` и повтори импорт. Не удаляй метку вручную.
 
-| Input | Bound |
+При первом запуске сервер переносит готовые файлы чанков в [базу мира](WORLD_STORAGE.md). У защиты от запуска старой сборки такое же имя `IMPORT_INCOMPLETE`. Сервер различает метки по содержимому и проверяет базу.
+
+<a id="no-substitute-terrain"></a>
+
+## Что происходит на краю карты
+
+Политика `ExistingOnly` разрешает менять только перенесённые чанки. Сервер пропускает отсутствующие чанки при отправке и считает только отправленные пакеты. Ошибки чтения и повреждение данных прерывают загрузку. В очереди хранятся координаты, а сами блоки сервер читает перед отправкой, чтобы не затереть свежую правку старой копией.
+
+Если на пути игрока есть отсутствующий или выгружаемый чанк, сервер возвращает игрока назад. Действия снова доступны после подтверждения телепорта клиентом. За одно сообщение о движении проверяется до 64 блоков по каждой горизонтальной оси. Проверка отвечает только за доступность местности.
+
+Для старого импорта без метаданных повтори перенос в новую папку. Старые собственные миры `.zqc` без метаданных импорта сохраняют режим `NativeFlat`.
+
+<a id="formats-and-limits"></a>
+
+## Форматы и пределы
+
+Подходят регионы gzip (1), zlib (2) и без сжатия (3), палитры 26.3 со строками, составными или смешанными записями и упакованными массивами `long`. Незавершённые чанки попадут в счётчик пропусков. Файлы `.mcc`, LZ4, другая версия данных и неизвестные состояния блоков остановят импорт.
+
+| Данные | Предел |
 |---|---:|
-| Compressed and decompressed level/saved-data NBT | 8 MiB each |
-| Decompressed chunk NBT | 8 MiB |
-| NBT nesting / tag count | 64 levels / 65,536 tags |
-| Native metadata JSON | 1 MiB |
-| Retained snapshot manifest | 16 MiB |
-| Source regular files / directories | 16,384 each |
-| One source file / total snapshot bytes | 2 GiB / 64 GiB |
-| Directory depth / relative path | 32 levels / 1,024 UTF-8 bytes |
-| Declared source dimensions | 64 |
+| NBT настроек и сохранённых данных, до и после распаковки | по 8 МиБ |
+| NBT чанка после распаковки | 8 МиБ |
+| Глубина NBT / число тегов | 64 / 65 536 |
+| Метаданные мира / список исходных файлов | 1 МиБ / 16 МиБ |
+| Файлы / папки | по 16 384 |
+| Один файл / вся копия | 2 ГиБ / 64 ГиБ |
+| Глубина папок / относительный путь в UTF-8 | 32 / 1 024 байта |
+| Объявленные измерения | 64 |
 
-Retention streams files through a fixed buffer. It adds disk usage without loading an entire source world into RAM. Limit errors preserve the source and do not mark the destination complete.
+Файлы копируются частями. Весь мир не нужно держать в памяти.
+
+<a id="rust-api"></a>
 
 ## Rust API
 
-`zerqon_world::anvil::import_world_blocks(source, destination, &resolver)` returns `ImportReport`. The resolver maps a block name and validated properties to its exact 26.3 state ID. A bare name means the registry-defined default. Unknown names/properties return `None`, never air or an arbitrary fallback.
+- `zerqon_world::anvil::import_world_blocks(source, destination, &resolver)` возвращает `ImportReport`. Пока `full_world_import = false`. Функция `resolver` ищет точный ID состояния 26.3. Без свойств берётся состояние по умолчанию, при неизвестном имени или свойстве возвращается `None`.
+- `WorldStore::metadata()` даёт `WorldMetadata` с `world_id`, `spawn.position`, `spawn.dimension`, `spawn.yaw`, `spawn.pitch` и исходными настройками.
+- `WorldStore::generation_policy()` возвращает правило генерации. Для отсутствующего чанка `load` выдаёт `WorldError::MissingImportedChunk { x, z }`. Запись за границами карты тоже запрещена. `RegionReader` читает отдельные чанки.
 
-`WorldStore::metadata()` exposes `WorldMetadata`, including `spawn.position`, `spawn.dimension`, `spawn.yaw`, `spawn.pitch`, `world_id` and retained source settings. `WorldStore::generation_policy()` exposes the enforced policy. `RegionReader` provides bounded low-level access to individual chunks.
+<a id="verification"></a>
 
-## Verification
+## Проверка
+
+Для тестов с `--ignored` нужны отчёты 26.3, Java 25 и тестовый мир. Если ты согласен с EULA, создай его в новой папке. Генератор слушает только localhost и сам останавливает сервер.
 
 ```sh
+python scripts/generate-test-world.py --server-jar .cache/vanilla/26.3/server.jar --directory .local/vanilla-world-filled --accept-eula
 cargo test -p zerqon-world --locked
 cargo clippy -p zerqon-world --all-targets --locked -- -D warnings
 cargo test -p zerqon-world --test anvil -- --ignored --nocapture
 cargo test --test imported_world_live -- --ignored --nocapture
 ```
 
-The ignored tests need prepared 26.3 reports and the generated fixture. The world generator requires Java 25. After reading the [Minecraft EULA](https://aka.ms/MinecraftEULA), create a new isolated fixture with:
-
-```sh
-python scripts/generate-test-world.py --server-jar .cache/vanilla/26.3/server.jar --directory .local/vanilla-world-filled --accept-eula
-```
-
-The generator refuses existing directories, listens only on localhost, saves identifiable blocks and stops cleanly. Generated Minecraft worlds/assets stay outside Git. Tests use independently encoded Python NBT fixtures, verify the actual vanilla spawn `(0,-60,0)`, compare original/retained bytes, test negative coordinates and malformed metadata, and prove that absent imported chunks cannot become flat terrain. A Java `FileChannel` fixture checks source-lock interoperability.
-
-The wire integration test imports a temporary copy of that world with nonzero spawn rotation, joins twice across a server restart, checks actual chunk coordinates and batch counts, attempts boundary and distant-island movement, acknowledges corrective teleports and executes `/tps`. It compares the original source, retained files and native chunk bytes after the session.
-
-## По-русски
-
-Импорт переносит блоки завершённых чанков overworld и сохраняет исходную точку появления в `world-metadata.json`. UUID нового мира создаёт Zerqon. В `source-data/files/` остаются исходные файлы с манифестом SHA-256; `level.dat` не помещается в корень native-мира. Исходник не изменяется, неподдержанные данные не исполняются.
-
-Нужны корректные `level.dat` и `data/minecraft/world_gen_settings.dat` версии 26.3 / 5023. Поддержан стандартный overworld. Неизвестное измерение spawn, повреждения, ссылки и превышение лимитов вызывают явную ошибку. Исходный сервер нужно остановить до импорта.
-
-Политика `ExistingOnly` запрещает создавать flat-чанки вместо отсутствующего импортированного ландшафта. Игрок появляется в исходной точке с сохранённым направлением взгляда. Отсутствующие чанки пропускаются при отправке; попытка пересечь край доступной территории возвращает игрока в последнюю принятую позицию. Это проверка доступности территории, а не полноценная физика или античит. Чанк spawn проверяется при запуске. Ошибка импорта оставляет `IMPORT_INCOMPLETE`, и такой каталог нельзя открыть. Старые native-миры сохраняют прежний режим; старый импорт без метаданных требуется повторить в новый каталог.
-
-При отмене импорта исходный мир сохраняется, а незаконченный каталог остаётся с отметкой `IMPORT_INCOMPLETE`. Наличие `import-report.json` ещё не означает завершение: пока отметка не снята самим импортёром, сервер откажется открывать этот мир. Повторяйте импорт в новый каталог, не удаляя отметку вручную.
-
-Сохранение сущностей, сундуков, playerdata, правил, времени и режима игры не означает восстановления их поведения. Отчёт разделяет применённые поля, сохранённые оригиналы и неподдержанные возможности. Полный импорт миров и его игровая совместимость остаются последующими этапами.
-
-При первом запуске импортированные чанки переносятся в [базу хранилища](WORLD_STORAGE.md). После этого файл `IMPORT_INCOMPLETE` с другим, строго определённым содержимым защищает мир от старых сборок. Такая защита допускается только при исправной базе; отметка неудачного импорта по-прежнему запрещает запуск.
+Проверки сравнивают исходные файлы с копией, читают NBT и точку `(0, -60, 0)`, проверяют отрицательные координаты, ошибки метаданных и блокировку Java `FileChannel`. Тест с клиентом проверяет вход до и после перезапуска, поворот, число и координаты чанков, движение за границу карты, возврат и `/tps`. Не добавляй игровые данные в Git.

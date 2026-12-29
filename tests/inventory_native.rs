@@ -13,6 +13,17 @@ use zerqon_protocol::codec::{
 };
 use zerqon_world::{ChunkKey, MAX_PLAYER_RECORD_BYTES, PlayerKey, WorldStore};
 
+#[path = "fixtures/combat_live.rs"]
+mod combat_live;
+#[path = "fixtures/ignition.rs"]
+mod ignition;
+#[path = "fixtures/potion_session.rs"]
+mod potion_session;
+#[path = "fixtures/stonecutter.rs"]
+mod stonecutter;
+#[path = "fixtures/vanilla_java.rs"]
+mod vanilla_java;
+
 struct Server {
     child: Child,
     address: String,
@@ -165,6 +176,7 @@ impl Server {
 struct Stack {
     item: i32,
     count: i32,
+    potion: Option<u8>,
     name: Option<String>,
     damage: u32,
     enchantments: BTreeMap<i32, i32>,
@@ -202,6 +214,8 @@ struct TabEntry {
 }
 
 struct Client {
+    recipe_packet: Option<Vec<u8>>,
+    potion_log: potion_session::Trace,
     sun: Option<u64>,
     sleeping: Option<[i32; 3]>,
     raining: bool,
@@ -255,10 +269,23 @@ fn read_stack(data: &mut &[u8]) -> Option<Stack> {
     assert_eq!(removed, 0);
     let mut name = None;
     let mut damage = 0;
+    let mut potion = None;
     let mut enchantments = BTreeMap::new();
     let mut lore = Vec::new();
     for _ in 0..added {
         let kind = get_varint(data).unwrap();
+        if kind == 53 {
+            assert!(read_bool(data));
+            let id = get_varint(data).unwrap();
+            assert!((0..46).contains(&id));
+            assert!(potion.replace(id as u8).is_none());
+            assert_eq!(
+                take(data, 3).unwrap(),
+                [0, 0, 0],
+                "expected a built-in potion"
+            );
+            continue;
+        }
         if kind == 11 {
             let size = get_varint(data).unwrap();
             assert!((0..=256).contains(&size));
@@ -293,6 +320,7 @@ fn read_stack(data: &mut &[u8]) -> Option<Stack> {
     Some(Stack {
         item,
         count,
+        potion,
         name,
         damage,
         enchantments,
@@ -375,6 +403,8 @@ impl Client {
             worn: Default::default(),
         };
         let mut client = Self {
+            potion_log: Default::default(),
+            recipe_packet: None,
             sun: None,
             sleeping: None,
             raining: false,
@@ -422,6 +452,27 @@ impl Client {
             .unwrap();
             let mut view = packet.as_slice();
             let id = get_varint(&mut view).unwrap();
+            self.potion_log.record(id, view);
+            if id == 124 {
+                let text = String::from_utf8_lossy(view);
+                assert!(
+                    ![
+                        "Block interaction rejected",
+                        "Inventory action rejected",
+                        "Anvil transaction cancelled",
+                        "inventory mutations are rate limited",
+                    ]
+                    .iter()
+                    .any(|message| text.contains(*message)),
+                    "technical rejection leaked into chat: {text}"
+                );
+            }
+            if id == 136 {
+                assert!(
+                    self.recipe_packet.replace(view.to_vec()).is_none(),
+                    "duplicate recipe sync"
+                );
+            }
             if id == 45 {
                 let mut answer = vec![28];
                 answer.extend_from_slice(view);
@@ -470,10 +521,10 @@ impl Client {
             39 if body.first() == Some(&2) => self.raining = false,
             101 => {
                 let entity = get_varint(&mut view).unwrap();
-                if entity == self.entity && view.starts_with(&[6, 21]) {
+                if entity == self.entity && view.len()>4 && view.starts_with(&[6, 20]) {
                     let pose = view[2];
                     view = &view[3..];
-                    assert_eq!(take(&mut view, 2).unwrap(), [14, 15]);
+                    assert_eq!(take(&mut view, 2).unwrap(), [14, 11]);
                     self.sleeping = if read_bool(&mut view) {
                         Some(read_block_position(&mut view))
                     } else {
@@ -492,7 +543,7 @@ impl Client {
             }
             124 if self.menu_type == Some(8) => {
                 let text = String::from_utf8_lossy(body);
-                if text.contains("Anvil cost:") || text.contains("Inventory action rejected:") {
+                if text.contains("Anvil cost:") {
                     self.anvil_message = Some(text.into_owned());
                 }
             }
@@ -695,6 +746,7 @@ impl Client {
                         Some(5) => 90,
                         Some(12) | None => 46,
                         Some(8 | 14 | 10 | 22) => 39,
+                        Some(24) => 38,
                         other => panic!("unexpected menu type {other:?}"),
                     }
                 );
@@ -872,21 +924,16 @@ impl Client {
         corrections: &[([i32; 3], i32)],
     ) {
         self.block_updates.clear();
+        let before = self.snapshot.clone();
         self.send(id, body).await;
-        let mut rejected = false;
         loop {
             let (id, body) = self.read().await;
             self.inspect(id, &body).await;
-            if id == 124 {
-                rejected |= body
-                    .windows(b"Block interaction rejected".len())
-                    .any(|part| part == b"Block interaction rejected");
-            }
             if id == 4 {
                 let mut remaining = body.as_slice();
                 assert_eq!(get_varint(&mut remaining).unwrap(), sequence);
                 assert!(remaining.is_empty());
-                assert!(rejected, "action was not rejected by the Survival policy");
+                assert_same_inventory(&self.snapshot, &before);
                 assert_eq!(
                     self.block_updates,
                     corrections.iter().copied().collect::<BTreeMap<_, _>>(),
@@ -946,6 +993,7 @@ fn place_body(block: [i32; 3], sequence: i32) -> Vec<u8> {
 
 fn stone(count: i32) -> Option<Stack> {
     Some(Stack {
+        potion: None,
         lore: vec![],
         enchantments: BTreeMap::new(),
         item: 1,
@@ -965,6 +1013,7 @@ const GLASS_BOTTLE: i32 = 1270;
 
 fn item_stack(item: i32, count: i32) -> Option<Stack> {
     Some(Stack {
+        potion: None,
         lore: vec![],
         enchantments: BTreeMap::new(),
         item,
@@ -1195,6 +1244,7 @@ async fn native_inventory_emits_original_codec_fixtures_and_preserves_typed_name
         Some(Stack {
             item: 1,
             count: 1,
+            potion: None,
             name: Some("Safe".into()),
             lore: vec![],
             damage: 0,
@@ -1230,16 +1280,55 @@ async fn native_inventory_emits_original_codec_fixtures_and_preserves_typed_name
 async fn inventory_rate_limit_keeps_connection_alive_and_give_requires_level_two() {
     let directory = tempfile::tempdir().unwrap();
     let mut server = Server::start(directory.path());
-    let mut client = Client::join(&server.address, "Limited").await;
-    let frame = [9, 18, 0, 0, 0, 9, 0, 0, 0, 0];
-    let mut flood = Vec::new();
+    let mut client = timeout(
+        Duration::from_secs(20),
+        Client::join(&server.address, "Limited"),
+    )
+    .await
+    .expect("rate limit client did not finish login");
+    // Re-selecting the same slot counts towards the 64 inventory packets/s
+    // without a durable edit. Even two window resets cannot split 193 packets
+    // into groups of 64. Keep the real clicks below the 500 packets/s cap.
+    let selected = client.snapshot.selected;
+    let mut flood = [3, 54, 0, selected].repeat(193);
+    let click = [9, 18, 0, 0, 0, 9, 0, 0, 0, 0];
     for _ in 0..128 {
-        flood.extend_from_slice(&frame);
+        flood.extend_from_slice(&click);
     }
-    client.socket.write_all(&flood).await.unwrap();
-    client.chat_containing("rate limited").await;
-    client.command("tps").await;
-    client.chat_containing("TPS").await;
+    let before = client.snapshot.clone();
+    timeout(Duration::from_secs(12), async {
+        client.socket.write_all(&flood).await.unwrap();
+        client.command("tps").await;
+        // Per window, the first 64 packets and the first denial each
+        // produce a full snapshot. Later excess packets are suppressed.
+        let mut snapshots = 0;
+        let mut held = 0;
+        loop {
+            let (id, body) = client.read().await;
+            client.inspect(id, &body).await;
+            match id {
+                18 => snapshots += 1,
+                107 => {
+                    held += 1;
+                    assert_eq!(client.snapshot.selected, selected);
+                    if held == 65 {
+                        assert_same_inventory(&client.snapshot, &before);
+                    }
+                }
+                124 if body.windows(3).any(|s| s == b"TPS") => break,
+                _ => {}
+            }
+        }
+        assert_eq!(held, snapshots, "incomplete inventory correction");
+        assert!(
+            (65..=195).contains(&snapshots),
+            "unexpected snapshot count {snapshots} for 321 requests"
+        );
+        assert_same_items(&client.snapshot, &before);
+    })
+    .await
+    .expect("connection did not answer /tps after inventory rate limiting");
+    assert_eq!(client.snapshot.selected, selected);
     let uuid = client.uuid;
     drop(client);
     server.stop().await;
@@ -1252,14 +1341,17 @@ async fn inventory_rate_limit_keeps_connection_alive_and_give_requires_level_two
         )
         .unwrap();
         let mut server = Server::start(directory.path());
-        let mut client = Client::join(&server.address, "Limited").await;
-        client.command("give Limited stone 2").await;
-        if level == 1 {
-            client.chat_containing("Permission denied").await;
-        } else {
-            assert_eq!(client.sync().await.slots[36], stone(2));
-        }
-        drop(client);
+        timeout(Duration::from_secs(25), async {
+            let mut client = Client::join(&server.address, "Limited").await;
+            client.command("give Limited stone 2").await;
+            if level == 1 {
+                client.chat_containing("Permission denied").await;
+            } else {
+                assert_eq!(client.sync().await.slots[36], stone(2));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out checking /give at operator level {level}"));
         server.stop().await;
     }
 }
@@ -1973,7 +2065,14 @@ async fn native_tnt_falls_damages_entities_and_allows_survival_respawn() {
             loop {
                 let (id, body) = survivor.read().await;
                 survivor.inspect(id, &body).await;
-                respawned |= id == 84;
+                if id == 84 {
+                    assert_eq!(
+                        body.last(),
+                        Some(&0),
+                        "death must clear effects and modifiers"
+                    );
+                    respawned = true;
+                }
                 positioned |= respawned && id == 73;
                 if respawned && positioned && survivor.health == Some(20.0) {
                     break;
@@ -2169,11 +2268,13 @@ async fn native_flint_ignites_targeted_tnt_in_both_hands_and_saves_survival_wear
         assert_eq!(client.block_updates.get(&[-2, 64, 0]), Some(&air));
         assert_eq!(client.snapshot.slots[45].as_ref().unwrap().damage, 0);
         set_tnt(&mut server, &mut client, [10, 64, 0], tnt).await;
-        assert_eq!(use_flint(&mut client, [10, 64, 0], 1, 304, tnt_kind).await, (0, true));
+        let before = client.snapshot.clone();
+        assert_eq!(use_flint(&mut client, [10, 64, 0], 1, 304, tnt_kind).await, (0, false));
+        assert_same_inventory(&client.snapshot, &before);
         assert_eq!(client.block_updates.get(&[10, 64, 0]), Some(&tnt));
         client.creative_stack(36, item_stack(stick, 1)).await;
         set_tnt(&mut server, &mut client, [3, 64, 0], tnt).await;
-        assert_eq!(use_flint(&mut client, [3, 64, 0], 0, 305, tnt_kind).await, (0, true));
+        assert_eq!(use_flint(&mut client, [3, 64, 0], 0, 305, tnt_kind).await, (0, false), "a stick must neither prime TNT nor print a placement diagnostic");
         assert_eq!(client.block_updates.get(&[3, 64, 0]), Some(&tnt));
         cancel(&mut server).await;
         for (sequence, block, material) in [(309, [2,64,1], "minecraft:sand"), (310, [2,64,-1], "minecraft:gravel")] {
@@ -2612,7 +2713,9 @@ async fn normal_world_building_interaction_and_real_item_pickup_persist() {
         let [x,y,z]=client.position.map(|value|value.floor() as i32);
         console(&mut server,&format!("fill {} {} {} {} {} {} air",x-3,y,z-3,x+6,y+5,z+9),"Successfully filled").await;
         console(&mut server,&format!("fill {} {} {} {} {} {} stone",x-3,y-1,z-3,x+6,y-1,z+9),"Successfully filled").await;
-        console(&mut server,&format!("setblock {} {} {} {}",x+3,y,z,block_id("minecraft:water")),"Block set at").await;
+        // Contain the source so it cannot wash away the torch or move later drops.
+        console(&mut server,&format!("fill {} {} {} {} {} {} stone",x+2,y,z-3,x+4,y,z-1),"Successfully filled").await;
+        console(&mut server,&format!("setblock {} {} {} {}",x+3,y,z-2,block_id("minecraft:water")),"Block set at").await;
         console(&mut server,&format!("setblock {} {} {} {}",x+1,y,z,block_id("minecraft:chest")),"Block set at").await;
         client.creative_stack(36,stack("minecraft:stone",1)).await;
         place(&mut client,[x+2,y-1,z],601).await;assert_eq!(client.block_updates.get(&[x+2,y,z]),Some(&block_id("minecraft:stone")));
@@ -3920,3 +4023,145 @@ async fn lava_sets_survival_players_on_fire_and_the_void_kills_them() {
     .await
     .expect("environment scenario timed out");
 }
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn creative_block_denials_correct_and_ack_without_chat_spam() {
+    async fn quiet_action(
+        client: &mut Client,
+        packet: i32,
+        body: &[u8],
+        sequence: i32,
+        block: [i32; 3],
+        expected: i32,
+    ) {
+        client.block_updates.clear();
+        client.send(packet, body).await;
+        loop {
+            let (id, body) = client.read().await;
+            client.inspect(id, &body).await;
+            if id == 124 {
+                let message = String::from_utf8_lossy(&body);
+                assert!(
+                    !message.contains("Block interaction rejected"),
+                    "unexpected chat for sequence {sequence}: {message}"
+                );
+            }
+            if id == 4 {
+                let mut view = body.as_slice();
+                assert_eq!(get_varint(&mut view).unwrap(), sequence);
+                assert!(view.is_empty());
+                assert_eq!(
+                    client.block_updates.get(&block),
+                    Some(&expected),
+                    "authoritative block state must precede ACK {sequence}"
+                );
+                return;
+            }
+        }
+    }
+
+    timeout(Duration::from_secs(60), async {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = Server::start_in_mode(directory.path(), "creative");
+        let mut client = Client::join(&server.address, "CreativeBuilder").await;
+        let catalog = zerqon_blocks::Catalog::embedded().unwrap();
+        let state = |name| catalog.resolve(name, &BTreeMap::new()).unwrap().0 as i32;
+        let stone_id = state("minecraft:stone");
+        let grass = state("minecraft:grass_block");
+        let air = catalog.air().0 as i32;
+        let block = [2, 64, 0];
+        server.command("setblock 2 64 0 stone");
+        while client.block_updates.get(&block) != Some(&stone_id) {
+            let (id, body) = client.read().await;
+            client.inspect(id, &body).await;
+        }
+        let sword = item_stack(
+            catalog.item_id("minecraft:diamond_sword").unwrap() as i32,
+            1,
+        );
+        let equipped = client.creative_stack(36, sword.clone()).await;
+        assert_eq!(equipped.slots[36], sword);
+        for sequence in 901..=903 {
+            quiet_action(
+                &mut client,
+                41,
+                &destroy_body(0, block, sequence),
+                sequence,
+                block,
+                stone_id,
+            )
+            .await;
+        }
+        // A non-placeable held item also needs the clicked block and its neighbor restored.
+        quiet_action(
+            &mut client,
+            66,
+            &place_body(block, 904),
+            904,
+            block,
+            stone_id,
+        )
+        .await;
+        assert_eq!(client.block_updates.get(&[2, 65, 0]), Some(&air));
+        assert_same_inventory(&client.ordered_snapshot().await, &equipped);
+
+        client.creative_stack(36, stone(1)).await;
+        quiet_action(
+            &mut client,
+            66,
+            &place_body([2, 63, 0], 905),
+            905,
+            block,
+            stone_id,
+        )
+        .await;
+        quiet_action(
+            &mut client,
+            66,
+            &place_body([0, 63, 0], 906),
+            906,
+            [0, 64, 0],
+            air,
+        )
+        .await;
+        // Out-of-range placement must correct both blocks before the ACK.
+        client
+            .rejected_block_action(
+                66,
+                &place_body([10, 63, 0], 907),
+                907,
+                &[([10, 63, 0], grass), ([10, 64, 0], air)],
+            )
+            .await;
+        client.creative_stack(36, None).await;
+        quiet_action(
+            &mut client,
+            41,
+            &destroy_body(0, block, 908),
+            908,
+            block,
+            air,
+        )
+        .await;
+        drop(client);
+        server.stop().await;
+    })
+    .await
+    .expect("creative block interaction scenario timed out");
+}
+
+#[path = "fixtures/command_suggestions.rs"]
+mod command_suggestions;
+
+#[path = "fixtures/fishing.rs"]
+mod fishing;
+
+#[path = "fixtures/fluids.rs"]
+mod fluids;
+
+#[path = "fixtures/feedback.rs"]
+mod feedback;
+
+#[path = "fixtures/admin_commands.rs"]
+mod admin_commands;

@@ -3,7 +3,13 @@ use crate::{
     player_record::PlayerRecord,
     player_store::{PlayerStore, StoreError},
 };
-use std::{fs, sync::Arc};
+use std::{
+    fs,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use uuid::Uuid;
 use zerqon_inventory::ItemCatalog;
 use zerqon_world::{
@@ -38,7 +44,7 @@ pub struct PlayerStorage {
     world: Arc<WorldStore>,
     catalog: Arc<ItemCatalog>,
     world_uuid: Uuid,
-    default_mode: GameMode,
+    default_survival: AtomicBool,
 }
 
 impl PlayerStorage {
@@ -93,12 +99,27 @@ impl PlayerStorage {
             world,
             catalog,
             world_uuid,
-            default_mode,
+            default_survival: AtomicBool::new(default_mode == GameMode::Survival),
         })
+    }
+
+    pub(crate) fn set_default_mode(&self, mode: GameMode) {
+        self.default_survival
+            .store(mode == GameMode::Survival, Ordering::Release);
     }
 
     pub fn catalog(&self) -> &Arc<ItemCatalog> {
         &self.catalog
+    }
+
+    pub(crate) fn export_dat(&self, uuid: Uuid, current: &PersistedPlayer) -> crate::Result<()> {
+        crate::player_data::write(
+            self.world.root(),
+            self.world_uuid,
+            uuid,
+            current,
+            &self.catalog,
+        )
     }
 
     pub(crate) fn same_world(&self, world: &Arc<WorldStore>) -> bool {
@@ -241,7 +262,13 @@ impl PlayerStorage {
             Err(error) => return Err(StoreError::Io(error).into()),
         };
         let record = legacy.map_or_else(
-            || PlayerRecord::new(self.default_mode),
+            || {
+                PlayerRecord::new(if self.default_survival.load(Ordering::Acquire) {
+                    GameMode::Survival
+                } else {
+                    GameMode::Creative
+                })
+            },
             PlayerRecord::from_legacy,
         );
         let replacement = record.encode(self.world_uuid, player, &self.catalog)?;

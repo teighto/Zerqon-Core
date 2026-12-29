@@ -7,6 +7,9 @@ use zerqon_plugin_api::native::{NativeCallbackContext, NativeSource};
 use zerqon_plugin_api::{Event, SenderKind};
 use zerqon_world::Dimension;
 
+mod inventory;
+mod gameplay;
+
 pub struct Builtin {
     pub name: &'static str,
     pub level: u8,
@@ -29,13 +32,29 @@ pub const BUILTINS: &[Builtin] = &[
     builtin("weather", 2, "/weather clear|rain|thunder [duration]"),
     builtin("difficulty", 2, "/difficulty [peaceful|easy|normal|hard]"),
     builtin("gamemode", 2, "/gamemode creative|survival [player]"),
+    builtin("defaultgamemode", 2, "/defaultgamemode survival|creative"),
+    builtin("clear", 2, "/clear [player]"),
+    builtin("gamerule",2,"/gamerule <rule> [value]"),
+    builtin("spawnpoint",2,"/spawnpoint [player] [x y z]"),
+    builtin("setworldspawn",2,"/setworldspawn [x y z] [yaw]"),
     builtin("give", 2, "/give <player> <item> [count 1..4096]"),
     builtin(
         "givebook",
         2,
         "/givebook <player> <namespace:key=level,...>",
     ),
-    builtin("xp", 2, "/xp set <player> <amount> levels"),
+    builtin("xp", 2, "/xp add|set|query <player> [amount] [points|levels]"),
+    builtin("experience", 2, "/experience add|set|query <player> [amount] [points|levels]"),
+    builtin("effect",2,"/effect give|clear <player> [effect] [seconds] [amplifier] [hideParticles]"),
+    builtin("enchant",2,"/enchant <player> <enchantment> [level]"),
+    builtin("damage",2,"/damage <player> <amount> [damageType]"),
+    builtin("title",2,"/title <player> title|subtitle|actionbar|times|clear|reset [value]"),
+    builtin("tellraw",2,"/tellraw <player> <message>"),
+    builtin("playsound",2,"/playsound <sound> [source] [player] [x y z] [volume] [pitch]"),
+    builtin("stopsound",2,"/stopsound <player> [source] [sound]"),
+    builtin("rotate",2,"/rotate <player> <yaw> <pitch>"),
+    builtin("swing",2,"/swing <player> [mainhand|offhand]"),
+    builtin("particle",2,"/particle <name> [x y z] [dx dy dz speed count]"),
     builtin("summon", 2, "/summon <entity> [x y z]"),
     builtin("setblock", 2, "/setblock <x> <y> <z> <block>"),
     builtin("fill", 2, "/fill <x1> <y1> <z1> <x2> <y2> <z2> <block>"),
@@ -85,6 +104,7 @@ fn help(level: u8, console: bool) -> String {
         .iter()
         .filter(|command| command.level <= level)
         .map(|command| match (console, command.name) {
+            (true, "clear") => "/clear <player>",
             (true, "tp") => "/tp <player> <x> <y> <z> | <player> <target>",
             (true, "teleport") => "/teleport <player> <x> <y> <z> | <player> <target>",
             _ => command.usage,
@@ -128,9 +148,29 @@ impl State {
         self.forget_disabled_rust_commands();
         let mut names: Vec<String> = client_names(level).collect();
         if let Ok(registered) = self.commands.lock() {
-            names.extend(registered.keys().cloned());
+            names.extend(
+                registered
+                    .iter()
+                    .filter(|(_, (_, permission))| level > 0 || permission.is_none())
+                    .map(|(name, _)| name.clone()),
+            );
+            if !registered.contains_key("?") {
+                names.push("?".into());
+            }
         }
         names
+    }
+
+    fn help_command(&self, source: CommandSource<'_>, level: u8, args: &[String]) -> Vec<String> {
+        if matches!(source, CommandSource::Console) && args.is_empty() {
+            return vec![console_help()];
+        }
+        let names = self.command_names(level);
+        let lines = crate::packets::commands::help_lines(&names, level, args);
+        if lines.is_empty() {
+            return vec!["Unknown command or insufficient permissions".into()];
+        }
+        lines
     }
 
     fn forget_commands(&self, owner: &str) {
@@ -183,10 +223,7 @@ impl State {
             return denied();
         }
         match command.name {
-            "help" => Ok(vec![match source {
-                CommandSource::Console => console_help(),
-                CommandSource::Player { .. } => help(level, false),
-            }]),
+            "help" => Ok(self.help_command(source, level, &args)),
             "version" => Ok(vec![format!(
                 "Zerqon {} | Minecraft 26.3 | teighto",
                 env!("CARGO_PKG_VERSION")
@@ -203,6 +240,9 @@ impl State {
             "difficulty" => self.difficulty_command(&args),
             "spark" => Ok(self.profiler.execute(&args, level >= 4).await?),
             "gamemode" => self.gamemode_command(source, command, &args).await,
+            "defaultgamemode" => self.default_mode_command(source, command, &args),
+            "clear" => self.clear_command(source, command, &args).await,
+            "gamerule"|"spawnpoint"|"setworldspawn"=>self.world_settings_command(source,command,&args).await,
             "give" => self.give_command(command, &args).await,
             "givebook" => {
                 let [target, spec] = &args[..] else {
@@ -220,22 +260,7 @@ impl State {
                     player.name
                 )])
             }
-            "xp" => {
-                let [operation, target, amount, unit] = &args[..] else {
-                    return usage(command);
-                };
-                if operation != "set" || unit != "levels" {
-                    return usage(command);
-                }
-                let player = self.online_player(target)?;
-                let levels = amount.parse::<u32>()?;
-                self.inventories
-                    .as_ref()
-                    .ok_or("Inventory service unavailable")?
-                    .set_levels(player.uuid, player.id, levels)
-                    .await?;
-                Ok(vec![format!("Set {} to {levels} levels", player.name)])
-            }
+            "xp"|"experience"|"effect"|"enchant"|"damage"|"title"|"tellraw"|"playsound"|"stopsound"|"rotate"|"swing"|"particle"=>self.gameplay_command(source,command,&args).await,
             "summon" => self.summon_command(source, command, &args).await,
             "setblock" => self.setblock_command(source, command, &args).await,
             "fill" => self.fill_command(source, command, &args).await,
@@ -255,8 +280,8 @@ impl State {
             "pardon-ip" => self.pardon_command(&args, true),
             "banlist" => self.banlist_command(&args),
             "whitelist" => self.whitelist_command(&args).await,
-            "op" => self.operator_command(&args, true).await,
-            "deop" => self.operator_command(&args, false).await,
+            "op" => self.operator_command(source, &args, true).await,
+            "deop" => self.operator_command(source, &args, false).await,
             "save-all" => self.save_command().await,
             "stop" => {
                 let _ = self.shutdown.send(true);
@@ -372,6 +397,25 @@ impl State {
             mixed::ItemAction::SetGameMode(mode),
         )
         .await?;
+        let key = match mode {
+            GameMode::Creative => "gameMode.creative",
+            GameMode::Survival => "gameMode.survival",
+        };
+        if matches!(source, CommandSource::Player {uuid,..} if uuid == player.uuid) {
+            self.notify_operators(source, "commands.gamemode.success.self", &[], Some(key))?;
+        } else {
+            self.players
+                .send_to(player.uuid, super::feedback::mode_changed(key))?;
+            self.notify_operators(
+                source,
+                "commands.gamemode.success.other",
+                &[&player.name],
+                Some(key),
+            )?;
+        }
+        if matches!(source, CommandSource::Player { .. }) {
+            return Ok(vec![]);
+        }
         Ok(vec![format!("Set {} to {label}", player.name)])
     }
 
@@ -401,9 +445,12 @@ impl State {
         let name = args[0].strip_prefix("minecraft:").unwrap_or(&args[0]);
         let kind = zerqon_entities::MobKind::from_name(name);
         if kind.is_none() && name != "tnt" {
-            return Ok(vec![
-                "Supported entities: pig, cow, sheep, chicken, zombie, spider, creeper, tnt".into(),
-            ]);
+            let names = zerqon_entities::MobKind::ALL
+                .map(|kind| kind.identifier().trim_start_matches("minecraft:"));
+            return Ok(vec![format!(
+                "Supported entities: {}, tnt",
+                names.join(", ")
+            )]);
         }
         let position = if args.len() == 4 {
             [
@@ -545,10 +592,12 @@ impl State {
             .get(&name)
             .cloned();
         let Some((plugin, permission)) = registered else {
+            if name == "?" {
+                return Ok(self.help_command(source, level, &args));
+            }
             // These are stdin fallbacks, never reserved command names or player aliases.
             if matches!(source, CommandSource::Console) && args.is_empty() {
                 match name.as_str() {
-                    "?" => return Ok(vec![console_help()]),
                     "ver" => return Ok(vec![crate::server::console_version()]),
                     "pl" => return self.plugins_report().await,
                     "mspt" => return Ok(vec![self.tick_report()]),
@@ -692,10 +741,17 @@ async fn console_aliases_defer_to_plugins_and_do_not_affect_players() {
         assert!(!is_builtin(name));
         assert!(!client_names(4).any(|s| s == name));
         assert_eq!(state.command(console, name).await.unwrap(), [expected]);
-        assert_eq!(
-            state.command(player, name).await.unwrap(),
-            ["Unknown command; use /help"]
-        );
+        if name == "?" {
+            let lines = state.command(player, name).await.unwrap();
+            assert_eq!(lines, state.command(player, "help").await.unwrap());
+            assert!(lines.len() > 1 && lines.iter().all(|line| line.starts_with('/')));
+            assert!(!lines.iter().any(|line| line.starts_with("/op ")));
+        } else {
+            assert_eq!(
+                state.command(player, name).await.unwrap(),
+                ["Unknown command; use /help"]
+            );
+        }
         // A registered Java owner must still take the plugin path when its host is unavailable.
         state
             .commands

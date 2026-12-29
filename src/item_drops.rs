@@ -34,6 +34,7 @@ struct Live {
     visible: HashMap<(Uuid, i32), BTreeMap<DropKey, i32>>,
     bytes: usize,
     pickup_cursor: Option<DropKey>,
+    hopper_cursor: Option<DropKey>,
 }
 pub struct ItemDrops {
     world: Arc<World>,
@@ -525,12 +526,76 @@ impl ItemDrops {
 }
 
 impl DropLease {
+    /// Inspect live positions while holding the same lease as player pickup.
+    /// The persisted spatial index can lag behind a moving item.
+    pub(crate) fn hopper_candidates(
+        &mut self,
+        hoppers: &BTreeSet<[i32; 3]>,
+    ) -> BTreeMap<[i32; 3], DropKey> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = self.live.hopper_cursor.map_or(Unbounded, Excluded);
+        let mut found = BTreeMap::new();
+        let mut cursor = None;
+        for (&key, item) in self
+            .live
+            .items
+            .range((start, Unbounded))
+            .chain(self.live.items.iter())
+            .take(self.live.items.len().min(1024))
+        {
+            cursor = Some(key);
+            let record = &item.record;
+            if record.owner.is_some() || record.pickup_delay == i16::MAX || record.health <= 0 {
+                continue;
+            }
+            let [x, y, z] = record.position.map(|p| p.floor() as i32);
+            for position in [[x, y, z], [x, y - 1, z]] {
+                if hoppers.contains(&position) && record.position[1] >= f64::from(position[1]) + 0.5
+                {
+                    found.entry(position).or_insert(key);
+                    break;
+                }
+            }
+        }
+        self.live.hopper_cursor = cursor;
+        found
+    }
+
+    /// Hopper collection has no player collector or take-item animation.
+    pub(crate) fn publish_hopper(
+        &mut self,
+        revision: u64,
+        replacements: Vec<(DropKey, Option<DropRecord>)>,
+    ) -> Result<()> {
+        let mut changed = BTreeSet::new();
+        for (key, next) in replacements {
+            if let Some(record) = next {
+                let item = self.live.items.get_mut(&key).ok_or("hopper item missing")?;
+                item.revision = revision;
+                item.record = record;
+                item.dirty = false;
+                changed.insert(key);
+            } else {
+                let item = self
+                    .live
+                    .items
+                    .remove(&key)
+                    .ok_or("collected item missing")?;
+                self.live.bytes = self.live.bytes.saturating_sub(item.cost);
+            }
+        }
+        self.service
+            .count
+            .store(self.live.items.len(), Ordering::Relaxed);
+        self.service.synchronize(&mut self.live, &changed, false)
+    }
+
     pub fn deliver_animal(
         &mut self,
         animal: Uuid,
         loot: zerqon_entities::AnimalDrop,
     ) -> Result<bool> {
-        let (primary, secondary) = loot.kind.loot();
+        let (primary, secondary) = loot.items();
         let store = self.service.world.storage();
         for (name, count) in [(Some(primary), loot.meat), (secondary, loot.leather)] {
             let Some(name) = name.filter(|_| count > 0) else {

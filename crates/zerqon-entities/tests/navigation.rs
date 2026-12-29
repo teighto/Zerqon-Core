@@ -39,10 +39,30 @@ fn each_supported_mob_uses_its_own_food_or_combat_behavior() {
     for kind in MobKind::ALL {
         let mut world = single_mob(kind);
         let target = player(10, 7.5, 0.5);
+        if kind == MobKind::SulfurCube {
+            assert!(kind.eats("minecraft:slime_ball"));
+            let mut jumps = 0;
+            for _ in 0..80 {
+                for event in world.tick(&FLOOR, &[target]) {
+                    match event {
+                        EntityChange::Sound {
+                            sound: zerqon_entities::MobSound::Jump,
+                            ..
+                        } => jumps += 1,
+                        EntityChange::AttackPlayer { .. } => {
+                            panic!("a bucket cube targeted a player")
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(jumps >= 2 && !world.get(9).unwrap().aggressive);
+            continue;
+        }
         let food = match kind {
             MobKind::Cow | MobKind::Sheep => Some("minecraft:wheat"),
             MobKind::Chicken => Some("minecraft:wheat_seeds"),
-            MobKind::Pig => Some("minecraft:carrot"),
+            MobKind::Pig | MobKind::Rabbit => Some("minecraft:carrot"),
             _ => None,
         };
         if let Some(item) = food {
@@ -72,7 +92,7 @@ fn each_supported_mob_uses_its_own_food_or_combat_behavior() {
         for _ in 0..180 {
             let changes = world.tick(&FLOOR, &[target]);
             acted = changes.iter().any(|e| match kind {
-                MobKind::Skeleton => matches!(e, EntityChange::ShootArrow { shooter:9, .. }),
+                MobKind::Skeleton | MobKind::Stray | MobKind::Bogged | MobKind::Parched => matches!(e, EntityChange::ShootArrow { shooter:9, .. }),
                 MobKind::Creeper => matches!(e, EntityChange::Exploded { id:9, .. }),
                 _ => matches!(e, EntityChange::AttackPlayer { attacker:9, player:10, damage } if *damage > 0.),
             });

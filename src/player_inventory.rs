@@ -28,8 +28,15 @@ pub const MAX_INVENTORY_SYNC_BYTES: usize = 256 * 1024;
 const CHECKPOINT_PERIOD: u64 = 100;
 const MENU_OPEN: u64 = 1 << 63;
 const _: () = assert!(zerqon_entities::MobKind::ALL.len() <= 63);
+mod admin;
 mod anvil;
+mod fishing;
+mod projectiles;
+pub(crate) mod ranged;
+pub(crate) use fishing::Rod;
+mod mob_bucket;
 pub(crate) use anvil::AnvilChange;
+pub(crate) use mob_bucket::MobTrade;
 
 #[derive(Debug, thiserror::Error)]
 pub enum InventoryServiceError {
@@ -447,6 +454,97 @@ impl MixedInventoryLease {
             return Err(zerqon_inventory::InventoryError::InteractionDenied.into());
         }
         let result = match id {
+            17 => {
+                use zerqon_inventory::{InventoryError, ItemError};
+                use zerqon_protocol::codec::get_varint;
+                let mut data = body;
+                let container = get_varint(&mut data).map_err(ItemError::from)?;
+                let index = usize::try_from(get_varint(&mut data).map_err(ItemError::from)?)
+                    .map_err(|_| InventoryError::InvalidButton)?;
+                let menu = record
+                    .menu
+                    .as_mut()
+                    .filter(|menu| menu.id == container)
+                    .ok_or(InventoryError::WrongContainer)?;
+                if !data.is_empty() {
+                    return Err(InventoryError::InvalidButton.into());
+                }
+                let selected = match &mut menu.kind {
+                    crate::menus::MenuKind::Workstation {
+                        kind: zerqon_inventory::Workstation::Enchanting,
+                        power,
+                        ..
+                    } => {
+                        let mut offers = catalog.enchanting_offers(
+                            &record.table[0],
+                            *power,
+                            record.enchantment_seed,
+                        )?;
+                        let offer = offers
+                            .get_mut(index)
+                            .and_then(Option::take)
+                            .ok_or(InventoryError::InvalidButton)?;
+                        if !policy.creative {
+                            let cost = (index + 1) as u8;
+                            let lapis = record.table[1]
+                                .as_ref()
+                                .filter(|s| {
+                                    s.count() >= cost
+                                        && Some(s.item())
+                                            == catalog.item_id("minecraft:lapis_lazuli")
+                                })
+                                .ok_or(InventoryError::InteractionDenied)?;
+                            if crate::menus::experience_level(record.experience)
+                                < u32::from(offer.cost)
+                            {
+                                return Err(InventoryError::InteractionDenied.into());
+                            }
+                            record.experience =
+                                crate::menus::spend_levels(record.experience, u32::from(cost))
+                                    .ok_or(InventoryError::InteractionDenied)?;
+                            record.table[1] = if lapis.count() == cost {
+                                None
+                            } else {
+                                Some(lapis.with_count(lapis.count() - cost)?)
+                            };
+                        }
+                        record.table[0] = Some(offer.output);
+                        record.enchantment_seed = Uuid::new_v4().as_u128() as i32;
+                        menu.view = Default::default();
+                        record.inventory.advance_state_id();
+                        return Ok(Vec::new());
+                    }
+                    crate::menus::MenuKind::Stonecutter { selected, .. } => {
+                        if crafting
+                            .stonecutting
+                            .output(&record.table[0], Some(index))
+                            .is_none()
+                        {
+                            return Err(InventoryError::InvalidButton.into());
+                        }
+                        selected
+                    }
+                    crate::menus::MenuKind::Workstation {
+                        kind: zerqon_inventory::Workstation::Loom,
+                        selected,
+                        ..
+                    } => {
+                        if index
+                            >= crafting
+                                .workstations
+                                .loom_options(catalog, &record.table[..3])?
+                        {
+                            return Err(InventoryError::InvalidButton.into());
+                        }
+                        selected
+                    }
+                    _ => return Err(InventoryError::WrongContainer.into()),
+                };
+                *selected = Some(index);
+                menu.view = Default::default();
+                record.inventory.advance_state_id();
+                return Ok(Vec::new());
+            }
             18 => {
                 let request = decode_click(body, catalog, DecodeLimits::default())?;
                 if let Some(menu) = &mut record.menu {
@@ -456,6 +554,73 @@ impl MixedInventoryLease {
                         return Err(zerqon_inventory::InventoryError::WrongContainer.into());
                     }
                     let layout = menu.layout();
+                    if layout == zerqon_inventory::MenuLayout::Brewing {
+                        let effects = record.inventory.click_brewing(
+                            zerqon_inventory::MenuSlots {
+                                contents: &mut menu.contents,
+                                view: &mut menu.view,
+                                layout,
+                            },
+                            catalog,
+                            &request,
+                            policy,
+                            &crafting.workstations.brewing,
+                        )?;
+                        let progress =
+                            menu.cooking
+                                .as_mut()
+                                .ok_or(InventoryServiceError::Unavailable(
+                                    "missing brewing progress",
+                                ))?;
+                        crafting.workstations.brewing.invalidate(
+                            catalog,
+                            &menu.contents,
+                            progress,
+                        )?;
+                        return Ok(effects.drops);
+                    }
+                    if let crate::menus::MenuKind::Workstation { kind, selected, .. } =
+                        &mut menu.kind
+                    {
+                        let (effects, cost) = record.inventory.click_workstation(
+                            zerqon_inventory::MenuSlots {
+                                contents: &mut record.table[..kind.inputs()],
+                                view: &mut menu.view,
+                                layout,
+                            },
+                            catalog,
+                            &request,
+                            policy,
+                            &crafting.workstations,
+                            selected,
+                        )?;
+                        if cost > 0 {
+                            let half = cost.div_ceil(2);
+                            let points =
+                                half + (Uuid::new_v4().as_u128() % u128::from(half)) as u32;
+                            record.experience = record
+                                .experience
+                                .checked_add(points)
+                                .filter(|value| *value <= i32::MAX as u32)
+                                .ok_or(InventoryServiceError::Limit("player experience limit"))?;
+                        }
+                        return Ok(effects.drops);
+                    }
+                    if let crate::menus::MenuKind::Stonecutter { selected, .. } = &mut menu.kind {
+                        let effects = record.inventory.click_stonecutter(
+                            zerqon_inventory::MenuSlots {
+                                contents: &mut record.table[..1],
+                                view: &mut menu.view,
+                                layout,
+                            },
+                            catalog,
+                            &request,
+                            policy,
+                            &crafting.stonecutting,
+                            selected,
+                        )?;
+                        return Ok(effects.drops);
+                    }
                     let cooking = menu.cooking_kind();
                     let contents = if layout == zerqon_inventory::MenuLayout::Crafting {
                         &mut record.table
@@ -486,10 +651,15 @@ impl MixedInventoryLease {
                     )?
                 }
             }
-            57 if record
-                .menu
-                .as_ref()
-                .is_some_and(|menu| menu.layout() == zerqon_inventory::MenuLayout::Anvil) =>
+            57 if record.menu.as_ref().is_some_and(|menu| {
+                matches!(
+                    menu.layout(),
+                    zerqon_inventory::MenuLayout::Anvil
+                        | zerqon_inventory::MenuLayout::Stonecutter
+                        | zerqon_inventory::MenuLayout::Workstation(_)
+                        | zerqon_inventory::MenuLayout::Brewing
+                )
+            }) =>
             {
                 return Err(zerqon_inventory::InventoryError::WrongContainer.into());
             }
@@ -658,7 +828,9 @@ impl<'lease> MixedPlayerGuard<'lease> {
             || durable.record.table != current.record.table
             || durable.record.location != current.record.location
             || durable.record.experience != current.record.experience
+            || durable.record.enchantment_seed != current.record.enchantment_seed
             || durable.record.respawn_bed != current.record.respawn_bed
+            || durable.record.forced_spawn != current.record.forced_spawn
         {
             return Err(crate::managed_tasks::CleanupError(
                 "mixed player snapshot diverged from the locked session".into(),
@@ -781,14 +953,61 @@ impl InventoryService {
         Arc::clone(&self.crafting)
     }
     pub async fn checkpoint_all(self: &Arc<Self>) -> Result<(), InventoryServiceError> {
-        self.checkpoint_batch(None).await
+        self.checkpoint_batch(None).await?;
+        self.export_player_data(None).await
     }
 
     pub(crate) async fn checkpoint_tick(
         self: &Arc<Self>,
         tick: u64,
     ) -> Result<(), InventoryServiceError> {
-        self.checkpoint_batch(Some(tick % CHECKPOINT_PERIOD)).await
+        self.checkpoint_batch(Some(tick % CHECKPOINT_PERIOD))
+            .await?;
+        self.export_player_data(Some(tick)).await
+    }
+
+    // Export at most one bucket every five ticks, staggered across five minutes.
+    // The database checkpoints remain independent and far more frequent.
+    async fn export_player_data(
+        self: &Arc<Self>,
+        tick: Option<u64>,
+    ) -> Result<(), InventoryServiceError> {
+        if tick.is_some_and(|t| !t.is_multiple_of(5)) {
+            return Ok(());
+        }
+        let sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?
+            .values()
+            .filter(|s| {
+                !s.closed.load(Ordering::Acquire)
+                    && tick.is_none_or(|t| s.id as u64 % 1200 == (t / 5) % 1200)
+            })
+            .cloned()
+            .collect();
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        let service = self.clone();
+        let result=tokio::task::spawn_blocking(move ||{
+            let mut failed=false;
+            for session in sessions {
+                let _stripe=service.stripes[stripe(session.uuid)].lock().map_err(|_|InventoryServiceError::Unavailable("inventory I/O lock poisoned"))?;
+                let snapshot=session.inventory.lock().map_err(|_|InventoryServiceError::Unavailable("inventory lock poisoned"))?.as_ref().map(|p|p.0.clone());
+                if let Some(record)=snapshot && let Err(error)=service.store.export_dat(session.uuid,&record){
+                    tracing::warn!(%error,"Could not export playerdata; the world record remains authoritative");
+                    failed=true;
+                }
+            }
+            Ok::<_,InventoryServiceError>(failed)
+        }).await??;
+        if result && tick.is_none() {
+            return Err(InventoryServiceError::Unavailable(
+                "one or more playerdata exports failed",
+            ));
+        }
+        Ok(())
     }
 
     async fn checkpoint_batch(
@@ -877,7 +1096,7 @@ impl InventoryService {
             Ok(state)
                 if state
                     .as_ref()
-                    .is_none_or(|p| p.0.record.location == Some(location)) =>
+                    .is_none_or(|p| p.0.record.location.as_ref() == Some(&location)) =>
             {
                 return Ok(false);
             }
@@ -974,7 +1193,7 @@ impl InventoryService {
             let Some(player) = locked.as_ref() else {
                 continue;
             };
-            if player.0.record.location == Some(location) {
+            if player.0.record.location.as_ref() == Some(&location) {
                 continue;
             }
             let mut candidate = player.0.clone();
@@ -1047,7 +1266,7 @@ impl InventoryService {
             } else {
                 service.players.saved_location(session.uuid, session.id)?
             };
-            if current.0.record.location != Some(location) {
+            if current.0.record.location.as_ref() != Some(&location) {
                 let mut next = current.0.record.clone();
                 next.location = Some(location);
                 let revision = storage_result(
@@ -1117,6 +1336,7 @@ impl InventoryService {
                 continue;
             }
             let mut changed = false;
+            let mut slot_changed = false;
             let width = crate::menus::container_slots(block);
             for (part, position) in other.iter().enumerate() {
                 if let Some(source_part) = positions.iter().position(|p| p == position) {
@@ -1124,6 +1344,7 @@ impl InventoryService {
                     if &menu.contents[part * width..part * width + width] != data {
                         menu.contents[part * width..part * width + width].clone_from_slice(data);
                         changed = true;
+                        slot_changed = true;
                     }
                     if menu.cooking != source.cooking {
                         menu.cooking = source.cooking.clone();
@@ -1132,6 +1353,9 @@ impl InventoryService {
                 }
             }
             if changed {
+                if slot_changed && block == "minecraft:brewing_stand" {
+                    player.0.record.inventory.advance_state_id();
+                }
                 let (batch, _) =
                     record_packets(session.id, &player.0.record, &self.catalog, &self.crafting)?;
                 let generation = session.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1402,6 +1626,20 @@ impl InventoryService {
         Ok(sound)
     }
 
+    pub(crate) async fn wear_shield(self:&Arc<Self>,uuid:Uuid,id:i32,slot:u8,cost:u32)->Result<bool,InventoryServiceError>{
+        let session=self.session_of(uuid,id)?;
+        let (batch,broke)=self.change_with_result(session,None,move|inv,catalog|{
+            let Some(stack)=inv.slots()[slot as usize].as_ref() else{return Ok(false)};
+            if catalog.item(stack.item())?.key!="minecraft:shield" || inv.0.record.game_mode==GameMode::Creative{return Ok(false)}
+            let worn=crate::ignition_item::wear_item(catalog,stack,cost)?;
+            let broken=worn.is_none();
+            inv.set_slot(catalog,i16::from(slot),worn)?;
+            Ok(broken)
+        }).await?;
+        self.players.dispatch_batches(vec![(uuid,id,batch)])?;
+        Ok(broke)
+    }
+
     /// Wears the main-hand weapon after a landed hit, as its `minecraft:weapon` component says.
     pub async fn wear_weapon(
         self: &Arc<Self>,
@@ -1484,6 +1722,52 @@ impl InventoryService {
                 .map_err(|_| InventoryServiceError::Unavailable("wear lock poisoned"))?,
         );
         Ok(broken)
+    }
+
+    pub(crate) async fn enchant_main_hand(self:&Arc<Self>,uuid:Uuid,id:i32,key:String,level:u8)->Result<(),InventoryServiceError>{
+        let session=self.session_of(uuid,id)?;
+        let batch=self.change(session,move|inv,catalog|{
+            let index=36+usize::from(inv.selected());
+            let stack=inv.slots()[index].as_ref().ok_or(InventoryServiceError::Unavailable("Hold an item in your hand"))?;
+            let next=catalog.enchant_held(stack,&key,level)?;
+            inv.set_slot(catalog,index as i16,Some(next))?;
+            Ok(())
+        }).await?;
+        self.players.dispatch_batches(vec![(uuid,id,batch)])?;
+        Ok(())
+    }
+
+    pub(crate) async fn experience_command(self:&Arc<Self>,uuid:Uuid,id:i32,action:&str,levels:bool,value:i32)->Result<u32,InventoryServiceError>{
+        let session=self.session_of(uuid,id)?;
+        if action=="query"{
+            let guard=session.inventory.lock().map_err(|_|InventoryServiceError::Unavailable("inventory lock poisoned"))?;
+            let total=guard.as_ref().ok_or(InventoryServiceError::Unavailable("inventory is loading"))?.0.record.experience;
+            return Ok(if levels{crate::menus::experience_level(total)}else{crate::menus::experience_points(total)})
+        }
+        let add=action=="add";
+        let (batch,n)=self.change_with_result(session,None,move|inv,_|{
+            let current=inv.0.record.experience;
+            let mut next=if levels {crate::menus::experience_level(current)} else {current};
+            next=if add{next.saturating_add_signed(value)}else{u32::try_from(value).map_err(|_|InventoryServiceError::Limit("negative experience"))?};
+            let total=if levels{
+                crate::menus::at_level(current,next)
+            }else if add{Some(next)}else{crate::menus::set_points(current,next)};
+            inv.0.record.experience=total.filter(|n|*n<=i32::MAX as u32).ok_or(InventoryServiceError::Limit("experience exceeds level or protocol limit"))?;
+            Ok(next)
+        }).await?;
+        self.players.dispatch_batches(vec![(uuid,id,batch)])?;
+        Ok(n)
+    }
+
+    pub(crate) async fn set_spawnpoint(self:&Arc<Self>,uuid:Uuid,id:i32,pos:[i32;3])->Result<(),InventoryServiceError>{
+        let session=self.session_of(uuid,id)?;
+        let batch=self.change(session,move|inv,_|{
+            inv.0.record.respawn_bed=Some(pos);
+            inv.0.record.forced_spawn=true;
+            Ok(())
+        }).await?;
+        self.players.dispatch_batches(vec![(uuid,id,batch)])?;
+        Ok(())
     }
 
     pub async fn set_levels(
@@ -1607,6 +1891,19 @@ impl InventoryService {
             + Send
             + 'static,
     {
+        self.change_with_result(session, None, operation)
+            .await
+            .map(|(batch, ())| batch)
+    }
+
+    async fn change_with_result<T: Send + 'static>(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        undo: Option<InventoryRevision>,
+        operation: impl FnOnce(&mut SessionInventory, &ItemCatalog) -> Result<T, InventoryServiceError>
+        + Send
+        + 'static,
+    ) -> Result<(PacketBatch, T), InventoryServiceError> {
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
         let permit = Arc::clone(&self.inflight)
             .acquire_owned()
@@ -1623,14 +1920,25 @@ impl InventoryService {
             ensure_open(&session)?;
             let mut current=session.inventory.lock().map_err(|_|InventoryServiceError::Unavailable("inventory lock poisoned"))?;
             let mut candidate=current.as_ref().ok_or(InventoryServiceError::Unavailable("inventory is loading"))?.clone();
-            operation(&mut candidate,&catalog)?;
+            if undo.is_some_and(|revision| revision.uuid != session.uuid
+                || revision.entity_id != session.id
+                || revision.generation != session.generation.load(Ordering::Relaxed)) {
+                return Err(InventoryServiceError::Unavailable("inventory changed before rollback"));
+            }
+            let result = operation(&mut candidate,&catalog)?;
             let (packets,equipment)=record_packets(session.id,&candidate.0.record,&catalog,&crafting)?;
             let generation=session.generation.load(Ordering::Relaxed).checked_add(1).ok_or(InventoryServiceError::Limit("session generation exhausted"))?;
             let previous=current.as_ref().ok_or(InventoryServiceError::Unavailable("inventory is loading"))?;
             if previous.slots()!=candidate.slots()||previous.cursor()!=candidate.cursor()||previous.selected()!=candidate.selected()
+                || previous.0.record.table != candidate.0.record.table
                 || previous.0.record.experience != candidate.0.record.experience
+                || previous.0.record.enchantment_seed != candidate.0.record.enchantment_seed
+                || previous.0.record.respawn_bed != candidate.0.record.respawn_bed || previous.0.record.forced_spawn != candidate.0.record.forced_spawn
                 || previous.0.record.location != candidate.0.record.location || previous.0.record.game_mode != candidate.0.record.game_mode || previous.0.record.previous_game_mode != candidate.0.record.previous_game_mode {
-                session.rate.lock().map_err(|_|InventoryServiceError::Unavailable("rate limiter poisoned"))?.admit(Instant::now())?;
+                // A failed operation must be reversible even on the last allowed write.
+                if undo.is_none() {
+                    session.rate.lock().map_err(|_|InventoryServiceError::Unavailable("rate limiter poisoned"))?.admit(Instant::now())?;
+                }
                 candidate.0.revision = storage_result(&store, store.save(session.uuid,previous.0.revision,&candidate.0.record))?;
             }
             let tick_view=equipment.tick_view(&candidate.0.record);
@@ -1639,23 +1947,23 @@ impl InventoryService {
             session.generation.store(generation,Ordering::Release);
             drop(current);
             if let Err(error)=publish_equipment(&players,session.uuid,session.id,equipment) { tracing::warn!(%error,uuid=%session.uuid,"Inventory committed but equipment delivery failed"); }
-            Ok::<_,InventoryServiceError>(packets.with_inventory_revision(InventoryRevision{uuid:session.uuid,entity_id:session.id,generation}))
+            Ok::<_,InventoryServiceError>((packets.with_inventory_revision(InventoryRevision{uuid:session.uuid,entity_id:session.id,generation}), result))
         }).await
     }
 }
 impl InventoryHandle {
-    pub fn respawn_bed(&self) -> Result<Option<[i32; 3]>, InventoryServiceError> {
+    pub fn respawn_bed(&self) -> Result<Option<([i32; 3],bool)>, InventoryServiceError> {
         let guard = self
             .session
             .inventory
             .lock()
             .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
-        Ok(guard
+        let record=&guard
             .as_ref()
             .ok_or(InventoryServiceError::Unavailable("inventory is loading"))?
             .0
-            .record
-            .respawn_bed)
+            .record;
+        Ok(record.respawn_bed.map(|pos|(pos,record.forced_spawn)))
     }
     pub fn saved_location(
         &self,
@@ -1670,7 +1978,8 @@ impl InventoryHandle {
             .ok_or(InventoryServiceError::Unavailable("inventory is loading"))?
             .0
             .record
-            .location)
+            .location
+            .clone())
     }
     pub fn has_pending_table(&self) -> Result<bool, InventoryServiceError> {
         let current = self
@@ -1857,10 +2166,14 @@ impl InventoryHandle {
                         &store,
                         store.save(session.uuid, candidate.0.revision, &candidate.0.record),
                     )?;
+                    let export=candidate.0.clone();
                     *current = Some(candidate);
                     session.tick_view.store(0, Ordering::Release);
                     session.generation.store(generation, Ordering::Release);
                     drop(current);
+                    if let Err(error)=store.export_dat(session.uuid,&export){
+                        tracing::warn!(%error,"Could not export playerdata at disconnect; player retained in world database");
+                    }
                     publish_equipment(&players, session.uuid, session.id, equipment)?;
                     Ok::<_, InventoryServiceError>(())
                 })
@@ -1953,49 +2266,6 @@ impl InventoryHandle {
                 .food(stack.item())
                 .map(|food| (slot, stack.clone(), food.clone()))
         }))
-    }
-    pub async fn consume_hand(
-        &self,
-        hand: zerqon_inventory::Hand,
-        expected: zerqon_inventory::ItemStack,
-    ) -> Result<(), InventoryServiceError> {
-        let batch = self
-            .service
-            .change(Arc::clone(&self.session), move |current, catalog| {
-                let index = match hand {
-                    zerqon_inventory::Hand::Main => 36 + usize::from(current.selected()),
-                    zerqon_inventory::Hand::Off => 45,
-                };
-                if current.slots()[index].as_ref() != Some(&expected) {
-                    return Err(InventoryServiceError::Unavailable("held item changed"));
-                }
-                if current.0.record.game_mode == GameMode::Creative {
-                    return Ok(());
-                }
-                let stack = if expected.count() > 1 {
-                    Some(expected.with_count(expected.count() - 1)?)
-                } else {
-                    None
-                };
-                current.creative_set(
-                    catalog,
-                    &zerqon_inventory::CreativeSlotRequest {
-                        slot: index as i16,
-                        stack,
-                    },
-                    zerqon_inventory::InventoryPolicy {
-                        creative: true,
-                        can_interact: true,
-                        allow_drops: false,
-                    },
-                )?;
-                Ok(())
-            })
-            .await?;
-        self.service
-            .players
-            .dispatch_batches(vec![(self.session.uuid, self.session.id, batch)])?;
-        Ok(())
     }
     pub fn allow_outbound(&self, batch: &PacketBatch) -> bool {
         batch.inventory_revision().is_none_or(|revision| {
@@ -2243,6 +2513,10 @@ fn record_packets(
                 match menu.layout() {
                     zerqon_inventory::MenuLayout::Crafting => &record.table,
                     zerqon_inventory::MenuLayout::Anvil => &record.table[..2],
+                    zerqon_inventory::MenuLayout::Stonecutter => &record.table[..1],
+                    zerqon_inventory::MenuLayout::Workstation(kind) => {
+                        &record.table[..kind.inputs()]
+                    }
                     _ => &menu.contents,
                 },
                 menu.layout(),
@@ -2251,6 +2525,22 @@ fn record_packets(
             )?;
             if let Some(offer) = &menu.offer {
                 slots[2] = Some(offer.client_preview(catalog)?);
+            }
+            if let crate::menus::MenuKind::Workstation { kind, selected, .. } = menu.kind
+                && kind.has_result()
+            {
+                slots[kind.inputs()] = crafting.workstations.preview(
+                    catalog,
+                    kind,
+                    &record.table[..kind.inputs()],
+                    selected,
+                )?;
+            }
+            if let crate::menus::MenuKind::Stonecutter { selected, .. } = menu.kind {
+                slots[1] = crafting
+                    .stonecutting
+                    .output(&record.table[0], selected)
+                    .cloned();
             }
             Ok::<_, zerqon_inventory::InventoryError>(slots)
         })
@@ -2272,6 +2562,56 @@ fn record_packets(
         ));
     }
     let mut batch = vec![content.into(), held.into()];
+    if let Some(menu) = &record.menu
+        && let crate::menus::MenuKind::Workstation {
+            kind,
+            selected,
+            power,
+            ..
+        } = menu.kind
+    {
+        let property = match kind {
+            zerqon_inventory::Workstation::Enchanting => {
+                let offers =
+                    catalog.enchanting_offers(&record.table[0], power, record.enchantment_seed)?;
+                batch.push(
+                    crate::menus::property_packet(menu.id, 3, record.enchantment_seed as i16)
+                        .into(),
+                );
+                for (i, offer) in offers.iter().enumerate() {
+                    let (cost, clue, level) = offer.as_ref().map_or((0, -1, -1), |entry| {
+                        (
+                            i16::from(entry.cost),
+                            entry.clue_id,
+                            i16::from(entry.clue_level),
+                        )
+                    });
+                    for (offset, value) in [(0, cost), (4, clue), (7, level)] {
+                        batch.push(
+                            crate::menus::property_packet(menu.id, offset + i as i16, value).into(),
+                        );
+                    }
+                }
+                None
+            }
+            zerqon_inventory::Workstation::Loom => Some(selected.map_or(-1, |index| index as i16)),
+            zerqon_inventory::Workstation::Smithing => Some(i16::from(
+                record.table[..3].iter().all(Option::is_some)
+                    && contents.as_ref().is_some_and(|slots| slots[3].is_none()),
+            )),
+            zerqon_inventory::Workstation::Grindstone => None,
+        };
+        if let Some(value) = property {
+            batch.push(crate::menus::property_packet(menu.id, 0, value).into());
+        }
+    }
+    if let Some(menu) = &record.menu
+        && let crate::menus::MenuKind::Stonecutter { selected, .. } = menu.kind
+    {
+        batch.push(
+            crate::menus::property_packet(menu.id, 0, selected.map_or(-1, |id| id as i16)).into(),
+        );
+    }
     if let Some(menu) = &record.menu
         && menu.layout() == zerqon_inventory::MenuLayout::Anvil
     {
@@ -2295,19 +2635,37 @@ fn record_packets(
     if let Some(menu) = &record.menu
         && let Some(progress) = &menu.cooking
     {
-        for (index, value) in [
-            progress.fuel_left,
-            progress.fuel_total,
-            progress.elapsed,
-            progress.total,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let values = if menu.layout() == zerqon_inventory::MenuLayout::Brewing {
+            let remaining = if progress.recipe.is_some() {
+                progress.total.saturating_sub(progress.elapsed)
+            } else {
+                0
+            };
+            [
+                remaining,
+                progress.fuel_left,
+                progress.total,
+                progress.fuel_total,
+            ]
+        } else {
+            [
+                progress.fuel_left,
+                progress.fuel_total,
+                progress.elapsed,
+                progress.total,
+            ]
+        };
+        for (index, value) in values.into_iter().enumerate() {
             batch.push(crate::menus::property_packet(menu.id, index as i16, value as i16).into());
         }
     }
     batch.push(crate::menus::experience_packet(record.experience).into());
+    let held = inventory
+        .selected_stack()
+        .as_ref()
+        .map(|stack| catalog.item(stack.item()).map(|item| item.key.as_str()))
+        .transpose()?;
+    batch.push(crate::combat::attributes(id, record.game_mode, held).into());
     batch.push(equipment.packet.clone());
     if batch.iter().map(Bytes::len).sum::<usize>() > MAX_INVENTORY_SYNC_BYTES {
         return Err(InventoryServiceError::Limit(
@@ -2333,15 +2691,53 @@ fn equipment(
         encode_server_stack(&inventory.slots()[index], catalog, &mut packet)?;
     }
     let mut armor = crate::players::ArmorStats::default();
+    if let Some(chest) = &inventory.slots()[6]
+        && catalog.item(chest.item())?.key == "minecraft:elytra"
+    {
+        let damage = catalog.effective_component(chest, "minecraft:damage")?.and_then(|v| v.as_u64()).unwrap_or(0);
+        let maximum = catalog.effective_component(chest, "minecraft:max_damage")?.and_then(|v| v.as_u64()).unwrap_or(432);
+        armor.elytra = damage.saturating_add(1) < maximum;
+    }
+    let enchantments=catalog.component_id("minecraft:enchantments");
+    let level=|stack:&ItemStack,name:&str|{
+        if let Some(zerqon_inventory::ComponentValue::Enchantments(values))=enchantments.and_then(|id|stack.patch().added().get(&id)){
+            values.get(name).copied().unwrap_or_default()
+        }else{0}
+    };
+    for (hand,slot) in [36+inventory.selected(),45].into_iter().enumerate(){
+        if let Some(stack)=&inventory.slots()[usize::from(slot)]{
+            let key=&catalog.item(stack.item())?.key;
+            if key=="minecraft:shield" {armor.shield_slots[hand]=Some(slot);}
+            if hand==0{
+                armor.axe=key.ends_with("_axe");
+                armor.sharpness=level(stack,"minecraft:sharpness");
+                armor.fire_aspect=level(stack,"minecraft:fire_aspect");
+                armor.knockback=level(stack,"minecraft:knockback").min(10);
+            }
+        }
+    }
     for index in 5..=8 {
         if let Some(stack) = &inventory.slots()[index]
             && let Some(piece) = catalog.armor(stack.item())
             && piece.slot.index() == index
         {
             armor.defense += piece.defense;
+            armor.protection=armor.protection.saturating_add(level(stack,"minecraft:protection"));
+            armor.fire_protection=armor.fire_protection.saturating_add(level(stack,"minecraft:fire_protection").saturating_mul(2));
+            armor.blast_protection=armor.blast_protection.saturating_add(level(stack,"minecraft:blast_protection").saturating_mul(2));
+            armor.projectile_protection=armor.projectile_protection.saturating_add(level(stack,"minecraft:projectile_protection").saturating_mul(2));
+            if index==8{armor.feather_falling=level(stack,"minecraft:feather_falling").saturating_mul(3);}
+            if index==5{armor.respiration=level(stack,"minecraft:respiration");}
             armor.toughness += piece.toughness;
             armor.knockback_resistance += piece.knockback_resistance;
             armor.worn |= piece.wears && catalog.item(stack.item())?.max_damage.is_some();
+            armor.freeze_immune |= matches!(
+                catalog.item(stack.item())?.key.as_str(),
+                "minecraft:leather_boots"
+                    | "minecraft:leather_leggings"
+                    | "minecraft:leather_chestplate"
+                    | "minecraft:leather_helmet"
+            );
         }
     }
     let mut food_mask = 0;
@@ -2496,6 +2892,8 @@ mod tests {
             table_recipes: zerqon_inventory::CraftingRecipes::default(),
             remainders: zerqon_inventory::CraftingRemainders::default(),
             cooking: zerqon_inventory::CookingBook::default(),
+            stonecutting: zerqon_inventory::StonecuttingBook::default(),
+            workstations: zerqon_inventory::WorkstationBook::default(),
         })
     }
 
@@ -2828,17 +3226,17 @@ mod tests {
                 .map(|(kind, _)| kind)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(targets(), vec![MobKind::Pig, MobKind::Cow, MobKind::Sheep]);
+        assert_eq!(targets(), vec![MobKind::Pig, MobKind::Cow, MobKind::Sheep, MobKind::Rabbit]);
         assert_eq!(service.open_menus().unwrap(), vec![(uuid, player.id())]);
         release_tx.send(()).unwrap();
         task.await.unwrap().unwrap();
-        assert_eq!(targets(), vec![MobKind::Pig]);
+        assert_eq!(targets(), vec![MobKind::Pig,MobKind::Rabbit]);
         handle.close_and_drain().await.unwrap();
         assert!(targets().is_empty());
         assert!(service.open_menus().unwrap().is_empty());
         drop(handle);
         let restored = service.open(uuid, player.id()).await.unwrap();
-        assert_eq!(targets(), vec![MobKind::Pig]);
+        assert_eq!(targets(), vec![MobKind::Pig,MobKind::Rabbit]);
         restored.close_and_drain().await.unwrap();
     }
 

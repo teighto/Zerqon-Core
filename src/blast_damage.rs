@@ -25,6 +25,16 @@ pub struct PreparedBlast {
     mobs: Vec<(i32, Uuid)>,
 }
 
+impl PreparedBlast {
+    pub(crate) fn tnt_impulse(&self, position: [f64; 3]) -> Option<[f64; 3]> {
+        // Primed TNT is pushed from its feet, unlike living entities.
+        self.view
+            .as_ref()?
+            .effect(self.center, position, [crate::tnt_physics::SIZE; 2], 0.0)
+            .map(|effect| effect.impulse)
+    }
+}
+
 pub struct BlastDamage {
     world: Arc<World>,
     players: WorldPlayers,
@@ -51,6 +61,14 @@ impl BlastDamage {
     }
 
     pub async fn prepare(&self, center: [f64; 3]) -> Result<PreparedBlast> {
+        self.prepare_with_tnt(center, false).await
+    }
+
+    pub(crate) async fn prepare_with_tnt(
+        &self,
+        center: [f64; 3],
+        has_tnt: bool,
+    ) -> Result<PreparedBlast> {
         if center
             .iter()
             .any(|value| !value.is_finite() || value.abs() > 30_000_016.0)
@@ -66,7 +84,7 @@ impl BlastDamage {
             .map(|mobs| mobs.blast_targets(center))
             .transpose()?
             .unwrap_or_default();
-        let view = if players.is_empty() && mobs.is_empty() {
+        let view = if !has_tnt && players.is_empty() && mobs.is_empty() {
             None
         } else {
             let min_x = ((center[0] - RADIUS - 1.0).floor() as i32).div_euclid(16);

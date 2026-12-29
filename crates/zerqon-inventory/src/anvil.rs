@@ -51,31 +51,35 @@ impl AnvilOffer {
     }
 }
 
-fn component<'a>(c: &ItemCatalog, stack: &'a ItemStack, key: &str) -> Option<&'a ComponentValue> {
+pub(crate) fn component<'a>(
+    c: &ItemCatalog,
+    stack: &'a ItemStack,
+    key: &str,
+) -> Option<&'a ComponentValue> {
     stack.patch().added().get(&c.component_id(key)?)
 }
 
-fn set(
+pub(crate) fn set(
     c: &ItemCatalog,
     patch: &mut ValidatedPatch,
     value: ComponentValue,
 ) -> Result<(), ItemError> {
     let id = c
         .component_id(value.key())
-        .ok_or(ItemError::Invalid("missing anvil component"))?;
+        .ok_or(ItemError::Invalid("missing item component"))?;
     patch.removed.remove(&id);
     patch.added.insert(id, value);
     Ok(())
 }
 
-fn damage(c: &ItemCatalog, stack: &ItemStack) -> u32 {
+pub(crate) fn damage(c: &ItemCatalog, stack: &ItemStack) -> u32 {
     match component(c, stack, "minecraft:damage") {
         Some(ComponentValue::Damage(value)) => *value,
         _ => 0,
     }
 }
 
-fn max_damage(c: &ItemCatalog, stack: &ItemStack) -> Result<Option<u32>, ItemError> {
+pub(crate) fn max_damage(c: &ItemCatalog, stack: &ItemStack) -> Result<Option<u32>, ItemError> {
     if let Some(id) = c.component_id("minecraft:max_damage") {
         if stack.patch().removed().contains(&id) {
             return Ok(None);
@@ -94,7 +98,7 @@ fn repair_cost(c: &ItemCatalog, stack: &ItemStack) -> u32 {
     }
 }
 
-fn levels<'a>(
+pub(crate) fn levels<'a>(
     c: &ItemCatalog,
     stack: &'a ItemStack,
     book: bool,

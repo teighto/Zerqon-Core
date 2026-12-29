@@ -1,36 +1,67 @@
 # zerqon-entities
 
-Bounded simulation with persisted identities and movement for pigs, cows, sheep, chickens, zombies, spiders, creepers, skeletons, zombified piglins and endermen. Terrain collision uses the static boxes from `zerqon-blocks`, including slabs, stairs and shapes that extend outside their block cell.
+<a id="по-русски"></a>
 
-Animal feeding uses `feed`: an adult enters love mode for 600 ticks, while feeding a baby advances its age by the original 26.3 feeding formula. It does not heal health. After 60 courtship ticks and within three blocks, `breeding_pairs` returns eligible pairs. The caller allocates a unique child identity, calls `breed` and persists the child and both parents before publishing changes. A new child starts at age -24,000; parents enter a 6,000-tick cooldown. Babies use half-size collision/navigation and emit age metadata when they grow up.
+Библиотека моделирует движение и поведение 11 видов мобов. Это свиньи, коровы, овцы, куры, зомби, пауки, криперы, скелеты, зомбифицированные пиглины, странники Края и серные кубы (`minecraft:sulfur_cube`). В мире сохраняются идентификаторы и состояние движения каждого моба.
 
-Snapshot schema 2 saves signed age, forced age and love time. Schema 1 adult snapshots still load; older server versions reject newly saved schema 2. Timers advance during entity simulation, not while the server is stopped. Breeding experience orbs and inherited animal variants are not implemented.
+## Как запустить симуляцию
 
-Call `EntityWorld::tick` once per server tick at 20 Hz. Positions describe the center of the feet; velocities are blocks per tick. The caller allocates globally unique positive entity IDs and UUIDs and supplies a synchronous `WorldQuery` view. `spawn` validates identity, capacity and space. `tick` returns changes for the caller to transmit. `AttackPlayer` requests damage; the caller owns player health. Mob damage goes through `damage`, which returns health and removal changes.
+- Выдай каждому мобу положительный ID и UUID. Оба идентификатора должны быть уникальны на всём сервере. Передай синхронный снимок мира через `WorldQuery`. При добавлении моба `spawn` проверит идентификаторы, лимит мобов и свободное место.
+- Вызывай `EntityWorld::tick` раз за серверный тик, 20 раз в секунду. Позиция задаёт центр у ног, скорость измеряется в блоках за тик. Сервер рассылает изменения, которые вернул `tick`.
+- При `AttackPlayer` урон игроку наносит сервер. Для урона мобу вызывай `damage`. Функция вернёт новое здоровье или сообщит об удалении моба.
 
-Natural spawning is opt-in through `try_natural_spawn`. Each call tries at most eight locations, respects the cap and distance from players, and allocates an identity after finding supported space. `hostile_allowed` is a caller policy, not a daylight or light-level calculation. `nearby` uses 16-block buckets and accepts radii up to 128 blocks.
+Для естественного появления мобов вызывай `try_natural_spawn`. За вызов функция проверяет до восьми мест, учитывает лимит мобов и расстояние до игроков. Идентификатор выделяется только после проверки свободного места и опоры. Сервер сам задаёт `hostile_allowed` с учётом своих правил времени суток и освещения.
 
-`WorldQuery::block_collision` supplies empty space, a full cube, a borrowed static shape, unavailable terrain or unsupported physics. The default adapts existing `block_solid` implementations for worlds made of full cubes. The server's `ChunkView` uses the shape catalog directly. `surface_height` supports fractional surfaces; natural spawning also checks actual support before allocating an entity identity.
+Для поиска ближайших мобов `nearby` использует сетку с шагом 16 блоков. Максимальный радиус запроса равен 128 блокам.
 
-Movement sweeps the entire requested displacement. Vertical clipping runs first, followed by the larger horizontal component. Each block's shape stays grouped so the original epsilon rules are preserved. Grounded mobs can step up to their default 0.6-block limit when there is enough headroom. Scratch buffers are reused across mobs.
+## Кормление и размножение
 
-`move_mob` reads block-local geometry through `WorldQuery`. `clip_shapes` preserves supplied voxel-shape groups; `clip_motion` treats each supplied box as a separate collider. Static block boxes must fit the reviewed 26.3 local-coordinate range, -0.25 through 1.5.
+`feed` переводит взрослое животное в режим размножения на 600 тиков. Детёныш при кормлении растёт быстрее по формуле Minecraft 26.3. Кормление не восстанавливает здоровье.
 
-Queries are limited to 4,096 block cells and 4,096 collision boxes, with at most 64 boxes per block. Movement inputs must be finite and at most 32 blocks per axis per call. Runtime gravity and movement use much smaller velocities.
+После 60 тиков ухаживания `breeding_pairs` возвращает пары на расстоянии до трёх блоков друг от друга. Выдай детёнышу уникальные идентификаторы, вызови `breed` и сохрани детёныша и обоих родителей до рассылки изменений.
 
-Unavailable terrain and unsupported dynamic geometry stop the affected mob's physics. A `PhysicsBlocked` event is emitted when the reason changes. Restoring supported terrain lets the mob resume. Water has basic buoyancy and drag. The current server view rejects other fluid states, including waterlogged blocks.
+Начальный возраст детёныша равен −24 000 тиков. Родители снова могут размножаться через 6 000 тиков. До взросления размер тела для столкновений и поиска пути вдвое меньше. Когда моб вырастает, сервер получает обновление метаданных возраста. Сферы опыта за размножение и наследование разновидностей животных пока не реализованы.
 
-Ground routes use a bounded A* search with a min-priority frontier, a 24-block horizontal radius, at most 256 expanded cells and 1,024 discovered cells per search. Routes are capped at 128 waypoints. Scratch storage is reused, and all cached terrain is discarded when a new search starts. Each tick allows up to 16 searches, including searches followed by a failed movement. For larger groups, the first opportunity rotates by 16 positions in entity ID order. Neighbors for contact checks come from a separate 4-block grid built from start-of-tick positions.
+## Движение и столкновения
 
-The `WorldQuery::hazardous_ground` hook excludes damaging locations from standing candidates and route smoothing. The server checks fire, lit campfires, magma, lava, cacti, powder snow, wither roses and mature or growing berry bushes. The default suits worlds without hazards. Movement and external impulses remain subject to normal collision rules.
+`WorldQuery::block_collision` возвращает пустое место, полный куб, ссылку на статическую форму, признак недоступного участка или неподдерживаемой физики. Для миров из полных кубов достаточно стандартной реализации через `block_solid`. Серверный `ChunkView` берёт формы из `zerqon-blocks`. Учитываются плиты, ступени и части блоков, выступающие за пределы ячейки. `surface_height` поддерживает дробную высоту поверхности.
 
-Hostile mobs acquire visible attackable targets and retain them through temporary cover. After 60 consecutive missed visibility checks a non-neutral hostile releases its target. Skeletons cancel drawing when the target changes. Neutral anger, melee cooldowns and Enderman gaze checks use their own rules.
+`move_mob` запрашивает у `WorldQuery` геометрию в локальных координатах блока. Проверяется весь путь движения. Сначала ограничивается вертикальное смещение, затем большее из двух горизонтальных. `clip_shapes` сохраняет группы областей одной формы, чтобы точно воспроизвести допуски оригинала. `clip_motion` рассматривает каждую область отдельно. Временные буферы используются повторно.
 
-`snapshot` retains tick count, random state, velocities and AI cooldowns. Floats serialize as IEEE bit patterns so a JSON round trip preserves the next simulation step. `restore` rejects invalid coordinates, health, duplicate identities and unsupported schemas. File size limits and atomic replacement belong to the caller. Determinism is tested within the same target and build.
+| Ограничение | Значение |
+| --- | --- |
+| Локальные координаты статических форм в 26.3 | от −0,25 до 1,5 |
+| Объём одного запроса | до 4 096 ячеек и 4 096 областей столкновения |
+| Области на один блок | до 64 |
+| Смещение за вызов | конечные значения до 32 блоков по каждой оси. В игре скорости гораздо ниже |
 
-Flight, aquatic and amphibious routing, a dedicated climbing planner, riding, most equipment and complete block-specific effects remain unsupported. Spiders climb on horizontal collision. Land mobs can jump up one block and plan descents up to three blocks. These behaviors have not been compared against a reference 1.21.11 server.
+Моб на земле может перешагнуть препятствие высотой до 0,6 блока, если над головой хватает места. Наземные мобы запрыгивают на один блок и планируют спуск на три блока. Паук взбирается по стене при горизонтальном столкновении.
 
-## Checks
+Если чанк недоступен или для блока нужна неподдерживаемая динамическая геометрия, останавливается только затронутый моб. При смене причины возникает событие `PhysicsBlocked`. Когда нужные данные снова доступны, движение продолжается. Для воды есть плавучесть и сопротивление. Сервер пока отклоняет другие состояния жидкостей, включая заполненные водой блоки.
+
+## Поиск пути и целей
+
+Наземные мобы ищут путь алгоритмом A* с очередью по минимальной стоимости. Радиус поиска по горизонтали составляет 24 блока. За один поиск алгоритм находит до 1 024 ячеек, раскрывает до 256 и строит маршрут максимум из 128 точек. Временная память используется повторно, кэш рельефа очищается перед каждым поиском.
+
+За тик выполняется до 16 поисков, даже если после поиска мобу не удалось сдвинуться. В большой группе начало очереди сдвигается на 16 позиций в порядке ID. Для проверки контактов используется отдельная сетка с шагом четыре блока по позициям на начало тика.
+
+`WorldQuery::hazardous_ground` исключает опасные точки при выборе опоры и сглаживании маршрута. Сервер учитывает огонь, горящие костры, магму, лаву, кактусы, рыхлый снег, розы иссушения и растущие или зрелые ягодные кусты. Стандартная реализация подходит для мира без опасных блоков. При движении и внешних толчках действуют обычные правила столкновений.
+
+Враждебный моб выбирает видимую цель, которую может атаковать. Если цель скрылась, он теряет её после 60 неудачных проверок видимости подряд. Для нейтральных мобов действует отдельное правило агрессии. При смене цели скелет прекращает натягивать лук. Задержка между ударами и реакция странника Края на взгляд рассчитываются отдельно.
+
+## Сохранение
+
+`snapshot` сохраняет номер тика, состояние генератора случайных чисел, скорости и таймеры поведения. Числа с плавающей точкой записаны как биты IEEE, поэтому после записи и чтения JSON следующий шаг симуляции воспроизводится точно. Это проверено в пределах одной сборки и целевой платформы.
+
+Схема 2 хранит возраст со знаком, принудительное изменение возраста и остаток времени на размножение. Снимки взрослых мобов схемы 1 по-прежнему читаются. Старые серверы не читают схему 2. Пока симуляция остановлена, таймеры стоят.
+
+`restore` отклоняет неверные координаты, здоровье, повторяющиеся идентификаторы и неизвестные схемы. Размер файла и его атомарную замену контролирует сервер.
+
+Отдельного поиска пути для полёта, плавания, движения амфибий и лазания пока нет. Езда верхом, большая часть экипировки и часть эффектов блоков тоже не реализованы. Поведение мобов не сверяли с эталонным сервером 1.21.11.
+
+<a id="checks"></a>
+
+## Проверка
 
 ```sh
 cargo test -p zerqon-entities --locked
@@ -39,10 +70,4 @@ cargo test -p zerqon-entities --release measure_one_thousand_entities_on_flat_gr
 cargo test -p zerqon-entities --release --locked --lib --test navigation_load -- --ignored --nocapture
 ```
 
-The collision fixtures are described in [tools/entity-physics](../../tools/entity-physics/README.md). The [navigation measurements](../../docs/benchmarks/entity-navigation.md) cover the simulation on synthetic maps and exclude network traffic, plugins and world storage.
-
-## По-русски
-
-Симуляция поддерживает 10 типов мобов. Они учитывают форму блоков, приземляются на половину плиты и поднимаются по ступеням при достаточной высоте потолка.
-
-За тик выполняется до 16 поисков пути. Начало очереди сдвигается на 16 позиций, чтобы мобы с большими идентификаторами тоже получали маршруты. Если нужный чанк недоступен или геометрия блока не поддерживается, моб останавливается до появления подходящих данных. Для воды реализованы базовая плавучесть и сопротивление движению. Отдельных алгоритмов полёта, плавания и лазания по стенам пока нет.
+[Сценарии столкновений](../../tools/entity-physics/README.md) получены из оригинальной игры. [Замеры навигации](../../docs/benchmarks/entity-navigation.md) проводились на искусственных картах без сети, плагинов и записи мира на диск.

@@ -161,6 +161,10 @@ impl Catalog {
                 return Err(Error::Data("duplicate block"));
             }
             let kind = match family {
+                // The exporter tags exact classes. Weathering copper uses
+                // subclasses with the same placement rules and state layout.
+                0 if flags & 1 != 0 => BlockKind::Stairs,
+                0 if key.ends_with("cut_copper_slab") => BlockKind::Slab,
                 0 => BlockKind::Unsupported,
                 1 => BlockKind::Simple,
                 2 => BlockKind::Pillar,
@@ -381,6 +385,12 @@ impl<'a> State<'a> {
     }
     pub fn is_air(self) -> bool {
         self.data.flags & 1 != 0
+    }
+    pub fn redstone_ore(self) -> bool {
+        matches!(
+            self.key(),
+            "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore"
+        )
     }
     pub fn replaceable(self) -> bool {
         self.data.flags & 2 != 0

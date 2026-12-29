@@ -9,6 +9,16 @@ use zerqon_protocol::codec::{
     get_string, get_varint, put_string, put_varint, read_frame, write_frame,
 };
 
+#[allow(dead_code)]
+#[path = "../src/entity_packets.rs"]
+mod entity_packets;
+#[allow(dead_code)]
+#[path = "../src/game_data.rs"]
+mod game_data;
+#[allow(dead_code)]
+#[path = "../src/game_mode.rs"]
+mod game_mode;
+
 struct Process(Child);
 impl Drop for Process {
     fn drop(&mut self) {
@@ -34,7 +44,68 @@ async fn configured_server_brand_is_sent_during_login() {
 async fn normal_world_chunks_survive_server_restart() {
     let directory = tempfile::tempdir().unwrap();
     play_session(None, "zerqon", true, Some(directory.path())).await;
+    let world = directory.path().join("worlds/world");
+    let marker = world.join("normal-generator.json");
+    let binding = std::fs::read(&marker).unwrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&binding).unwrap();
+    assert_eq!(metadata["version"], 2);
+    assert_eq!(metadata["seed"], 42);
+    assert_eq!(
+        std::fs::read(world.join("IMPORT_INCOMPLETE")).unwrap(),
+        zerqon_world::NORMAL_GENERATION_GUARD_V2
+    );
     play_session(None, "zerqon", true, Some(directory.path())).await;
+    assert_eq!(std::fs::read(&marker).unwrap(), binding);
+}
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn normal_v1_upgrade_keeps_builds_and_extends_the_original_seed_after_restart() {
+    use zerqon_world::{NORMAL_GENERATION_GUARD, NormalGenerator, NormalVersion, WorldStore};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("worlds/world");
+    let data = game_data::GameData::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3"),
+    )
+    .unwrap();
+    let palette = data.normal.unwrap();
+    // Both versions have dry spawn terrain here, but their generated blocks
+    // differ. The properties below intentionally specify a different seed, 42.
+    let original = NormalGenerator::with_version(31, palette, NormalVersion::V1);
+    let expected = original.generate(0, 0).to_bytes();
+    assert_ne!(
+        expected,
+        NormalGenerator::new(31, palette).generate(0, 0).to_bytes()
+    );
+    let mut existing = original.generate(-1, 0);
+    existing.set_block(15, 235, 8, palette.sandstone).unwrap();
+    let id = {
+        let store = WorldStore::open(&root).unwrap();
+        store.save(&existing).unwrap();
+        assert!(store.load(0, 0).unwrap().is_none());
+        store.uuid().unwrap()
+    };
+    let binding = br#"{"version":1,"minecraft":"26.3","protocol":777,"seed":31}"#;
+    std::fs::write(root.join("normal-generator.json"), binding).unwrap();
+    std::fs::write(root.join("IMPORT_INCOMPLETE"), NORMAL_GENERATION_GUARD).unwrap();
+    for _ in 0..2 {
+        play_session(None, "zerqon", true, Some(dir.path())).await;
+        assert_eq!(
+            std::fs::read(root.join("normal-generator.json")).unwrap(),
+            binding
+        );
+        assert_eq!(
+            std::fs::read(root.join("IMPORT_INCOMPLETE")).unwrap(),
+            NORMAL_GENERATION_GUARD
+        );
+        let store = WorldStore::open(&root).unwrap();
+        assert_eq!(store.uuid().unwrap(), id);
+        assert_eq!(
+            store.load(-1, 0).unwrap().unwrap().to_bytes(),
+            existing.to_bytes()
+        );
+        assert_eq!(store.load(0, 0).unwrap().unwrap().to_bytes(), expected);
+    }
 }
 
 async fn play_session(

@@ -305,6 +305,10 @@ async fn command_reply(socket: &mut TcpStream, command: &str) -> Vec<u8> {
     let mut packet = vec![7];
     put_string(command, &mut packet);
     write_frame(socket, &packet, None).await.unwrap();
+    read_system_chat(socket).await
+}
+
+async fn read_system_chat(socket: &mut TcpStream) -> Vec<u8> {
     timeout(Duration::from_secs(4), async {
         loop {
             let packet = read_frame(socket, 2_097_151, None).await.unwrap();
@@ -408,6 +412,10 @@ async fn console_grants_connected_uuid_and_revokes_by_metadata_or_uuid() {
             })
             .await
             .unwrap();
+            let announcement = read_system_chat(&mut player).await;
+            assert!(reply_contains(&announcement, "chat.type.admin"));
+            assert!(reply_contains(&announcement, "commands.op.success"));
+            assert!(reply_contains(&announcement, "GuestAudit"));
             assert!(reply_contains(
                 &command_reply(&mut player, "setblock 0 63 0 0").await,
                 "Block set at"

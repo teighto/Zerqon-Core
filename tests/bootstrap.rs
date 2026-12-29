@@ -587,6 +587,180 @@ mod tests {
         format!("http://{address}/fixture")
     }
 
+    const TEST_SHA1: &str = "a9993e364706816aba3e25717850c26c9cd0d89d";
+    const THREE_BYTES: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc";
+
+    async fn jar_request(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        let (mut socket, peer) = listener.accept().await.unwrap();
+        assert!(peer.ip().is_loopback());
+        let mut bytes = [0; 4096];
+        let mut read = 0;
+        while !bytes[..read].windows(4).any(|s| s == b"\r\n\r\n") {
+            let count = socket.read(&mut bytes[read..]).await.unwrap();
+            assert_ne!(count, 0);
+            read += count;
+        }
+        assert!(bytes.starts_with(b"GET /server.jar "));
+        socket
+    }
+
+    // Keep serving after the expected final request. Any unexpected retries
+    // are counted, including those after a bad HTTP response.
+    async fn scripted_download(
+        resets: usize,
+        response: &[u8],
+    ) -> (Result<(), BootstrapError>, usize) {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("server.jar");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/server.jar", listener.local_addr().unwrap());
+        let mut count = 0;
+        let serve = async {
+            loop {
+                let mut socket = jar_request(&listener).await;
+                count += 1;
+                if count <= resets {
+                    socket.set_zero_linger().unwrap();
+                } else {
+                    socket.write_all(response).await.unwrap();
+                    socket.shutdown().await.unwrap();
+                }
+            }
+        };
+        let result = tokio::select! {
+            result = download(&destination,&url,3,TEST_SHA1) => result,
+            _ = serve => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(8)) => panic!("download retries did not stop"),
+        };
+        if result.is_ok() {
+            assert_eq!(fs::read(destination).unwrap(), b"abc");
+        } else {
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+        }
+        (result, count)
+    }
+
+    #[tokio::test]
+    async fn download_recovers_from_a_reset_before_headers_and_bounds_attempts() {
+        let (result, count) = scripted_download(1, THREE_BYTES).await;
+        result.unwrap();
+        assert_eq!(count, 2);
+        let (result, count) = scripted_download(usize::MAX, THREE_BYTES).await;
+        assert!(matches!(result, Err(BootstrapError::Http(_))));
+        assert_eq!(count, 3);
+    }
+
+    #[tokio::test]
+    async fn download_retries_a_handshake_eof_without_downgrading_https() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("server.jar");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/server.jar", listener.local_addr().unwrap());
+        let mut handshakes = 0;
+        // Consume a complete TLS ClientHello, then close without a reply.
+        // Every retry must still negotiate TLS with normal verification.
+        let serve = async {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut header = [0; 5];
+                socket.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[0], 22, "expected a TLS handshake");
+                let size = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                let mut hello = vec![0; size];
+                socket.read_exact(&mut hello).await.unwrap();
+                assert_eq!(hello[0], 1, "expected ClientHello");
+                handshakes += 1;
+                socket.shutdown().await.unwrap();
+            }
+        };
+        let result = tokio::select! {
+            result = download(&destination,&url,3,TEST_SHA1) => result,
+            _ = serve => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(8)) => panic!("TLS retries did not stop"),
+        };
+        assert!(
+            matches!(&result,Err(BootstrapError::Http(error)) if error.is_connect()),
+            "{result:?}"
+        );
+        assert_eq!(handshakes, 3, "{result:?}");
+        assert!(!destination.exists());
+    }
+
+    #[tokio::test]
+    async fn download_can_retry_a_timeout_waiting_for_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/server.jar", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .read_timeout(Duration::from_millis(250))
+            .build()
+            .unwrap();
+        let lifecycle = Lifecycle::new();
+        let token = lifecycle.token();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let serve = async {
+                let stalled = jar_request(&listener).await;
+                let mut next = jar_request(&listener).await;
+                next.write_all(THREE_BYTES).await.unwrap();
+                next.shutdown().await.unwrap();
+                drop(stalled);
+            };
+            let (response, ()) = tokio::join!(download_response(&client, &url, &token), serve);
+            assert_eq!(response.unwrap().bytes().await.unwrap().as_ref(), b"abc");
+        })
+        .await
+        .expect("timed out waiting for the second request");
+    }
+
+    #[tokio::test]
+    async fn download_does_not_retry_status_malformed_headers_or_invalid_payloads() {
+        let (result, count) =
+            scripted_download(0, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+        assert!(
+            matches!(result,Err(BootstrapError::Http(error)) if error.status()==Some(reqwest::StatusCode::NOT_FOUND))
+        );
+        assert_eq!(count, 1);
+        for response in [
+            b"NOT HTTP\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz",
+        ] {
+            let (result, count) = scripted_download(0, response).await;
+            assert!(result.is_err());
+            assert_eq!(count, 1, "{response:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_cancel_during_retry_does_not_reconnect_or_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("server.jar");
+        let lifecycle = Lifecycle::new();
+        let stop = lifecycle.token();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/server.jar", listener.local_addr().unwrap());
+        let work = download_tracked(&dest, &url, 3, TEST_SHA1, &stop);
+        tokio::pin!(work);
+        tokio::select! {
+            result = &mut work => panic!("request finished early: {result:?}"),
+            socket = jar_request(&listener) => socket.set_zero_linger().unwrap(),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("no request"),
+        }
+        tokio::select! {
+            result = &mut work => panic!("reset was not retried: {result:?}"),
+            _ = listener.accept() => panic!("retry ignored backoff"),
+            _ = tokio::time::sleep(Duration::from_millis(25)) => lifecycle.stop(),
+        }
+        tokio::select! {
+            result = &mut work => assert!(matches!(result,Err(BootstrapError::Stopped(_)))),
+            _ = listener.accept() => panic!("reconnected after cancellation"),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("ignored cancellation"),
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
     #[tokio::test]
     async fn download_verifies_stream_before_publishing_and_preserves_existing_files() {
         let directory = tempfile::tempdir().unwrap();

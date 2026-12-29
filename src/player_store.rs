@@ -103,7 +103,7 @@ impl PlayerStore {
     }
 }
 
-fn reject_inventory_links(path: &Path) -> Result<(), StoreError> {
+pub(crate) fn reject_inventory_links(path: &Path) -> Result<(), StoreError> {
     let absolute = if path.is_absolute() {
         path.to_owned()
     } else {
@@ -259,9 +259,23 @@ enum StoredComponent {
     ItemModel(String),
     Rarity(u8),
     EnchantmentGlint(bool),
+    PotionContents(zerqon_inventory::PotionContents),
+    ChargedProjectiles(Vec<zerqon_inventory::ArrowAmmo>),
+    Fireworks(zerqon_inventory::Fireworks),
+    FireworkExplosion(zerqon_inventory::FireworkExplosion),
+    PaintingVariant(String),
+    BannerPatterns(#[serde(deserialize_with = "banner_layers")] Vec<zerqon_inventory::BannerLayer>),
+    Trim(zerqon_inventory::ArmorTrim),
+    TooltipDisplay(zerqon_inventory::TooltipDisplay),
+    TranslatedItemName(String),
+    OminousBottleAmplifier(u8),
+    SuspiciousStewEffects(
+        #[serde(deserialize_with = "stew_effects")] Vec<zerqon_inventory::StewEffect>,
+    ),
     Enchantments(#[serde(deserialize_with = "enchantments")] BTreeMap<String, u8>),
     StoredEnchantments(#[serde(deserialize_with = "enchantments")] BTreeMap<String, u8>),
     CustomData(#[serde(deserialize_with = "custom_data")] Vec<u8>),
+    BucketEntityData(#[serde(deserialize_with = "custom_data")] Vec<u8>),
     Lore(#[serde(deserialize_with = "lore")] Vec<String>),
     BlockState(#[serde(deserialize_with = "properties")] BTreeMap<String, String>),
 }
@@ -279,9 +293,23 @@ impl From<&ComponentValue> for StoredComponent {
             ComponentValue::ItemModel(value) => Self::ItemModel(value.clone()),
             ComponentValue::Rarity(value) => Self::Rarity(*value),
             ComponentValue::EnchantmentGlint(value) => Self::EnchantmentGlint(*value),
+            ComponentValue::PotionContents(value) => Self::PotionContents(value.clone()),
+            ComponentValue::ChargedProjectiles(value) => Self::ChargedProjectiles(value.clone()),
+            ComponentValue::Fireworks(value) => Self::Fireworks(value.clone()),
+            ComponentValue::FireworkExplosion(value) => Self::FireworkExplosion(value.clone()),
+            ComponentValue::PaintingVariant(value) => Self::PaintingVariant(value.clone()),
+            ComponentValue::BannerPatterns(value) => Self::BannerPatterns(value.clone()),
+            ComponentValue::Trim(value) => Self::Trim(value.clone()),
+            ComponentValue::TooltipDisplay(value) => Self::TooltipDisplay(value.clone()),
+            ComponentValue::TranslatedItemName(value) => Self::TranslatedItemName(value.clone()),
+            ComponentValue::OminousBottleAmplifier(value) => Self::OminousBottleAmplifier(*value),
+            ComponentValue::SuspiciousStewEffects(value) => {
+                Self::SuspiciousStewEffects(value.clone())
+            }
             ComponentValue::Enchantments(value) => Self::Enchantments(value.clone()),
             ComponentValue::StoredEnchantments(value) => Self::StoredEnchantments(value.clone()),
             ComponentValue::CustomData(value) => Self::CustomData(value.clone()),
+            ComponentValue::BucketEntityData(value) => Self::BucketEntityData(value.clone()),
             ComponentValue::Lore(value) => Self::Lore(value.clone()),
             ComponentValue::BlockState(value) => Self::BlockState(value.clone()),
         }
@@ -300,9 +328,21 @@ impl From<StoredComponent> for ComponentValue {
             StoredComponent::ItemModel(value) => Self::ItemModel(value),
             StoredComponent::Rarity(value) => Self::Rarity(value),
             StoredComponent::EnchantmentGlint(value) => Self::EnchantmentGlint(value),
+            StoredComponent::PotionContents(value) => Self::PotionContents(value),
+            StoredComponent::ChargedProjectiles(value) => Self::ChargedProjectiles(value),
+            StoredComponent::Fireworks(value) => Self::Fireworks(value),
+            StoredComponent::FireworkExplosion(value) => Self::FireworkExplosion(value),
+            StoredComponent::PaintingVariant(value) => Self::PaintingVariant(value),
+            StoredComponent::BannerPatterns(value) => Self::BannerPatterns(value),
+            StoredComponent::Trim(value) => Self::Trim(value),
+            StoredComponent::TooltipDisplay(value) => Self::TooltipDisplay(value),
+            StoredComponent::TranslatedItemName(value) => Self::TranslatedItemName(value),
+            StoredComponent::OminousBottleAmplifier(value) => Self::OminousBottleAmplifier(value),
+            StoredComponent::SuspiciousStewEffects(value) => Self::SuspiciousStewEffects(value),
             StoredComponent::Enchantments(value) => Self::Enchantments(value),
             StoredComponent::StoredEnchantments(value) => Self::StoredEnchantments(value),
             StoredComponent::CustomData(value) => Self::CustomData(value),
+            StoredComponent::BucketEntityData(value) => Self::BucketEntityData(value),
             StoredComponent::Lore(value) => Self::Lore(value),
             StoredComponent::BlockState(value) => Self::BlockState(value),
         }
@@ -422,6 +462,18 @@ where
 
 fn custom_data<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
     bounded_vec::<_, _, 16384>(deserializer)
+}
+
+fn banner_layers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<zerqon_inventory::BannerLayer>, D::Error> {
+    bounded_vec::<_, _, 16>(deserializer)
+}
+
+fn stew_effects<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<zerqon_inventory::StewEffect>, D::Error> {
+    bounded_vec::<_, _, 64>(deserializer)
 }
 
 fn lore<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
@@ -597,6 +649,82 @@ mod tests {
         assert_eq!(decoded, stack);
         let large = serde_json::json!({"type": "lore", "value": vec!["x";257]});
         assert!(serde_json::from_value::<StoredComponent>(large).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires prepared Java 26.3 game data"]
+    fn creative_variants_preserve_types_and_names_when_saved() {
+        use zerqon_inventory::{
+            BannerLayer, FireworkExplosion, Fireworks, StewEffect, TooltipDisplay,
+        };
+        let catalog =
+            ItemCatalog::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3"))
+                .unwrap();
+        let explosion = FireworkExplosion {
+            shape: 2,
+            colors: vec![0x102030],
+            fade_colors: vec![0x0],
+            has_trail: true,
+            has_twinkle: true,
+        };
+        let values = [
+            (
+                "minecraft:painting",
+                ComponentValue::PaintingVariant("minecraft:alban".to_owned()),
+            ),
+            (
+                "minecraft:firework_star",
+                ComponentValue::FireworkExplosion(explosion.clone()),
+            ),
+            (
+                "minecraft:firework_rocket",
+                ComponentValue::Fireworks(Fireworks {
+                    flight_duration: 3,
+                    explosions: vec![explosion],
+                }),
+            ),
+            (
+                "minecraft:suspicious_stew",
+                ComponentValue::SuspiciousStewEffects(vec![StewEffect {
+                    id: 14,
+                    duration: 220,
+                }]),
+            ),
+            (
+                "minecraft:ominous_bottle",
+                ComponentValue::OminousBottleAmplifier(3),
+            ),
+            (
+                "minecraft:white_banner",
+                ComponentValue::TranslatedItemName("block.minecraft.ominous_banner".into()),
+            ),
+            (
+                "minecraft:white_banner",
+                ComponentValue::TooltipDisplay(TooltipDisplay {
+                    hide_tooltip: false,
+                    hidden_components: vec!["minecraft:banner_patterns".into()],
+                }),
+            ),
+            (
+                "minecraft:white_banner",
+                ComponentValue::BannerPatterns(vec![BannerLayer {
+                    pattern: "minecraft:base".into(),
+                    color: 2,
+                }]),
+            ),
+        ];
+        for (name, value) in values {
+            let component = catalog.component_id(value.key()).unwrap();
+            let patch =
+                ValidatedPatch::new([(component, value)].into(), Default::default(), &catalog)
+                    .unwrap();
+            let slot = Some(ItemStack::new(catalog.item_id(name).unwrap(), 1, patch).unwrap());
+            let bytes = serde_json::to_vec(&encode_stack(&slot, &catalog).unwrap()).unwrap();
+            let loaded = decode_stack(serde_json::from_slice(&bytes).unwrap(), &catalog).unwrap();
+            assert_eq!(loaded, slot, "{name}");
+        }
+        let invalid = serde_json::json!({"type":"suspicious_stew_effects","value":vec![serde_json::json!({"id":14,"duration":2});65]});
+        assert!(serde_json::from_value::<StoredComponent>(invalid).is_err());
     }
 
     #[test]

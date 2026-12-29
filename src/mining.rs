@@ -69,7 +69,15 @@ pub fn profile(block: &str, held: &Slot, catalog: &ItemCatalog) -> Result<Profil
         || key.ends_with("_leaves")
         || matches!(
             key,
-            "glass" | "glass_pane" | "ice" | "fire" | "tall_grass" | "short_grass"
+            "glass"
+                | "glass_pane"
+                | "ice"
+                | "fire"
+                | "tall_grass"
+                | "short_grass"
+                | "powder_snow"
+                | "snow"
+                | "snow_block"
         ) {
         None
     } else {
@@ -113,7 +121,35 @@ pub fn harvest(
         x ^ (x >> 31)
     };
     let mut items = Vec::new();
-    if let Some(crop) = zerqon_blocks::Crop::from_block(state.key()) {
+    if matches!(state.key(), "minecraft:snow" | "minecraft:snow_block") {
+        let Some(tool) = tool else {
+            return Ok(Some(Vec::new()));
+        };
+        if !catalog.item(tool.item())?.key.ends_with("_shovel") {
+            return Ok(Some(Vec::new()));
+        }
+        let silk = catalog
+            .effective_component(tool, "minecraft:enchantments")?
+            .is_some_and(|levels| levels["minecraft:silk_touch"].as_u64().unwrap_or(0) > 0);
+        let layers = if state.key() == "minecraft:snow_block" {
+            8
+        } else {
+            state
+                .property("layers")
+                .and_then(|s| s.parse::<u8>().ok())
+                .filter(|n| (1..=8).contains(n))
+                .ok_or("Invalid snow layers")?
+        };
+        items.push(match (silk, layers, state.key()) {
+            (true, 8, _) => ("minecraft:snow_block", 1),
+            (true, _, _) => ("minecraft:snow", layers),
+            (false, _, "minecraft:snow_block") => ("minecraft:snowball", 4),
+            _ => ("minecraft:snowball", layers),
+        });
+    } else if let Some(crop) = zerqon_blocks::Crop::from_block(state.key()) {
+        if crop == zerqon_blocks::Crop::Pitcher && state.property("half") == Some("upper") {
+            return Ok(Some(Vec::new()));
+        }
         let age = state
             .property("age")
             .and_then(|age| age.parse::<u8>().ok())
@@ -140,8 +176,32 @@ pub fn harvest(
                         items.push(("minecraft:poisonous_potato", 1));
                     }
                 }
+                zerqon_blocks::Crop::Melon | zerqon_blocks::Crop::Pumpkin => {
+                    if bonus > 0 { items.push((crop.seed(),bonus)); }
+                }
+                zerqon_blocks::Crop::Torchflower => items.push(("minecraft:torchflower", 1)),
+                zerqon_blocks::Crop::Pitcher => items.push(("minecraft:pitcher_plant",1)),
             }
         }
+    } else if matches!(state.key(), "minecraft:attached_melon_stem" | "minecraft:attached_pumpkin_stem") {
+        let count = (0..3).filter(|_| next_roll()%15<10).count() as u8;
+        if count>0 {
+            items.push((if state.key()=="minecraft:attached_melon_stem" {"minecraft:melon_seeds"}else{"minecraft:pumpkin_seeds"},count));
+        }
+    } else if state.key()=="minecraft:melon" {
+        let silk = tool.as_ref().map(|tool|catalog.effective_component(tool,"minecraft:enchantments")).transpose()?.flatten()
+            .is_some_and(|levels|levels["minecraft:silk_touch"].as_u64().unwrap_or(0)>0);
+        items.push(if silk {("minecraft:melon",1)} else {("minecraft:melon_slice",3+(next_roll()%5) as u8)});
+    } else if state.key()=="minecraft:nether_wart" {
+        items.push(("minecraft:nether_wart",if state.property("age")==Some("3"){2+(next_roll()%3) as u8}else{1}));
+    } else if state.key()=="minecraft:sweet_berry_bush" {
+        match state.property("age"){
+            Some("2")=>items.push(("minecraft:sweet_berries",1+(next_roll()%2) as u8)),
+            Some("3")=>items.push(("minecraft:sweet_berries",2+(next_roll()%2) as u8)),
+            _=>{}
+        }
+    } else if zerqon_blocks::Catalog::growing_plant(state.key()) {
+        return Ok(Some(vec![ItemStack::new(catalog.item_id(state.key()).ok_or("Missing plant item")?,1,ValidatedPatch::default())?]));
     } else if state.key() == "minecraft:short_grass" {
         if tool
             .as_ref()
@@ -158,7 +218,7 @@ pub fn harvest(
         .into_iter()
         .map(|(name, n)| {
             ItemStack::new(
-                catalog.item_id(name).ok_or("Missing crop item")?,
+                catalog.item_id(name).ok_or("Missing harvest item")?,
                 n,
                 ValidatedPatch::default(),
             )

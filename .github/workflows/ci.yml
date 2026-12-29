@@ -212,14 +212,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not inspect executable imports' }
           $zerqonDependencies
           if ($zerqonDependencies -match '(?i)\b(?:vcruntime|msvcp|msvcr)\d\S*\.dll\b') { throw 'Executable requires a separate Visual C++ runtime' }
-      - name: Package allowlisted release files
-        run: python scripts/package-release.py --skip-build
-      - name: Upload development distribution
+      - name: Build single executable
+        run: python scripts/build-single.py --output dist/single
+      - name: Check single executable and first start
+        shell: python
+        run: |
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+          output = Path("dist/single")
+          binary = output / ("zerqon.exe" if os.name == "nt" else "zerqon")
+          if list(output.iterdir()) != [binary] or not binary.is_file():
+              raise SystemExit("Expected one server executable")
+          subprocess.run([sys.executable, "-B", "scripts/test-single-install.py", "--exe", str(binary),
+                          "--eula", ".local/vanilla-world-filled/eula.txt"], check=True)
+      - name: Upload server executable
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: zerqon-${{ runner.os }}-x86_64
-          path: |
-            dist/releases/*.zip
-            dist/releases/*.zip.sha256
+          path: dist/single/zerqon*
           if-no-files-found: error
           retention-days: 14

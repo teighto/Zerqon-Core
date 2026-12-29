@@ -1,0 +1,21 @@
+use zerqon_plugin_api::{Action, Event};
+
+const COMMAND: &str = "@COMMAND@";
+
+fn handle(event: Event) -> Vec<Action> {
+    match event {
+        Event::Enable { .. } => vec![Action::RegisterCommand {
+            name: COMMAND.into(),
+            description: "Поприветствовать игрока".into(),
+            permission: None,
+        }],
+        Event::Command { sender, command, .. } if command == COMMAND => {
+            vec![Action::Reply {
+                message: format!("Привет, {sender}!"),
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
+zerqon_plugin_api::export_plugin!(handle);

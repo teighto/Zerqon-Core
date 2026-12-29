@@ -1,47 +1,104 @@
-# Zerqon 0.0.1 development build
+<a id="zerqon-001-development-build"></a>
 
-[Наковальня, `/givebook`, `/xp set`, лимиты и фактическая цена](ANVIL.md) · [Клиент Java 1.21.11](PROTOCOL_774.md)
+# Как играть на Zerqon 0.0.1
 
 ## Русский
 
-На Windows запустите `zerqon-<версия>-windows-x86_64.exe`: он спросит папку установки, распакует библиотеки и создаст ярлык. На Linux выполните `chmod +x zerqon && ./zerqon` в папке сервера. Первый запуск в консоли спрашивает согласие с Minecraft EULA, порт, доступ по сети и офлайн-аккаунты. Подготовка игровых данных выполняется автоматически; при необходимости загрузится Java 25.
+Положи `zerqon.exe` для Windows или `zerqon` для Linux в отдельную папку. Открой в ней терминал. В Windows запусти `.\zerqon.exe`, в Linux — `chmod +x zerqon && ./zerqon`. При первом запуске сервер спросит только про [Minecraft EULA](https://aka.ms/MinecraftEULA) и подготовит данные игры. Для этого нужна Java 25. На Windows и Linux с glibc сервер может скачать её сам.
 
-Подключение с этого же компьютера: Minecraft Java 26.3, адрес `localhost:25565`. Порт и адрес меняются в `server.properties`, потоки и ограничения памяти — в `server.settings`. По умолчанию создаётся обычный мир и включён Creative. Старые миры и настройки сохраняются.
+На этом же компьютере зайди с **Minecraft Java 26.3** по адресу `localhost:25565`. Нужен проверенный аккаунт. Для [клиента 1.21.11](PROTOCOL_774.md) нужен отдельный адаптер. Для игры по сети открой [настройки](CONFIGURATION.md) или создай [публичный сервер](PUBLIC_BETA.md).
 
-В консоли выдайте себе права: `op ИмяИгрока`. В игре доступны `/gamemode survival`, `/gamemode creative`, `/give ИмяИгрока minecraft:stone 64`, `/tp`, `/fill`, `/setblock`, `/summon`, `/kill`, `/time`, `/weather`, `/difficulty`, `/tps`, `/tpsbar` и `/spark`. Администрирование: `/op`, `/deop`, `/kick`, `/ban`, `/ban-ip`, `/pardon`, `/whitelist`, `/save-all`. Список команд — `/help`. Для остановки введите `stop` в консоли.
+### Первая игра
 
-Можно строить, добывать блоки, пользоваться дверями, верстаком, одинарными и двойными сундуками, бочками, печами, плавильными печами и коптильнями. Shift, клавиши хотбара и выбрасывание вещей работают в окнах. Содержимое сундука обновляется у всех открывших его игроков. При ломании сундука вещи выпадают. Инвентарь, позиция, здоровье и режим игры сохраняются; вещи, оставленные в верстаке при сбое, возвращаются при входе.
+Новый игрок начинает в Creative. Чтобы попробовать выживание, введи в консоли `op Alex`, заменив Alex на свой ник. В игре введи `/gamemode survival`. Вернуться можно через `/gamemode creative`. Для всех новых игроков режим задаёт `gamemode` в `server.properties`.
 
-Для проверки нагрузки заполните область TNT командой `/fill x1 y1 z1 x2 y2 z2 tnt` (до 32 768 блоков) и подожгите зажигалкой, или вызовите `/summon tnt x y z`. Убрать весь подожжённый TNT: `/kill @e[type=tnt]`.
+| Действие | Команда в игре |
+|---|---|
+| Получить 64 камня | `/give Alex minecraft:stone 64` |
+| Перенестись к другому игроку, даже в другое измерение | `/tp Alex` |
+| Узнать время и изменить погоду | `/time query daytime` и `/weather clear` |
+| Посмотреть нагрузку и включить индикатор | `/tps` и `/tpsbar` |
+| Узнать доступные команды | `/help` или [справка консоли](CONSOLE.md) |
 
-Печи работают в чанках рядом с игроками, в том числе с закрытым окном. Топливо, сырьё и прогресс сохраняются между запусками. Опыт за переплавку зачисляется игроку при получении результата или ломании печи; сферы опыта пока не создаются.
+Для остановки введи в консоли `stop` и дождись `Stopped cleanly`. Позиция, измерение, режим, здоровье, сытость, опыт и инвентарь сохраняются. Перед обновлением сделай [резервную копию](WORLD_STORAGE.md). Старые версии не читают новый формат контейнеров и животных.
 
-В выживании бег, прыжки, добыча и бой расходуют насыщение, а затем сытость. Обычную еду можно съесть, удерживая правую кнопку мыши. Сытость помогает восстановить здоровье и сохраняется при выходе. С животных выпадает мясо, кожа, шерсть и перья. Его можно приготовить в печи или коптильне. Еда с особыми эффектами пока поддерживается частично.
+Чтобы узнать, каких команд, рецептов и типов мобов не хватает, [сравни сборку с Minecraft 26.3](../tools/gameplay-audit/README.md).
 
-В новых чанках обычного мира растёт трава. Из неё выпадают семена пшеницы. Вскопайте землю мотыгой и посадите семена, морковь, картофель или свёклу. Вода увлажняет грядки в пределах четырёх блоков. Растения растут под открытым небом, костная мука ускоряет рост. Ведром можно набрать и поставить источник воды или лавы. Распространение жидкости ещё не реализовано.
+### Строительство и добыча
 
-Обсидиановая рамка от 4×5 до 23×23 зажигается огнивом и становится порталом в Незер: в выживании нужно простоять в нём 4 секунды, в творческом режиме переход мгновенный. Портал на другой стороне ищется рядом с точкой назначения (координаты в Незере делятся на 8) и строится автоматически, если его нет. Сломанная рамка гасит портал. В Незере есть лавовое море, адские пустоши, долины душ, багровые и искажённые леса, базальтовые дельты, кварц, золото и древние обломки. Блок портала Края переносит на обсидиановую платформу у главного острова с обелисками; выходной портал в центре острова возвращает к кровати или точке спавна (дракона пока нет). Кровать вне Верхнего мира взрывается. Измерение игрока сохраняется при выходе; `/tp` к игроку в другом измерении переносит туда же.
+В Survival сервер проверяет расстояние, инструмент, блок и время добычи по данным 26.3. Инструмент изнашивается. При установке уходит один блок. Удача, Шёлковое касание и полные таблицы добычи пока не реализованы.
 
-Это сборка для игры и проверки основы ядра. Полный набор действий с предметами, редстоун и все виды мобов ещё не реализованы. Сейчас есть свиньи, коровы, овцы, куры, зомби, скелеты, пауки и криперы, в Незере — зомбифицированные пиглины, в Энде (и изредка ночью в обычном мире) — эндермены. Пиглины нейтральны, но после удара нападают всей группой; эндермен злится, если посмотреть ему в глаза, уклоняется от стрел телепортацией и боится воды. Мобы двигаются по физике оригинала (разгон, трение, прыжки, падение с уроном), обходят препятствия по сглаженному пути, поворачивают голову к игрокам и издают звуки. Мирные мобы бродят, разбегаются после удара, размножаются и идут за едой в руке. Враждебные появляются ночью на поверхности и в любое время в тёмных пещерах (не рядом с факелами и другими источниками света), замечают игрока в прямой видимости, зомби бьют с замахом, скелеты стреляют из лука, пауки прыгают и лазают по стенам, крипер шипит, раздувается и взрывается; зомби и скелеты горят на солнце, далёкие враждебные мобы исчезают. Урон игрока зависит от оружия и заряда удара, после удара моб на полсекунды неуязвим, а при смерти падает и исчезает с облачком. Игроки могут сражаться друг с другом (настройка `pvp`), сообщения о смерти видны всем в чате. Броню можно надеть в слоты инвентаря, через Shift-клик или правым кликом с предметом в руке; её видят другие игроки, она снижает урон по формуле оригинала, ослабляет отбрасывание (незерит) и изнашивается от ударов. Оружие и инструменты теряют прочность при ударах. Игрок тонет под водой без воздуха, горит в лаве и огне (вода тушит), получает урон от кактуса, магмы, удушья в блоке и погибает в пустоте; другие игроки видят, как он приседает и горит. TNT и массовое редактирование пока сохраняют сундуки с содержимым; их можно сломать вручную. Импортированный сундук без записи предметов не открывается и не ломается, чтобы не выдать его за пустой. Перед обновлением сохраните копию мира: старые сборки не читают новый формат контейнеров.
+- Правой кнопкой открывай деревянные и медные двери, люки и калитки. Удерживай Shift, чтобы поставить блок вплотную. Обе половины двери ставятся и ломаются вместе.
+- Обычный, медный, красный факел и факел душ можно поставить на блок или стену. Под водой факел не ставится и остаётся в руке. Плиты и ступени можно ставить в воде.
+- Огнивом или огненным зарядом зажги огонь на твёрдой поверхности или рядом с горючим блоком. На песке и почве душ появится синий огонь. Чтобы потушить пламя, ударь по нему. Распространения пожара пока нет.
+- Ударь по красной руде, нажми на неё правой кнопкой или наступи на неё. Обычная и глубинная руда засветятся, а при случайном обновлении блока погаснут.
+- Для одного блока есть `/setblock x y z stone`, для области — `/fill x1 y1 z1 x2 y2 z2 stone`. Подставь целые координаты. Предел одной команды — 32 768 блоков в 16 чанках.
+
+### Крафт и хранение вещей
+
+В личной сетке 2×2 доступны 478 обычных рецептов. Для 3×3 поставь верстак. Работают крафт с Shift, выбор ячейки цифрой и возврат остатков ингредиентов. После сбоя вещи, оставленные в верстаке, вернутся при входе. [Как чинить и зачаровывать на наковальне](ANVIL.md).
+
+В камнерезе доступен 351 рецепт. Положи материал в левую ячейку, выбери форму и забери результат справа. Из одного камня получится две плиты. Shift-клик изготовит столько изделий, сколько целиком поместится в инвентарь. Если закроешь окно или выйдешь из игры, неиспользованный материал вернётся.
+
+Одинарный и двойной сундуки и бочки хранят вещи. Если двое открыли один сундук, оба увидят изменения. При ручном разрушении содержимое выпадет. Массовое редактирование и TNT пропускают сундуки с вещами. [Импортированный сундук](WORLD_IMPORT.md) без записи о содержимом нельзя открыть или сломать.
+
+`Q` выбрасывает одну вещь, `Ctrl+Q` — всю стопку. При переполнении инвентаря лишние вещи остаются на земле. Их может подобрать другой игрок. Одинаковые стопки объединяются. После 6 000 тиков, около 5 минут при 20 TPS, вещи исчезают. В выгруженных чанках отсчёт стоит.
+
+При перезапуске сохраняются количество, возраст, движение и задержка подбора. Положение записывается раз в 100 тиков и при штатной остановке. Если достигнут лимит `max_item_entities` или `item_memory_mib`, сервер отклоняет создание новых предметов без расхода вещей.
+
+### Еда и ферма
+
+Бег, прыжки, добыча и бой расходуют насыщение, затем сытость. Для еды удерживай правую кнопку. Сытость помогает восстановить здоровье. Особые эффекты еды работают частично.
+
+С животных выпадают мясо, кожа, перья и шерсть. Готовь мясо в печи или коптильне. Обычные и плавильные печи, а также коптильни работают рядом с игроками даже при закрытом окне. Топливо, сырьё и прогресс сохраняются. Опыт начисляется при получении результата или ломании печи. Сфер опыта пока нет.
+
+Сломай траву, собери семена пшеницы и вскопай землю мотыгой. Можно посадить также морковь, картошку и свёклу. Вода увлажняет грядки в пределах четырёх блоков. Растения растут под открытым небом, костная мука ускоряет рост.
+
+Ведром можно набрать и поставить источник воды или лавы. Чтобы поставить рыхлый снег, нажми полным ведром на грань блока. Пустое ведро забирает снег обратно. Работают обе руки.
+
+Забрось удочку в воду и дождись поклёвки. Ещё раз нажми правую кнопку, чтобы вытащить рыбу. Сейчас ловятся треска, лосось, тропическая рыба и иглобрюх.
+
+### Животные и монстры
+
+Коровы, свиньи, овцы и куры идут за кормом. Попробуй держать пшеницу рядом с коровой или морковь, картошку либо свёклу рядом со свиньёй. Они заметят корм в пределах 10 блоков.
+
+Покорми двух взрослых животных одного вида правой кнопкой. В Survival на каждое уходит один предмет. У пары есть 30 секунд, чтобы сблизиться. Через 3 секунды на расстоянии до 3 блоков появится детёныш. Родители снова готовы через 5 минут. Детёныш вдвое меньше взрослого и растёт 20 минут активной игры рядом с ним. Корм ускоряет рост, здоровье от него не прибавляется. Наследования окраски и сфер опыта за размножение пока нет.
+
+Мобы обходят препятствия, прыгают на один блок и избегают обрывов. На недоступной местности они могут остановиться. Животные разбегаются после удара. Монстры замечают игрока Survival в прямой видимости. Они появляются ночью и в тёмных пещерах. Освети их факелами.
+
+| Моб | Поведение |
+|---|---|
+| Зомби и скелет | Зомби бьёт с замахом, скелет стреляет. Оба горят на солнце |
+| Паук | Прыгает и забирается на стены |
+| Крипер | Шипит, раздувается и взрывается. Его можно поджечь огнивом или огненным зарядом |
+| Серный куб | Прыгает. Его можно взять в ведро и выпустить обратно |
+| Зомбифицированный пиглин | В Незере нейтрален до первого удара. Потом нападает всей группой |
+| Эндермен | Встречается в Крае и изредка ночью в Верхнем мире. Злится при взгляде в глаза, телепортируется от стрел и боится воды |
+
+### Бой и урон
+
+До края цели можно дотянуться на 3 блока в Survival и на 5 в Creative. Через сплошную стену удар не пройдёт. Перезарядка одна для ударов по игрокам и мобам. После промаха подожди, пока удар снова наберёт силу. Топор заряжается дольше меча.
+
+После удара у моба есть около полусекунды защиты от повторного урона. В Survival оружие изнашивается. За ближний бой между игроками отвечает `pvp`. О смерти узнают все в чате.
+
+Надевай броню через ячейки инвентаря, Shift-клик или правую кнопку. Броня видна другим игрокам, снижает урон и изнашивается. Незерит ослабляет отбрасывание. Под водой можно утонуть, в огне и лаве — загореться. Вода тушит огонь. Работает урон от падения, кактуса, магмы, удушья в блоке и пустоты.
+
+### Измерения
+
+- **Незер.** Построй обсидиановую рамку от 4×5 до 23×23 блоков и подожги огнивом. В Survival стой внутри 4 секунды, в Creative переход мгновенный. При входе X и Z делятся на 8. Если рядом с точкой выхода нет портала, он появится. Сломанная рамка гасит портал.
+- В Незере есть лавовое море, пустоши, долины душ, багровые и искажённые леса, базальтовые дельты. Можно добывать кварц, золото и древние обломки.
+- **Край.** Блок портала переносит на обсидиановую площадку у главного острова с обелисками. Портал в центре возвращает к кровати или точке появления. Дракона пока нет.
+
+Кровать вне Верхнего мира взрывается.
+
+### TNT
+
+На тестовой карте поставь TNT или введи `/summon tnt x y z`. Правая кнопка с огнивом или огненным зарядом в любой руке поджигает TNT. В Survival тратится одна единица прочности или один заряд. Запал горит 80 тиков, около 4 секунд. TNT падает и может поджечь соседние блоки TNT.
+
+Урон и отбрасывание зависят от расстояния и укрытий. Игроки Creative защищены. Взрыв сохраняет разрушения. Полной работы редстоуна, точных правил прочности блоков и всей добычи после взрыва пока нет.
+
+Одновременно допускается до 4 096 зажжённых зарядов на измерение. По умолчанию срабатывает до 32 за тик, лимит задаёт `tnt_explosions_per_tick`. При недоступной форме блока движение TNT и запал приостанавливаются. Зажжённый TNT не переживает перезапуск. `/kill @e[type=tnt]` убирает его **во всех измерениях** без возврата блоков.
 
 ## English
 
-On Windows, run `zerqon-<version>-windows-x86_64.exe`: it asks for an install folder, unpacks the libraries and creates a shortcut. On Linux, run `chmod +x zerqon && ./zerqon` in the server folder. The first start in a terminal asks about the Minecraft EULA, the port, network access and offline accounts. Game data is prepared automatically; Java 25 is downloaded if needed.
-
-Join with Minecraft Java 26.3 at `localhost:25565` on the same computer. Set the address and port in `server.properties`, and threads and memory limits in `server.settings`. New servers use normal terrain and Creative mode. Existing worlds and settings are preserved.
-
-Run `op PlayerName` in the console. In game, use `/gamemode survival`, `/gamemode creative`, `/give PlayerName minecraft:stone 64`, `/tp`, `/fill`, `/setblock`, `/summon`, `/kill`, `/time`, `/weather`, `/difficulty`, `/tps`, `/tpsbar` and `/spark`. Administration: `/op`, `/deop`, `/kick`, `/ban`, `/ban-ip`, `/pardon`, `/whitelist`, `/save-all`. `/help` lists every command. Use `stop` in the console to shut down.
-
-Building, mining, doors, workbench crafting, single and double chests, barrels, furnaces, blast furnaces and smokers are available. Menus support Shift transfers, hotbar swaps and item dropping. Container changes reach every viewer, and breaking a container drops its contents. Inventory, position, health and game mode are saved. Workbench inputs survive a crash and return to the player's inventory on login.
-
-For load testing, fill an area with `/fill x1 y1 z1 x2 y2 z2 tnt` (up to 32,768 blocks) and light it with flint and steel, or use `/summon tnt x y z`. `/kill @e[type=tnt]` removes all primed TNT.
-
-Furnaces keep cooking in nearby loaded chunks with their menus closed. Fuel, ingredients and progress survive restarts. Smelting experience is credited to the player when collecting output or breaking the furnace; experience orb entities are not implemented yet.
-
-Sprinting, jumping, mining and combat use saturation and then food. Hold the use button to eat ordinary food. A well-fed player recovers health. Hunger persists across logins. Animals drop meat, leather, wool and feathers; meat can be cooked in a furnace or smoker. Foods with special effects have limited support.
-
-Short grass in newly generated normal terrain drops wheat seeds. Till soil with a hoe to plant wheat seeds, carrots, potatoes or beetroot seeds. Water within four blocks hydrates farmland. Crops grow under open sky and bone meal speeds them up. Buckets collect and place water or lava sources. Fluid flow is unfinished.
-
-An obsidian frame from 4×5 to 23×23 lights with flint and steel and becomes a nether portal. In Survival you stand in it for 4 seconds; in Creative the trip is instant. The matching portal is searched near the destination (Nether coordinates are divided by 8) and built automatically when none exists. Breaking the frame puts the portal out. The Nether has a lava sea, wastes, soul sand valleys, crimson and warped forests, basalt deltas, quartz, gold and ancient debris. An end portal block takes you to the obsidian platform beside the main island with its pillars; the exit portal at the island's centre returns you to your bed or the world spawn (there is no dragon yet). Beds explode outside the Overworld. A player's dimension is saved on logout, and `/tp` to a player in another dimension moves you there.
-
-The full range of item actions, redstone and all mob types are still unfinished. Pigs, cows, sheep, chickens, zombies, skeletons, spiders and creepers are available, plus zombified piglins in the Nether and endermen in the End (and occasionally at night in the overworld). Piglins are neutral but attack as a group once one is hit; an enderman gets angry when you look it in the eyes, dodges arrows by teleporting and avoids water. Mobs use the original movement physics (acceleration, friction, jumping, fall damage), follow smoothed paths around obstacles, turn their heads towards players and make sounds. Passive mobs wander, flee when hit, breed and follow held food. Hostile mobs spawn on the surface at night and in dark caves at any time (never near torches or other light sources), and notice players in line of sight: zombies swing at them, skeletons shoot arrows, spiders leap and climb walls, and creepers hiss, swell and explode. Zombies and skeletons burn in daylight and distant hostile mobs despawn. Player damage depends on the weapon and attack charge, a hit mob is briefly invulnerable, and a killed mob falls over before vanishing in a puff. Players can fight each other (the `pvp` setting) and death messages are shown to everyone in chat. Armor goes into the inventory armor slots, by shift-click or by right-clicking with it in hand; other players see it, it reduces damage with the original formula, netherite resists knockback, and it wears out as you take hits. Weapons and tools lose durability on hits. Players drown when out of air, burn in lava and fire (water puts them out), are hurt by cactus, magma blocks and suffocation, and die in the void; others see them crouch and burn. TNT and bulk edits currently preserve containers with stored contents; break them by hand. Imported containers without an item record cannot be opened or broken. Back up the world before upgrading: older builds cannot read the new container format.
+Run `.\zerqon.exe` on Windows or `chmod +x zerqon && ./zerqon` on Linux from an empty server folder. Review the EULA, then join `localhost:25565` with Java Edition 26.3. New players start in Creative. Run `op Alex` in the console and `/gamemode survival` in game. Use `stop` and wait for `Stopped cleanly` before backing up all of `worlds/`.

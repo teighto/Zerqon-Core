@@ -3,6 +3,12 @@ use crate::{Chunk, MIN_Y, SECTION_VOLUME, Section, WORLD_HEIGHT};
 
 pub const NORMAL_SEA_LEVEL: i32 = 62;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormalVersion {
+    V1,
+    V2,
+}
+
 /// Registry IDs resolved by the application; generation never assumes numeric IDs.
 #[derive(Clone, Copy, Debug)]
 pub struct NormalPalette {
@@ -43,6 +49,7 @@ pub struct NormalPalette {
 pub struct NormalGenerator {
     seed: u64,
     palette: NormalPalette,
+    version: NormalVersion,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +67,14 @@ enum Biome {
 struct Column {
     height: i32,
     biome: Biome,
+    shore: Option<Shore>,
+}
+
+#[derive(Clone, Copy)]
+enum Shore {
+    Sand,
+    Gravel,
+    Stone,
 }
 
 #[derive(Clone, Copy)]
@@ -73,12 +88,20 @@ struct Tree {
 
 impl NormalGenerator {
     pub fn new(seed: u64, palette: NormalPalette) -> Self {
-        Self { seed, palette }
+        Self::with_version(seed, palette, NormalVersion::V2)
+    }
+
+    pub fn with_version(seed: u64, palette: NormalPalette, version: NormalVersion) -> Self {
+        Self {
+            seed,
+            palette,
+            version,
+        }
     }
 
     /// Nominal solid surface, excluding water and vegetation.
     pub fn surface_height(&self, world_x: i64, world_z: i64) -> i32 {
-        self.column(world_x, world_z).height
+        self.relief(world_x, world_z).0
     }
 
     /// Sample each quart cell at world block coordinates (`quart * 4`).
@@ -153,7 +176,7 @@ impl NormalGenerator {
         }
     }
 
-    fn column(&self, x: i64, z: i64) -> Column {
+    fn relief(&self, x: i64, z: i64) -> (i32, bool, f64) {
         let continental = self.noise2(x, z, 720.0, 1);
         let hills = self.noise2(x, z, 170.0, 2) * 11.0
             + self.noise2(x, z, 57.0, 3) * 5.0
@@ -172,13 +195,35 @@ impl NormalGenerator {
             height = lerp(height, 57.0, (1.0 - bank) * strength);
         }
         let height = height.round().clamp(23.0, 226.0) as i32;
+        (height, river, mountain)
+    }
+
+    fn column(&self, x: i64, z: i64) -> Column {
+        let (height, river, mountain) = self.relief(x, z);
         let temperature = self.noise2(x, z, 470.0, 8);
         let moisture = self.noise2(x, z, 360.0, 9);
+        // Keep the original macro-climate. Smaller, continuous fields bend the
+        // transition and vary the snow line independently of the chunk grid.
+        let (temperature, moisture, snow_line) = match self.version {
+            NormalVersion::V1 => (temperature, moisture, 142),
+            NormalVersion::V2 => {
+                let edge = self.noise2(x, z, 43.0, 15) + 0.4 * self.noise2(x, z, 11.0, 16);
+                (
+                    temperature + edge * 0.08,
+                    moisture + 0.06 * self.noise2(x, z, 37.0, 17),
+                    142 + (edge * 8.0).round() as i32,
+                )
+            }
+        };
+        let sea_floor = match self.version {
+            NormalVersion::V1 => NORMAL_SEA_LEVEL - 1,
+            NormalVersion::V2 => NORMAL_SEA_LEVEL,
+        };
         let biome = if river && height <= NORMAL_SEA_LEVEL + 1 {
             Biome::River
-        } else if height < NORMAL_SEA_LEVEL - 1 {
+        } else if height < sea_floor {
             Biome::Ocean
-        } else if temperature < -0.22 || height > 142 {
+        } else if temperature < -0.22 || height > snow_line {
             Biome::Snow
         } else if mountain > 0.4 && height > 100 {
             Biome::Mountains
@@ -189,7 +234,54 @@ impl NormalGenerator {
         } else {
             Biome::Plains
         };
-        Column { height, biome }
+        let shore = match self.version {
+            NormalVersion::V1 => None,
+            NormalVersion::V2 => self.shore(x, z, height, temperature),
+        };
+        Column {
+            height,
+            biome,
+            shore,
+        }
+    }
+
+    fn shore(&self, x: i64, z: i64, height: i32, temperature: f64) -> Option<Shore> {
+        let elevation = height - NORMAL_SEA_LEVEL;
+        if elevation > 3 {
+            return None;
+        }
+        let coast = self.noise2(x, z, 29.0, 18);
+        let detail = self.noise2(x, z, 7.0, 19);
+        if elevation >= 0 {
+            let rise = 1.4 + coast * 1.2 + detail * 0.5;
+            if f64::from(elevation) > rise.round() {
+                return None;
+            }
+            // Probe the same global height field on both sides of any chunk
+            // edge. A low inland plateau must not become a beach.
+            let width = 4 + (coast * 2.0 + detail).round() as i64;
+            let near_water = [1, width].into_iter().any(|d| {
+                [(x - d, z), (x + d, z), (x, z - d), (x, z + d)]
+                    .into_iter()
+                    .any(|(x, z)| self.surface_height(x, z) < NORMAL_SEA_LEVEL)
+            });
+            if !near_water {
+                return None;
+            }
+        }
+        let sediment = coast + 0.6 * detail;
+        // The intermediate temperature band buffers snow from warm sand.
+        Some(if temperature < -0.12 {
+            if sediment > 0.45 && elevation >= -2 {
+                Shore::Stone
+            } else {
+                Shore::Gravel
+            }
+        } else if elevation < -8 || (temperature < -0.04 && sediment < 0.0) {
+            Shore::Gravel
+        } else {
+            Shore::Sand
+        })
     }
 
     fn terrain(&self, x: i64, y: i32, z: i64, column: Column) -> u32 {
@@ -206,10 +298,20 @@ impl NormalGenerator {
             return if y < -54 { p.lava } else { p.air };
         }
         let depth = column.height - y;
+        if depth <= 3
+            && let Some(shore) = column.shore
+        {
+            return match shore {
+                Shore::Sand if depth < 3 => p.sand,
+                Shore::Sand => p.sandstone,
+                Shore::Gravel if depth < 2 => p.gravel,
+                Shore::Gravel | Shore::Stone => p.stone,
+            };
+        }
         if depth == 0 {
             return match column.biome {
                 Biome::Desert => p.sand,
-                Biome::Ocean | Biome::River => {
+                Biome::Ocean | Biome::River if self.version == NormalVersion::V1 => {
                     if column.height >= 54 {
                         p.sand
                     } else {
@@ -218,7 +320,9 @@ impl NormalGenerator {
                 }
                 Biome::Snow => p.snow,
                 Biome::Mountains if column.height > 120 => p.stone,
-                _ if column.height <= NORMAL_SEA_LEVEL + 1 => p.sand,
+                _ if self.version == NormalVersion::V1 && column.height <= NORMAL_SEA_LEVEL + 1 => {
+                    p.sand
+                }
                 _ => p.grass,
             };
         }
@@ -289,12 +393,12 @@ impl NormalGenerator {
             Biome::Snow if column.height < 139 => 28,
             _ => return None,
         };
-        if bits % 100 >= chance || column.height <= NORMAL_SEA_LEVEL + 1 {
+        if bits % 100 >= chance || column.shore.is_some() || column.height <= NORMAL_SEA_LEVEL + 1 {
             return None;
         }
         if [(x - 2, z), (x + 2, z), (x, z - 2), (x, z + 2)]
             .iter()
-            .any(|&(x, z)| (self.column(x, z).height - column.height).abs() > 3)
+            .any(|&(x, z)| (self.surface_height(x, z) - column.height).abs() > 3)
         {
             return None;
         }
@@ -454,6 +558,83 @@ mod tests {
             ocean: 4,
             river: 5,
             mountains: 6,
+        }
+    }
+
+    #[test]
+    fn existing_world_bytes_are_stable() {
+        let fixtures = [(0, 0, 0), (42, -3, 7), (1337, 37, -49), (u64::MAX, -64, 18)];
+        let mut digest = crc32fast::Hasher::new();
+        for (seed, x, z) in fixtures {
+            let generator = NormalGenerator::with_version(seed, palette(), NormalVersion::V1);
+            digest.update(&generator.generate(x, z).to_bytes());
+            for dx in 0..16 {
+                for dz in 0..16 {
+                    digest.update(
+                        &generator
+                            .biome_at(i64::from(x) * 16 + dx, i64::from(z) * 16 + dz)
+                            .to_le_bytes(),
+                    );
+                }
+            }
+        }
+        assert_eq!(digest.finalize(), 0x25d0_36a1);
+    }
+
+    #[test]
+    fn new_coasts_buffer_snow_from_sand_without_changing_height_or_removing_beaches() {
+        let p = palette();
+        for seed in [42, 1337, 0, 84] {
+            let generator = NormalGenerator::new(seed, p);
+            let original = NormalGenerator::with_version(seed, p, NormalVersion::V1);
+            let mut shore = [0; 3];
+            let mut snow = 0;
+            for z in (-1024..1024).step_by(32) {
+                let mut last = p.air;
+                for x in -1024..1024 {
+                    let c = generator.column(x, z);
+                    assert_eq!(c.height, original.surface_height(x, z));
+                    let now = generator.terrain(x, c.height, z, c);
+                    snow += i32::from(now == p.snow);
+                    if c.height < NORMAL_SEA_LEVEL {
+                        assert_ne!(now, p.snow, "snow underwater at {seed} {x} {z}");
+                    } else if let Some(material) = c.shore {
+                        shore[material as usize] += 1;
+                    }
+                    assert!(
+                        !((last == p.snow && now == p.sand) || (last == p.sand && now == p.snow)),
+                        "abrupt snow/sand boundary at {seed} {x} {z}"
+                    );
+                    last = now;
+                }
+            }
+            assert!(
+                snow > 0 && shore.into_iter().all(|count| count > 0),
+                "seed {seed}: {snow}, {shore:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_shore_chunks_use_the_same_global_columns_in_either_generation_order() {
+        let p = palette();
+        let generator = NormalGenerator::new(42, p);
+        for (x, z) in [(4, -64), (-1, 0), (-42, 17)] {
+            let left = generator.generate(x, z);
+            let right = generator.generate(x + 1, z);
+            assert_eq!(right.to_bytes(), generator.generate(x + 1, z).to_bytes());
+            assert_eq!(left.to_bytes(), generator.generate(x, z).to_bytes());
+            for (chunk, dx) in [(&left, 15), (&right, 0)] {
+                for dz in 0..16 {
+                    let wx = 16 * i64::from(chunk.x) + i64::from(dx);
+                    let wz = 16 * i64::from(z) + i64::from(dz);
+                    let column = generator.column(wx, wz);
+                    assert_eq!(
+                        chunk.get_block(dx, column.height, dz),
+                        Some(generator.terrain(wx, column.height, wz, column))
+                    );
+                }
+            }
         }
     }
 

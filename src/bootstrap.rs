@@ -338,6 +338,65 @@ fn verify_file(path: &Path, size: u64, sha1: &str) -> Result<bool, BootstrapErro
     Ok(read == size && hex(digest.finish().as_ref()) == sha1)
 }
 
+// rustls can wrap a handshake EOF in io::ErrorKind::Other. Inspect the
+// underlying typed cause, never localized messages or certificate text.
+fn interrupted_transport(mut cause: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind;
+    loop {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::TimedOut
+                    | ErrorKind::Interrupted
+            ) {
+                return true;
+            }
+            if let Some(inner) = io.get_ref() {
+                cause = inner;
+                continue;
+            }
+        }
+        let Some(next) = cause.source() else {
+            return false;
+        };
+        cause = next;
+    }
+}
+
+async fn download_response(
+    client: &reqwest::Client,
+    url: &str,
+    stop: &StopToken,
+) -> Result<reqwest::Response, BootstrapError> {
+    // Keep the original overall download deadline, including any backoff.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let mut delays = [Duration::from_millis(250), Duration::from_secs(1)].into_iter();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let request = client.get(url).timeout(remaining);
+        let error = match request.send().await {
+            Ok(response) => return Ok(response.error_for_status()?),
+            Err(error) => error,
+        };
+        let transient = error.is_timeout()
+            || (error.is_connect() || error.is_request()) && interrupted_transport(&error);
+        let Some(delay) = delays
+            .next()
+            .filter(|delay| transient && tokio::time::Instant::now() + *delay < deadline)
+        else {
+            return Err(error.into());
+        };
+        tracing::warn!(%error, delay_ms = delay.as_millis(), "Retrying Minecraft download before response headers");
+        tokio::time::sleep(delay).await;
+        stop.check()?;
+    }
+}
+
 async fn download_tracked(
     destination: &Path,
     url: &str,
@@ -348,14 +407,11 @@ async fn download_tracked(
     stop.check()?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(300))
         .user_agent("Zerqon/0.0.1")
         .build()?;
-    let mut response = tasks::cancellable(stop, async {
-        Ok::<_, BootstrapError>(client.get(url).send().await?.error_for_status()?)
-    })
-    .await?;
+    let mut response = tasks::cancellable(stop, download_response(&client, url, stop)).await?;
     if response
         .content_length()
         .is_some_and(|length| length != size)

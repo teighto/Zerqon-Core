@@ -17,8 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('wire', ROOT / 'scripts/load-test.py')
 wire = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wire)
-BUILTINS = set('help version list tps tpsbar plugins time spark weather difficulty gamemode give '
-               'givebook xp summon setblock fill msg tell w me say tp teleport kill seed kick ban '
+BUILTINS = set('help version list tps tpsbar plugins time spark weather difficulty gamemode defaultgamemode clear give '
+               'givebook xp experience effect enchant damage title tellraw playsound stopsound rotate swing particle gamerule spawnpoint setworldspawn '
+               'summon setblock fill msg tell w me say tp teleport kill seed kick ban '
                'ban-ip pardon pardon-ip banlist whitelist op deop save-all stop'.split())
 PLAYER = 'ZLoad263_00'
 DESTINATION = (4.5, 64.0, 3.5)

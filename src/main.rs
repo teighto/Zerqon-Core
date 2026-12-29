@@ -6,6 +6,7 @@ mod bootstrap;
 mod cache_lock;
 mod chat;
 mod client_policy;
+mod combat;
 mod config;
 mod connection;
 mod crafting_data;
@@ -13,6 +14,7 @@ mod drop_record;
 mod edit_packets;
 mod entity_packets;
 mod environment;
+mod fishing;
 mod game_data;
 mod game_mode;
 mod hunger;
@@ -36,6 +38,7 @@ mod operator_store;
 mod packets;
 mod paper_libraries;
 mod player_control;
+mod player_data;
 mod player_inventory;
 mod player_record;
 mod player_session;
@@ -44,6 +47,7 @@ mod player_store;
 mod players;
 mod plugin_services;
 mod portals;
+mod potion_data;
 mod profiling;
 mod runtime;
 mod rust_plugins;
@@ -80,6 +84,9 @@ struct Arguments {
     directory: PathBuf,
     #[arg(long)]
     init: bool,
+    /// Print bundled software licenses and exit without creating any files.
+    #[arg(long, exclusive = true)]
+    licenses: bool,
     /// Create an online Survival beta in a NEW --directory, listening on all IPv4 interfaces on next start.
     #[arg(long, conflicts_with_all = ["init", "check_config", "status_only", "import_blocks"])]
     init_public_beta: bool,
@@ -110,20 +117,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn start(mut args: Arguments) -> Result<()> {
+fn start(args: Arguments) -> Result<()> {
+    if args.licenses {
+        return Ok(setup::licenses(&mut std::io::stdout().lock())?);
+    }
     let plain = !args.init
         && !args.init_public_beta
         && !args.check_config
         && !args.status_only
         && args.import_blocks.is_none();
-    if plain
-        && args.directory == Path::new(".")
-        && let Some(target) = setup::windows_install(&args.directory)?
-    {
-        std::env::set_current_dir(&target)?;
-        args.directory = target;
-    }
-    let fresh = !args.directory.join("server.properties").exists();
     if args.init_public_beta {
         config::initialize_public_beta(&args.directory)?;
     } else {
@@ -132,9 +134,6 @@ fn start(mut args: Arguments) -> Result<()> {
     let unpacked = setup::extract(&args.directory)?;
     if unpacked > 0 {
         println!("Unpacked {unpacked} bundled files");
-    }
-    if fresh && plain && !args.no_console && setup::interactive() {
-        setup::first_run(&args.directory)?;
     }
     if args.init || args.init_public_beta {
         println!(

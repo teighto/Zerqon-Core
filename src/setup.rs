@@ -9,16 +9,16 @@ mod embedded {
     include!(concat!(env!("OUT_DIR"), "/bundle.rs"));
 }
 
-pub fn bundled() -> bool {
-    !embedded::FILES.is_empty()
-}
-
 pub fn interactive() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
 pub fn extract(directory: &Path) -> io::Result<usize> {
-    bundle::extract(directory, embedded::FILES, embedded::FINGERPRINT)
+    bundle::extract(directory, embedded::FILES)
+}
+
+pub fn licenses(output: &mut impl Write) -> io::Result<()> {
+    bundle::licenses(embedded::FILES, output)
 }
 
 fn ask(question: &str, default: &str) -> io::Result<String> {
@@ -39,39 +39,6 @@ fn yes(answer: &str) -> bool {
         answer.to_lowercase().as_str(),
         "y" | "yes" | "д" | "да" | "true" | "1"
     )
-}
-
-pub fn first_run(directory: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    println!();
-    println!("Zerqon {} — Minecraft 26.3", env!("CARGO_PKG_VERSION"));
-    println!("First start / Первый запуск: {}", directory.display());
-    println!();
-    let properties = directory.join("server.properties");
-    if yes(&ask(
-        "Allow players from other computers? / Открыть доступ по сети? (yes/no)",
-        "yes",
-    )?) {
-        crate::config::set_property(&properties, "server-ip", "")?;
-    }
-    let port = ask("Port / Порт", "25565")?;
-    if port.parse::<u16>().is_ok() {
-        crate::config::set_property(&properties, "server-port", &port)?;
-    }
-    if yes(&ask(
-        "Allow offline (non-licensed) accounts? / Разрешить офлайн-аккаунты? (yes/no)",
-        "no",
-    )?) {
-        crate::config::set_property(&properties, "online-mode", "false")?;
-    }
-    let mode = ask(
-        "Default game mode / Режим игры (survival/creative)",
-        "survival",
-    )?;
-    if matches!(mode.as_str(), "survival" | "creative") {
-        crate::config::set_property(&properties, "gamemode", &mode)?;
-    }
-    println!();
-    Ok(())
 }
 
 pub fn accept_eula(directory: &Path) -> io::Result<bool> {
@@ -97,47 +64,6 @@ pub fn pause_on_exit() {
     }
 }
 
-pub fn windows_install(
-    directory: &Path,
-) -> Result<Option<PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
-    if !cfg!(windows) || !bundled() || !interactive() {
-        return Ok(None);
-    }
-    if directory.join("server.properties").exists() {
-        return Ok(None);
-    }
-    let current = std::env::current_dir()?;
-    let default = std::env::var_os("USERPROFILE")
-        .map(|home| PathBuf::from(home).join("Zerqon"))
-        .unwrap_or_else(|| current.clone());
-    println!();
-    println!(
-        "Zerqon {} — Minecraft 26.3 server",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!("Installer / Установщик");
-    println!();
-    let target = PathBuf::from(
-        ask(
-            "Install folder / Папка установки",
-            &default.to_string_lossy(),
-        )?
-        .trim_matches('"'),
-    );
-    fs::create_dir_all(&target)?;
-    let target = plain_path(&std::path::absolute(&target)?);
-    let executable = std::env::current_exe()?;
-    let installed = target.join("zerqon.exe");
-    if fs::canonicalize(&executable).ok() != fs::canonicalize(&installed).ok() {
-        fs::copy(&executable, &installed)?;
-    }
-    if shortcut(&installed, &target) {
-        println!("Desktop shortcut / Ярлык на рабочем столе: Zerqon Server");
-    }
-    println!("Installed to / Установлено в {}", target.display());
-    Ok(Some(target))
-}
-
 pub fn plain_path(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -147,21 +73,6 @@ pub fn plain_path(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     }
-}
-
-fn shortcut(executable: &Path, directory: &Path) -> bool {
-    let quote = |path: &Path| path.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$d=[Environment]::GetFolderPath('Desktop');$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'Zerqon Server.lnk'));$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Save()",
-        quote(executable),
-        quote(directory)
-    );
-    std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
 }
 
 #[cfg(test)]
@@ -194,9 +105,9 @@ mod tests {
     #[test]
     fn unbundled_builds_extract_nothing() {
         let directory = tempfile::tempdir().unwrap();
-        if !bundled() {
+        if embedded::FILES.is_empty() {
             assert_eq!(extract(directory.path()).unwrap(), 0);
-            assert!(!directory.path().join(bundle::MARKER).exists());
+            assert!(!directory.path().join("libraries/.zerqon-bundle").exists());
         }
     }
 }

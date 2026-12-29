@@ -2,8 +2,12 @@ use crate::{Chunk, WorldError};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Read-only coordinate lookup shared between ticks until the cache changes.
+pub type ChunkIndex = Arc<HashMap<(i32, i32), Arc<Chunk>>>;
+
 pub struct ChunkCache {
     entries: HashMap<(i32, i32), Entry>,
+    index: Option<ChunkIndex>,
     capacity: usize,
     max_bytes: usize,
     resident_bytes: usize,
@@ -38,6 +42,7 @@ impl ChunkCache {
         }
         Ok(Self {
             entries: HashMap::new(),
+            index: None,
             capacity,
             max_bytes,
             resident_bytes: 0,
@@ -51,6 +56,26 @@ impl ChunkCache {
         Some(entry.chunk.clone())
     }
     pub fn insert(&mut self, chunk: Arc<Chunk>) -> Vec<Arc<Chunk>> {
+        let key = (chunk.x, chunk.z);
+        let removed = self.insert_entry(chunk);
+        if let Some(index) = &mut self.index {
+            if let Some(columns) = Arc::get_mut(index) {
+                for evicted in &removed {
+                    columns.remove(&(evicted.x, evicted.z));
+                }
+                if let Some(entry) = self.entries.get(&key) {
+                    columns.insert(key, Arc::clone(&entry.chunk));
+                }
+            } else {
+                // A worker still sees the previous generation. Rebuild once
+                // on demand, even if a whole batch of columns is replaced.
+                self.index = None;
+            }
+        }
+        removed
+    }
+
+    fn insert_entry(&mut self, chunk: Arc<Chunk>) -> Vec<Arc<Chunk>> {
         let bytes = std::mem::size_of::<Chunk>().saturating_add(chunk.heap_bytes());
         let key = (chunk.x, chunk.z);
         let mut removed = Vec::new();
@@ -120,6 +145,17 @@ impl ChunkCache {
             .values()
             .map(|entry| Arc::clone(&entry.chunk))
             .collect()
+    }
+
+    pub fn indexed_snapshot(&mut self) -> ChunkIndex {
+        Arc::clone(self.index.get_or_insert_with(|| {
+            Arc::new(
+                self.entries
+                    .iter()
+                    .map(|(&key, entry)| (key, Arc::clone(&entry.chunk)))
+                    .collect(),
+            )
+        }))
     }
 
     fn next_stamp(&mut self) -> u64 {

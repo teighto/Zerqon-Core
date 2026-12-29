@@ -19,6 +19,76 @@ fn spawn(world: &mut EntityWorld, id: i32, kind: MobKind, position: [f64; 3]) {
 }
 
 #[test]
+fn ignited_creeper_finishes_one_fuse_without_target_even_after_restore() {
+    use zerqon_entities::{CREEPER_FUSE, Igniter, MobSound};
+    let mut world = EntityWorld::new(1, 2).unwrap();
+    spawn(&mut world, 1, MobKind::Creeper, [0.5, 64., 0.5]);
+    spawn(&mut world, 2, MobKind::Pig, [3.5, 64., 0.5]);
+    let data = serde_json::to_string(&world.snapshot()).unwrap();
+    assert!(!data.contains("ignited"));
+    let mut world = EntityWorld::restore(serde_json::from_str(&data).unwrap(), 2).unwrap();
+    assert!(world.ignite(2, Igniter::FlintAndSteel).is_err());
+    assert_eq!(
+        world.ignite(1, Igniter::FlintAndSteel).unwrap(),
+        EntityChange::Ignited {
+            id: 1,
+            igniter: Igniter::FlintAndSteel
+        }
+    );
+    let mut sounds = 0;
+    let mut explosions = 0;
+    for tick in 1..=CREEPER_FUSE {
+        if tick == 12 {
+            let data = serde_json::to_string(&world.snapshot()).unwrap();
+            world = EntityWorld::restore(serde_json::from_str(&data).unwrap(), 2).unwrap();
+            assert!(world.get(1).unwrap().ignited);
+            assert!(world.ignite(1, Igniter::FireCharge).is_err());
+        }
+        for event in world.tick(&Floor, &[]) {
+            match event {
+                EntityChange::Sound {
+                    id: 1,
+                    sound: MobSound::Primed,
+                } => sounds += 1,
+                EntityChange::Exploded { id: 1, .. } => explosions += 1,
+                _ => {}
+            }
+        }
+        if tick < CREEPER_FUSE {
+            assert_eq!(world.get(1).unwrap().fuse, tick);
+            assert_eq!(explosions, 0);
+        }
+    }
+    assert_eq!((sounds, explosions), (1, 1));
+    assert!(world.get(1).is_none());
+}
+
+#[test]
+fn dying_creeper_cannot_be_ignited_and_invalid_fuses_are_rejected() {
+    use zerqon_entities::{CREEPER_FUSE, Igniter};
+    let mut world = EntityWorld::new(1, 1).unwrap();
+    spawn(&mut world, 1, MobKind::Creeper, [0.5, 64., 0.5]);
+    let mut snapshot = world.snapshot();
+    snapshot.entities[0].fuse = CREEPER_FUSE;
+    assert!(EntityWorld::restore(snapshot, 1).is_err());
+    world.ignite(1, Igniter::FireCharge).unwrap();
+    for _ in 1..CREEPER_FUSE {
+        world.tick(&Floor, &[]);
+    }
+    world.damage(1, 100.).unwrap();
+    assert!(!world.get(1).unwrap().ignited);
+    assert!(world.ignite(1, Igniter::FireCharge).is_err());
+    for _ in 0..21 {
+        assert!(
+            !world
+                .tick(&Floor, &[])
+                .iter()
+                .any(|e| matches!(e, EntityChange::Exploded { .. }))
+        );
+    }
+}
+
+#[test]
 fn falling_mob_lands_without_floor_drift() {
     let mut world = EntityWorld::new(7, 8).unwrap();
     spawn(&mut world, 1, MobKind::Cow, [0.5, 70.0, 0.5]);

@@ -3,6 +3,8 @@ mod crops;
 pub use crops::Crop;
 mod geometry;
 mod placement;
+mod redstone;
+pub use redstone::RedstonePart;
 
 pub use catalog::{BlockKind, Catalog, Item, State, StateId};
 pub use geometry::{Aabb, Direction, Position};

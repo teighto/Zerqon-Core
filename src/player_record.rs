@@ -20,10 +20,12 @@ pub struct PlayerRecord {
     pub menu_serial: u8,
     pub location: Option<SavedLocation>,
     pub experience: u32,
+    pub enchantment_seed: i32,
     pub respawn_bed: Option<[i32; 3]>,
+    pub forced_spawn: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedLocation {
     pub xyz: [f64; 3],
@@ -32,6 +34,8 @@ pub struct SavedLocation {
     pub health: f32,
     #[serde(default)]
     pub hunger: crate::hunger::Hunger,
+    #[serde(default, skip_serializing_if = "crate::players::Effects::empty")]
+    pub effects: crate::players::Effects,
     #[serde(default, skip_serializing_if = "overworld")]
     pub dimension: zerqon_world::Dimension,
 }
@@ -39,7 +43,7 @@ fn overworld(dimension: &zerqon_world::Dimension) -> bool {
     *dimension == zerqon_world::Dimension::Overworld
 }
 impl SavedLocation {
-    pub fn position(self) -> crate::players::Position {
+    pub fn position(&self) -> crate::players::Position {
         crate::players::Position {
             xyz: self.xyz,
             yaw: self.yaw,
@@ -47,11 +51,12 @@ impl SavedLocation {
             on_ground: false,
         }
     }
-    fn valid(self) -> bool {
+    fn valid(&self) -> bool {
         crate::world_view::valid_position(self.position())
             && self.health.is_finite()
             && (0.0..=20.0).contains(&self.health)
             && self.hunger.valid()
+            && self.effects.valid()
     }
 }
 
@@ -69,8 +74,12 @@ struct StoredPlayerRecord {
     location: Option<SavedLocation>,
     #[serde(default)]
     experience: u32,
+    #[serde(default)]
+    enchantment_seed: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     respawn_bed: Option<[i32; 3]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    forced_spawn: bool,
 }
 
 impl PlayerRecord {
@@ -84,7 +93,9 @@ impl PlayerRecord {
             menu_serial: 0,
             location: None,
             experience: 0,
+            enchantment_seed: 0,
             respawn_bed: None,
+            forced_spawn: false,
         }
     }
 
@@ -98,7 +109,9 @@ impl PlayerRecord {
             menu_serial: 0,
             location: None,
             experience: 0,
+            enchantment_seed: 0,
             respawn_bed: None,
+            forced_spawn: false,
         }
     }
 
@@ -115,15 +128,21 @@ impl PlayerRecord {
         {
             return Err(StoreError::Invalid("nil world or player UUID"));
         }
-        if self.location.is_some_and(|location| !location.valid()) {
+        if self
+            .location
+            .as_ref()
+            .is_some_and(|location| !location.valid())
+        {
             return Err(StoreError::Invalid("invalid saved player location"));
         }
         serialize_payload(
             &StoredPlayerRecord {
                 schema: 2,
                 experience: self.experience,
+                enchantment_seed: self.enchantment_seed,
                 respawn_bed: self.respawn_bed,
-                location: self.location,
+                forced_spawn: self.forced_spawn,
+                location: self.location.clone(),
                 world,
                 game_mode: self.game_mode,
                 previous_game_mode: self.previous_game_mode,
@@ -154,6 +173,7 @@ impl PlayerRecord {
             || !matches!(stored.schema, 1 | 2)
             || stored.inventory.schema() != 2
             || stored.experience > i32::MAX as u32
+            || stored.forced_spawn && stored.respawn_bed.is_none()
             || stored.respawn_bed.is_some_and(|[x, y, z]| {
                 x.unsigned_abs() > 30_000_000
                     || z.unsigned_abs() > 30_000_000
@@ -181,7 +201,11 @@ impl PlayerRecord {
                 .map(|slot| decode_stack(slot, catalog))
                 .collect::<std::result::Result<_, _>>()?
         };
-        if stored.location.is_some_and(|location| !location.valid()) {
+        if stored
+            .location
+            .as_ref()
+            .is_some_and(|location| !location.valid())
+        {
             return Err(StoreError::Invalid("invalid saved player location"));
         }
         Ok(Self {
@@ -193,7 +217,9 @@ impl PlayerRecord {
             menu_serial: 0,
             location: stored.location,
             experience: stored.experience,
+            enchantment_seed: stored.enchantment_seed,
             respawn_bed: stored.respawn_bed,
+            forced_spawn: stored.forced_spawn,
         })
     }
 }
@@ -275,7 +301,9 @@ mod tests {
                     menu_serial: 0,
                     location: None,
                     experience: 0,
+                    enchantment_seed: 0,
                     respawn_bed: None,
+                    forced_spawn: false,
                 };
                 let bytes = record.encode(world, player, &catalog).unwrap();
                 let restored = PlayerRecord::decode(&bytes, world, player, &catalog).unwrap();

@@ -29,7 +29,7 @@ const SEED: u64 = 42;
 fn open(root: &Path, dimension: Dimension) -> Result<WorldStore> {
     let overworld = root.join("world");
     assert_eq!(
-        world_generation::prepare(&overworld, true, Some(SEED))?,
+        world_generation::prepare(&overworld, true, Some(SEED))?.seed,
         SEED
     );
     let base = WorldStore::open(&overworld)?;

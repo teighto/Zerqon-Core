@@ -22,7 +22,16 @@ fn normal_palette_and_chunk_biomes_use_prepared_registry_ids() {
     let palette = data
         .normal
         .expect("official registry contains the normal palette");
-    let generator = zerqon_world::NormalGenerator::new(0, palette);
+    for version in [
+        zerqon_world::NormalVersion::V1,
+        zerqon_world::NormalVersion::V2,
+    ] {
+        let generator = zerqon_world::NormalGenerator::with_version(0, palette, version);
+        check_chunk_biomes(&data, generator);
+    }
+}
+
+fn check_chunk_biomes(data: &game_data::GameData, generator: zerqon_world::NormalGenerator) {
     let (x, z) = (-32..=32)
         .flat_map(|x| (-32..=32).map(move |z| (x, z)))
         .find(|&(x, z)| {
@@ -38,7 +47,7 @@ fn normal_palette_and_chunk_biomes_use_prepared_registry_ids() {
     let chunk = generator.generate(x, z);
     let encoded = packets::chunk_in(
         &chunk,
-        &data,
+        data,
         zerqon_world::Dimension::Overworld,
         Some(&|x, z| generator.biome_at(x, z)),
         None,

@@ -20,20 +20,44 @@ struct Nutrients {
 }
 
 pub(crate) fn from_components(
+    key: &str,
     components: &Map<String, Value>,
 ) -> Result<Option<(Food, Option<String>)>, ItemError> {
-    let (Some(food), Some(consumable)) = (
-        components.get("minecraft:food"),
-        components.get("minecraft:consumable"),
-    ) else {
+    let Some(consumable) = components.get("minecraft:consumable") else {
         return Ok(None);
     };
     if consumable.get("on_consume_effects").is_some()
-        || components.contains_key("minecraft:suspicious_stew_effects")
+        && !matches!(
+            key,
+            "minecraft:milk_bucket"
+                | "minecraft:ominous_bottle"
+                | "minecraft:honey_bottle"
+                | "minecraft:golden_apple"
+                | "minecraft:enchanted_golden_apple"
+                | "minecraft:chicken"
+                | "minecraft:rotten_flesh"
+                | "minecraft:poisonous_potato"
+                | "minecraft:pufferfish"
+                | "minecraft:spider_eye"
+        )
     {
         return Ok(None);
     }
-    let food: Nutrients = serde_json::from_value(food.clone())?;
+    let food: Nutrients = match components.get("minecraft:food") {
+        Some(value) => serde_json::from_value(value.clone())?,
+        None if matches!(
+            key,
+            "minecraft:potion" | "minecraft:milk_bucket" | "minecraft:ominous_bottle"
+        ) =>
+        {
+            Nutrients {
+                nutrition: 0,
+                saturation: 0.0,
+                can_always_eat: true,
+            }
+        }
+        None => return Ok(None),
+    };
     let seconds = match consumable.get("consume_seconds") {
         None => 1.6,
         Some(value) => value
