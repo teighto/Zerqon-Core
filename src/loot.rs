@@ -805,6 +805,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires prepared official Minecraft 26.3 data"]
     fn every_chest_and_gameplay_table_can_be_rolled() {
         let scene = Scene {
             open_water: true,
@@ -826,6 +827,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires prepared official Minecraft 26.3 data"]
     fn mobs_drop_by_the_way_they_died() {
         let victim = |kind, death| Scene {
             victim: Some((kind, death)),
@@ -851,6 +853,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires prepared official Minecraft 26.3 data"]
     fn treasure_needs_open_water_and_luck_brings_more() {
         let share = |open_water, luck| {
             let scene = Scene {
