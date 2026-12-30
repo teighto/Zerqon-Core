@@ -1,0 +1,1294 @@
+# The rooms of the buildings whose shape is a part of the official program.
+#
+# [number of luck] x y z [x y z] block [block inside]
+# "*" is the stone of the building, "+" leaves air as it is, "down" fills
+# the columns below, and "name:" holds only for rooms with this property.
+
+temple/jungle
+  0 -4 0 11 0 14 *
+  2 1 2 9 2 2 *
+  2 1 12 9 2 12 *
+  2 1 3 2 2 11 *
+  9 1 3 9 2 11 *
+  1 3 1 10 6 1 *
+  1 3 13 10 6 13 *
+  1 3 2 1 6 12 *
+  10 3 2 10 6 12 *
+  2 3 2 9 3 12 *
+  2 6 2 9 6 12 *
+  3 7 3 8 7 11 *
+  4 8 4 7 8 10 *
+  3 1 3 8 2 11 air
+  4 3 6 7 3 9 air
+  2 4 2 9 5 12 air
+  4 6 5 7 6 9 air
+  5 7 6 6 7 8 air
+  5 1 2 6 2 2 air
+  5 2 12 6 2 12 air
+  5 5 1 6 5 1 air
+  5 5 13 6 5 13 air
+  1 5 5 air
+  10 5 5 air
+  1 5 9 air
+  10 5 9 air
+  2 4 0 2 5 0 *
+  4 4 0 4 5 0 *
+  7 4 0 7 5 0 *
+  9 4 0 9 5 0 *
+  2 4 14 2 5 14 *
+  4 4 14 4 5 14 *
+  7 4 14 7 5 14 *
+  9 4 14 9 5 14 *
+  5 6 0 6 6 0 *
+  0 4 2 0 5 2 *
+  0 4 4 0 5 4 *
+  0 4 6 0 5 6 *
+  0 4 8 0 5 8 *
+  0 4 10 0 5 10 *
+  0 4 12 0 5 12 *
+  0 6 5 *
+  0 6 9 *
+  11 4 2 11 5 2 *
+  11 4 4 11 5 4 *
+  11 4 6 11 5 6 *
+  11 4 8 11 5 8 *
+  11 4 10 11 5 10 *
+  11 4 12 11 5 12 *
+  11 6 5 *
+  11 6 9 *
+  2 7 2 2 9 2 *
+  9 7 2 9 9 2 *
+  2 7 12 2 9 12 *
+  9 7 12 9 9 12 *
+  4 9 4 *
+  7 9 4 *
+  4 9 10 *
+  7 9 10 *
+  5 9 7 6 9 7 *
+  5 9 6 6 9 6 cobblestone_stairs[facing=north]
+  5 9 8 6 9 8 cobblestone_stairs[facing=south]
+  4 0 0 7 0 0 cobblestone_stairs[facing=north]
+  4 1 8 cobblestone_stairs[facing=north]
+  4 2 9 cobblestone_stairs[facing=north]
+  4 3 10 cobblestone_stairs[facing=north]
+  7 1 8 cobblestone_stairs[facing=north]
+  7 2 9 cobblestone_stairs[facing=north]
+  7 3 10 cobblestone_stairs[facing=north]
+  4 1 9 *
+  7 1 9 *
+  4 1 10 7 2 10 *
+  5 4 5 6 4 5 *
+  4 4 5 cobblestone_stairs[facing=east]
+  7 4 5 cobblestone_stairs[facing=west]
+  5 0 6 6 0 6 cobblestone_stairs[facing=south]
+  5 0 7 6 0 9 air
+  5 -1 7 6 -1 7 cobblestone_stairs[facing=south]
+  5 -1 8 6 -1 10 air
+  5 -2 8 6 -2 8 cobblestone_stairs[facing=south]
+  5 -2 9 6 -2 11 air
+  5 -3 9 6 -3 9 cobblestone_stairs[facing=south]
+  5 -3 10 6 -3 12 air
+  1 -3 12 10 -1 13 air
+  1 -3 1 3 -1 13 air
+  1 -3 1 9 -1 5 air
+  1 -3 1 1 -2 1 *
+  1 -3 3 1 -2 3 *
+  1 -3 5 1 -2 5 *
+  1 -3 7 1 -2 7 *
+  1 -3 9 1 -2 9 *
+  1 -3 11 1 -2 11 *
+  1 -3 13 1 -2 13 *
+  1 -1 2 3 -1 2 *
+  1 -1 4 3 -1 4 *
+  1 -1 6 3 -1 6 *
+  1 -1 8 3 -1 8 *
+  1 -1 10 3 -1 10 *
+  1 -1 12 3 -1 12 *
+  2 -2 1 5 -2 1 *
+  7 -2 1 9 -2 1 *
+  6 -3 1 *
+  6 -1 1 *
+  1 -3 8 tripwire_hook[attached=true,facing=east]
+  4 -3 8 tripwire_hook[attached=true,facing=west]
+  2 -3 8 3 -3 8 tripwire[attached=true,east=true,west=true]
+  5 -3 2 5 -3 7 redstone_wire[north=side,south=side]
+  5 -3 1 redstone_wire[north=side,west=side]
+  4 -3 1 redstone_wire[east=side,west=side]
+  3 -3 1 mossy_cobblestone
+  dispenser 3 -2 1 north chests/jungle_temple_dispenser
+  3 -2 2 vine[south=true]
+  7 -3 1 tripwire_hook[attached=true,facing=north]
+  7 -3 5 tripwire_hook[attached=true,facing=south]
+  7 -3 2 7 -3 4 tripwire[attached=true,north=true,south=true]
+  8 -3 6 redstone_wire[east=side,west=side]
+  9 -3 6 redstone_wire[south=side,west=side]
+  9 -3 5 redstone_wire[north=side,south=up]
+  9 -3 4 mossy_cobblestone
+  9 -2 4 redstone_wire[north=side,south=side]
+  dispenser 9 -2 3 west chests/jungle_temple_dispenser
+  8 -2 3 8 -1 3 vine[east=true]
+  chest 8 -3 3 chests/jungle_temple
+  9 -3 2 mossy_cobblestone
+  8 -3 1 mossy_cobblestone
+  4 -3 5 mossy_cobblestone
+  5 -2 5 5 -1 5 mossy_cobblestone
+  6 -3 5 mossy_cobblestone
+  7 -2 5 7 -1 5 mossy_cobblestone
+  8 -3 5 mossy_cobblestone
+  9 -1 1 9 -1 5 *
+  8 -3 8 10 -1 10 air
+  8 -2 11 10 -2 11 chiseled_stone_bricks
+  8 -2 12 10 -2 12 lever[face=wall,facing=north]
+  8 -3 8 8 -3 10 *
+  10 -3 8 10 -3 10 *
+  10 -2 9 mossy_cobblestone
+  8 -2 9 8 -2 10 redstone_wire[north=side,south=side]
+  10 -1 9 redstone_wire[east=side,north=side,south=side,west=side]
+  9 -2 8 sticky_piston[facing=up]
+  10 -2 8 10 -1 8 sticky_piston[facing=west]
+  10 -2 10 repeater[facing=north]
+  chest 9 -3 10 chests/jungle_temple
+
+temple/swamp_hut
+  1 1 1 5 1 7 spruce_planks
+  1 4 2 5 4 7 spruce_planks
+  2 1 0 4 1 0 spruce_planks
+  2 2 2 3 3 2 spruce_planks
+  1 2 3 1 3 6 spruce_planks
+  5 2 3 5 3 6 spruce_planks
+  2 2 7 4 3 7 spruce_planks
+  1 0 2 1 3 2 oak_log
+  5 0 2 5 3 2 oak_log
+  1 0 7 1 3 7 oak_log
+  5 0 7 5 3 7 oak_log
+  2 3 2 oak_fence
+  3 3 7 oak_fence
+  1 3 4 air
+  5 3 4 5 3 5 air
+  1 3 5 potted_red_mushroom
+  3 2 6 crafting_table
+  4 2 6 cauldron
+  1 2 1 oak_fence
+  5 2 1 oak_fence
+  0 4 1 6 4 1 spruce_stairs[facing=north]
+  0 4 2 0 4 7 spruce_stairs[facing=east]
+  6 4 2 6 4 7 spruce_stairs[facing=west]
+  0 4 8 6 4 8 spruce_stairs[facing=south]
+  0 4 1 spruce_stairs[facing=north,shape=outer_right]
+  6 4 1 spruce_stairs[facing=north,shape=outer_left]
+  0 4 8 spruce_stairs[facing=south,shape=outer_left]
+  6 4 8 spruce_stairs[facing=south,shape=outer_right]
+  down 1 2 1 2 oak_log
+  down 5 2 5 2 oak_log
+  down 1 7 1 7 oak_log
+  down 5 7 5 7 oak_log
+
+temple/desert
+  0 -4 0 20 0 20 sandstone
+  1 1 1 19 1 19 sandstone
+  2 1 2 18 1 18 air
+  2 2 2 18 2 18 sandstone
+  3 2 3 17 2 17 air
+  3 3 3 17 3 17 sandstone
+  4 3 4 16 3 16 air
+  4 4 4 16 4 16 sandstone
+  5 4 5 15 4 15 air
+  5 5 5 15 5 15 sandstone
+  6 5 6 14 5 14 air
+  6 6 6 14 6 14 sandstone
+  7 6 7 13 6 13 air
+  7 7 7 13 7 13 sandstone
+  8 7 8 12 7 12 air
+  8 8 8 12 8 12 sandstone
+  9 8 9 11 8 11 air
+  9 9 9 11 9 11 sandstone
+  10 9 10 air
+  down 0 0 20 20 sandstone
+  0 0 0 4 9 4 sandstone air
+  1 10 1 3 10 3 sandstone
+  2 10 0 sandstone_stairs[facing=north]
+  2 10 4 sandstone_stairs[facing=south]
+  0 10 2 sandstone_stairs[facing=east]
+  4 10 2 sandstone_stairs[facing=west]
+  16 0 0 20 9 4 sandstone air
+  17 10 1 19 10 3 sandstone
+  18 10 0 sandstone_stairs[facing=north]
+  18 10 4 sandstone_stairs[facing=south]
+  16 10 2 sandstone_stairs[facing=east]
+  20 10 2 sandstone_stairs[facing=west]
+  8 0 0 12 4 4 sandstone air
+  9 1 0 11 3 4 air
+  9 1 1 9 3 1 cut_sandstone
+  10 3 1 11 3 1 cut_sandstone
+  11 1 1 11 2 1 cut_sandstone
+  4 1 1 8 3 3 sandstone air
+  4 1 2 8 2 2 air
+  12 1 1 16 3 3 sandstone air
+  12 1 2 16 2 2 air
+  5 4 5 15 4 15 sandstone
+  9 4 9 11 4 11 air
+  8 1 8 8 3 8 cut_sandstone
+  12 1 8 12 3 8 cut_sandstone
+  8 1 12 8 3 12 cut_sandstone
+  12 1 12 12 3 12 cut_sandstone
+  1 1 5 4 4 11 sandstone
+  16 1 5 19 4 11 sandstone
+  6 7 9 6 7 11 sandstone
+  14 7 9 14 7 11 sandstone
+  5 5 9 5 7 11 cut_sandstone
+  15 5 9 15 7 11 cut_sandstone
+  5 5 10 5 6 10 air
+  6 6 10 air
+  15 5 10 15 6 10 air
+  14 6 10 air
+  2 4 4 2 6 4 air
+  18 4 4 18 6 4 air
+  2 4 5 sandstone_stairs[facing=north]
+  2 3 4 sandstone_stairs[facing=north]
+  18 4 5 sandstone_stairs[facing=north]
+  18 3 4 sandstone_stairs[facing=north]
+  1 1 3 2 2 3 sandstone
+  18 1 3 19 2 3 sandstone
+  1 1 2 sandstone
+  19 1 2 sandstone
+  1 2 2 sandstone_slab
+  19 2 2 sandstone_slab
+  2 1 2 sandstone_stairs[facing=west]
+  18 1 2 sandstone_stairs[facing=east]
+  4 3 5 4 3 17 sandstone
+  16 3 5 16 3 17 sandstone
+  3 1 5 4 2 16 air
+  15 1 5 16 2 16 air
+  4 1 5 cut_sandstone
+  4 2 5 chiseled_sandstone
+  16 1 5 cut_sandstone
+  16 2 5 chiseled_sandstone
+  4 1 7 cut_sandstone
+  4 2 7 chiseled_sandstone
+  16 1 7 cut_sandstone
+  16 2 7 chiseled_sandstone
+  4 1 9 cut_sandstone
+  4 2 9 chiseled_sandstone
+  16 1 9 cut_sandstone
+  16 2 9 chiseled_sandstone
+  4 1 11 cut_sandstone
+  4 2 11 chiseled_sandstone
+  16 1 11 cut_sandstone
+  16 2 11 chiseled_sandstone
+  4 1 13 cut_sandstone
+  4 2 13 chiseled_sandstone
+  16 1 13 cut_sandstone
+  16 2 13 chiseled_sandstone
+  4 1 15 cut_sandstone
+  4 2 15 chiseled_sandstone
+  16 1 15 cut_sandstone
+  16 2 15 chiseled_sandstone
+  4 1 17 cut_sandstone
+  4 2 17 chiseled_sandstone
+  16 1 17 cut_sandstone
+  16 2 17 chiseled_sandstone
+  10 0 7 10 0 8 orange_terracotta
+  9 0 9 orange_terracotta
+  11 0 9 orange_terracotta
+  7 0 10 8 0 10 orange_terracotta
+  12 0 10 13 0 10 orange_terracotta
+  9 0 11 orange_terracotta
+  11 0 11 orange_terracotta
+  10 0 12 10 0 13 orange_terracotta
+  10 0 10 blue_terracotta
+  0 2 1 0 3 1 cut_sandstone
+  0 2 2 0 3 2 orange_terracotta
+  0 2 3 0 3 3 cut_sandstone
+  0 4 1 orange_terracotta
+  0 4 2 chiseled_sandstone
+  0 4 3 orange_terracotta
+  0 5 1 cut_sandstone
+  0 5 2 orange_terracotta
+  0 5 3 cut_sandstone
+  0 6 1 0 7 1 orange_terracotta
+  0 6 2 chiseled_sandstone
+  0 6 3 orange_terracotta
+  0 7 2 0 7 3 orange_terracotta
+  0 8 1 0 8 3 cut_sandstone
+  20 2 1 20 3 1 cut_sandstone
+  20 2 2 20 3 2 orange_terracotta
+  20 2 3 20 3 3 cut_sandstone
+  20 4 1 orange_terracotta
+  20 4 2 chiseled_sandstone
+  20 4 3 orange_terracotta
+  20 5 1 cut_sandstone
+  20 5 2 orange_terracotta
+  20 5 3 cut_sandstone
+  20 6 1 20 7 1 orange_terracotta
+  20 6 2 chiseled_sandstone
+  20 6 3 orange_terracotta
+  20 7 2 20 7 3 orange_terracotta
+  20 8 1 20 8 3 cut_sandstone
+  1 2 0 1 3 0 cut_sandstone
+  2 2 0 2 3 0 orange_terracotta
+  3 2 0 3 3 0 cut_sandstone
+  1 4 0 orange_terracotta
+  2 4 0 chiseled_sandstone
+  3 4 0 orange_terracotta
+  1 5 0 cut_sandstone
+  2 5 0 orange_terracotta
+  3 5 0 cut_sandstone
+  1 6 0 1 7 0 orange_terracotta
+  2 6 0 chiseled_sandstone
+  3 6 0 orange_terracotta
+  2 7 0 3 7 0 orange_terracotta
+  1 8 0 3 8 0 cut_sandstone
+  17 2 0 17 3 0 cut_sandstone
+  18 2 0 18 3 0 orange_terracotta
+  19 2 0 19 3 0 cut_sandstone
+  17 4 0 orange_terracotta
+  18 4 0 chiseled_sandstone
+  19 4 0 orange_terracotta
+  17 5 0 cut_sandstone
+  18 5 0 orange_terracotta
+  19 5 0 cut_sandstone
+  17 6 0 17 7 0 orange_terracotta
+  18 6 0 chiseled_sandstone
+  19 6 0 orange_terracotta
+  18 7 0 19 7 0 orange_terracotta
+  17 8 0 19 8 0 cut_sandstone
+  8 4 0 12 6 0 cut_sandstone
+  8 6 0 air
+  12 6 0 air
+  9 5 0 orange_terracotta
+  10 5 0 chiseled_sandstone
+  11 5 0 orange_terracotta
+  8 -14 8 12 -11 12 cut_sandstone
+  8 -10 8 12 -10 12 chiseled_sandstone
+  8 -9 8 12 -9 12 cut_sandstone
+  8 -8 8 12 -1 12 sandstone
+  9 -11 9 11 -1 11 air
+  10 -11 10 stone_pressure_plate
+  9 -13 9 11 -13 11 tnt air
+  8 -11 10 8 -10 10 air
+  7 -10 10 chiseled_sandstone
+  7 -11 10 cut_sandstone
+  12 -11 10 12 -10 10 air
+  13 -10 10 chiseled_sandstone
+  13 -11 10 cut_sandstone
+  10 -11 8 10 -10 8 air
+  10 -10 7 chiseled_sandstone
+  10 -11 7 cut_sandstone
+  10 -11 12 10 -10 12 air
+  10 -10 13 chiseled_sandstone
+  10 -11 13 cut_sandstone
+  chest 10 -11 8 chests/desert_pyramid
+  chest 12 -11 10 chests/desert_pyramid
+  chest 10 -11 12 chests/desert_pyramid
+  chest 8 -11 10 chests/desert_pyramid
+
+temple/cellar
+  13 -3 10 13 -3 15 +cut_sandstone
+  19 -3 10 19 -3 15 +cut_sandstone
+  13 -3 10 19 -3 11 +cut_sandstone
+  13 -3 16 19 -3 16 +cut_sandstone
+  13 -2 10 13 -2 15 +chiseled_sandstone
+  19 -2 10 19 -2 15 +chiseled_sandstone
+  13 -2 10 19 -2 11 +chiseled_sandstone
+  13 -2 16 19 -2 16 +chiseled_sandstone
+  13 -1 10 13 -1 15 +cut_sandstone
+  19 -1 10 19 -1 15 +cut_sandstone
+  13 -1 10 19 -1 11 +cut_sandstone
+  13 -1 16 19 -1 16 +cut_sandstone
+  16 -4 13 blue_terracotta
+  17 -4 12 orange_terracotta
+  17 -4 14 orange_terracotta
+  15 -4 12 orange_terracotta
+  15 -4 14 orange_terracotta
+  18 -4 13 19 -4 13 orange_terracotta
+  13 -4 13 14 -4 13 orange_terracotta
+  16 -4 15 16 -4 16 orange_terracotta
+  16 -4 10 16 -4 11 orange_terracotta
+  20 -3 13 cut_sandstone
+  20 -2 13 chiseled_sandstone
+  12 -3 13 cut_sandstone
+  12 -2 13 chiseled_sandstone
+  16 -3 9 cut_sandstone
+  16 -2 9 chiseled_sandstone
+
+stronghold/straight
+  0 0 0 4 4 6 +*
+  door 1 1 0
+  1 1 6 3 3 6 cave_air
+  0.1 1 2 1 wall_torch[facing=east]
+  0.1 3 2 1 wall_torch[facing=west]
+  0.1 1 2 5 wall_torch[facing=east]
+  0.1 3 2 5 wall_torch[facing=west]
+  left: 0 1 2 0 3 4 cave_air
+  right: 4 1 2 4 3 4 cave_air
+
+stronghold/left_turn
+  0 0 0 4 4 4 +*
+  door 1 1 0
+  left: 0 1 1 0 3 3 cave_air
+  right: 4 1 1 4 3 3 cave_air
+
+stronghold/right_turn
+  0 0 0 4 4 4 +*
+  door 1 1 0
+  left: 0 1 1 0 3 3 cave_air
+  right: 4 1 1 4 3 3 cave_air
+
+stronghold/prison
+  0 0 0 8 4 10 +*
+  door 1 1 0
+  1 1 10 3 3 10 cave_air
+  4 1 1 4 3 1 *
+  4 1 3 4 3 3 *
+  4 1 7 4 3 7 *
+  4 1 9 4 3 9 *
+  4 1 4 4 3 4 iron_bars[north=true,south=true]
+  4 1 5 4 3 5 iron_bars[east=true,north=true,south=true]
+  4 1 6 4 3 6 iron_bars[north=true,south=true]
+  5 1 5 7 3 5 iron_bars[east=true,west=true]
+  4 3 2 iron_bars[north=true,south=true]
+  4 3 8 iron_bars[north=true,south=true]
+  4 1 2 iron_door[facing=west]
+  4 2 2 iron_door[facing=west,half=upper]
+  4 1 8 iron_door[facing=west]
+  4 2 8 iron_door[facing=west,half=upper]
+
+stronghold/room
+  0 0 0 10 6 10 +*
+  door 4 1 0
+  4 1 10 6 3 10 cave_air
+  0 1 4 0 3 6 cave_air
+  10 1 4 10 3 6 cave_air
+  pillar: 5 1 5 5 3 5 stone_bricks
+  pillar: 4 3 5 wall_torch[facing=west]
+  pillar: 6 3 5 wall_torch[facing=east]
+  pillar: 5 3 4 wall_torch[facing=south]
+  pillar: 5 3 6 wall_torch[facing=north]
+  pillar: 4 1 4 4 1 6 smooth_stone_slab
+  pillar: 6 1 4 6 1 6 smooth_stone_slab
+  pillar: 5 1 4 smooth_stone_slab
+  pillar: 5 1 6 smooth_stone_slab
+  fountain: 3 1 3 3 1 6 stone_bricks
+  fountain: 7 1 3 7 1 6 stone_bricks
+  fountain: 3 1 7 7 1 7 stone_bricks
+  fountain: 4 1 3 7 1 3 stone_bricks
+  fountain: 5 1 5 5 3 5 stone_bricks
+  fountain: 5 4 5 water
+  store: 1 3 1 1 3 9 cobblestone
+  store: 9 3 1 9 3 9 cobblestone
+  store: 2 3 1 9 3 1 cobblestone
+  store: 2 3 9 9 3 9 cobblestone
+  store: 5 1 4 cobblestone
+  store: 5 1 6 cobblestone
+  store: 5 3 4 cobblestone
+  store: 5 3 6 cobblestone
+  store: 4 1 4 4 1 6 cobblestone
+  store: 6 1 4 6 1 6 cobblestone
+  store: 4 3 5 cobblestone
+  store: 6 3 5 cobblestone
+  store: 4 2 4 4 3 4 cobblestone
+  store: 6 2 4 6 3 4 cobblestone
+  store: 4 2 6 4 3 6 cobblestone
+  store: 6 2 6 6 3 6 cobblestone
+  store: 5 3 5 wall_torch
+  store: 2 3 2 8 3 3 oak_planks
+  store: 2 3 4 3 3 6 oak_planks
+  store: 7 3 4 8 3 6 oak_planks
+  store: 2 3 7 8 3 8 oak_planks
+  store: 9 1 3 9 3 3 ladder[facing=west]
+  store: chest 3 4 8 chests/stronghold_crossing
+
+stronghold/stairs
+  0 0 0 4 10 7 +*
+  door 1 7 0
+  1 1 7 3 3 7 cave_air
+  1 6 1 3 6 1 cobblestone_stairs[facing=south]
+  1 5 1 3 5 1 stone_bricks
+  1 5 2 3 5 2 cobblestone_stairs[facing=south]
+  1 4 2 3 4 2 stone_bricks
+  1 4 3 3 4 3 cobblestone_stairs[facing=south]
+  1 3 3 3 3 3 stone_bricks
+  1 3 4 3 3 4 cobblestone_stairs[facing=south]
+  1 2 4 3 2 4 stone_bricks
+  1 2 5 3 2 5 cobblestone_stairs[facing=south]
+  1 1 5 3 1 5 stone_bricks
+  1 1 6 3 1 6 cobblestone_stairs[facing=south]
+
+stronghold/spiral
+  0 0 0 4 10 4 +*
+  door 1 7 0
+  1 1 4 3 3 4 cave_air
+  2 6 1 stone_bricks
+  1 5 1 1 5 2 stone_bricks
+  1 6 1 smooth_stone_slab
+  1 4 3 2 4 3 stone_bricks
+  1 5 3 smooth_stone_slab
+  3 3 2 3 3 3 stone_bricks
+  3 4 3 smooth_stone_slab
+  2 2 1 3 2 1 stone_bricks
+  3 3 1 smooth_stone_slab
+  1 1 1 1 1 2 stone_bricks
+  1 2 1 smooth_stone_slab
+  1 1 3 smooth_stone_slab
+
+stronghold/crossing
+  0 0 0 9 8 10 +*
+  door 4 3 0
+  left: 0 3 1 0 5 3 cave_air
+  right: 9 3 1 9 5 3 cave_air
+  left_high: 0 5 7 0 7 9 cave_air
+  right_high: 9 5 7 9 7 9 cave_air
+  5 1 10 7 3 10 cave_air
+  1 2 1 8 2 6 *
+  4 1 5 4 4 9 *
+  8 1 5 8 4 9 *
+  1 4 7 3 4 9 *
+  1 3 5 3 3 6 *
+  1 3 4 3 3 4 smooth_stone_slab
+  1 4 6 3 4 6 smooth_stone_slab
+  5 1 7 7 1 8 *
+  5 1 9 7 1 9 smooth_stone_slab
+  5 2 7 7 2 7 smooth_stone_slab
+  4 5 7 4 5 9 smooth_stone_slab
+  8 5 7 8 5 9 smooth_stone_slab
+  5 5 7 7 5 9 smooth_stone_slab[type=double]
+  6 5 6 wall_torch[facing=south]
+
+stronghold/store
+  0 0 0 4 4 6 +*
+  door 1 1 0
+  1 1 6 3 3 6 cave_air
+  3 1 2 3 1 4 stone_bricks
+  3 1 1 stone_brick_slab
+  3 1 5 stone_brick_slab
+  3 2 2 stone_brick_slab
+  3 2 4 stone_brick_slab
+  2 1 2 2 1 4 stone_brick_slab
+  chest 3 2 3 chests/stronghold_corridor
+
+stronghold/library
+  0 0 0 13 5 14 +*
+  door 4 1 0
+  0.07 2 1 1 11 4 13 cobweb
+  1 1 1 1 4 1 oak_planks
+  12 1 1 12 4 1 oak_planks
+  2 3 1 wall_torch[facing=east]
+  11 3 1 wall_torch[facing=west]
+  1 1 2 1 4 4 bookshelf
+  12 1 2 12 4 4 bookshelf
+  1 1 5 1 4 5 oak_planks
+  12 1 5 12 4 5 oak_planks
+  2 3 5 wall_torch[facing=east]
+  11 3 5 wall_torch[facing=west]
+  1 1 6 1 4 8 bookshelf
+  12 1 6 12 4 8 bookshelf
+  1 1 9 1 4 9 oak_planks
+  12 1 9 12 4 9 oak_planks
+  2 3 9 wall_torch[facing=east]
+  11 3 9 wall_torch[facing=west]
+  1 1 10 1 4 12 bookshelf
+  12 1 10 12 4 12 bookshelf
+  1 1 13 1 4 13 oak_planks
+  12 1 13 12 4 13 oak_planks
+  2 3 13 wall_torch[facing=east]
+  11 3 13 wall_torch[facing=west]
+  3 1 3 4 3 3 bookshelf
+  6 1 3 7 3 3 bookshelf
+  9 1 3 10 3 3 bookshelf
+  3 1 5 4 3 5 bookshelf
+  6 1 5 7 3 5 bookshelf
+  9 1 5 10 3 5 bookshelf
+  3 1 7 4 3 7 bookshelf
+  6 1 7 7 3 7 bookshelf
+  9 1 7 10 3 7 bookshelf
+  3 1 9 4 3 9 bookshelf
+  6 1 9 7 3 9 bookshelf
+  9 1 9 10 3 9 bookshelf
+  3 1 11 4 3 11 bookshelf
+  6 1 11 7 3 11 bookshelf
+  9 1 11 10 3 11 bookshelf
+  chest 3 3 5 chests/stronghold_library
+
+stronghold/tall_library
+  0 0 0 13 10 14 +*
+  door 4 1 0
+  0.07 2 1 1 11 4 13 cobweb
+  1 1 1 1 4 1 oak_planks
+  12 1 1 12 4 1 oak_planks
+  2 3 1 wall_torch[facing=east]
+  11 3 1 wall_torch[facing=west]
+  1 6 1 1 9 1 oak_planks
+  12 6 1 12 9 1 oak_planks
+  1 1 2 1 4 4 bookshelf
+  12 1 2 12 4 4 bookshelf
+  1 6 2 1 9 4 bookshelf
+  12 6 2 12 9 4 bookshelf
+  1 1 5 1 4 5 oak_planks
+  12 1 5 12 4 5 oak_planks
+  2 3 5 wall_torch[facing=east]
+  11 3 5 wall_torch[facing=west]
+  1 6 5 1 9 5 oak_planks
+  12 6 5 12 9 5 oak_planks
+  1 1 6 1 4 8 bookshelf
+  12 1 6 12 4 8 bookshelf
+  1 6 6 1 9 8 bookshelf
+  12 6 6 12 9 8 bookshelf
+  1 1 9 1 4 9 oak_planks
+  12 1 9 12 4 9 oak_planks
+  2 3 9 wall_torch[facing=east]
+  11 3 9 wall_torch[facing=west]
+  1 6 9 1 9 9 oak_planks
+  12 6 9 12 9 9 oak_planks
+  1 1 10 1 4 12 bookshelf
+  12 1 10 12 4 12 bookshelf
+  1 6 10 1 9 12 bookshelf
+  12 6 10 12 9 12 bookshelf
+  1 1 13 1 4 13 oak_planks
+  12 1 13 12 4 13 oak_planks
+  2 3 13 wall_torch[facing=east]
+  11 3 13 wall_torch[facing=west]
+  1 6 13 1 9 13 oak_planks
+  12 6 13 12 9 13 oak_planks
+  3 1 3 4 3 3 bookshelf
+  6 1 3 7 3 3 bookshelf
+  9 1 3 10 3 3 bookshelf
+  3 1 5 4 3 5 bookshelf
+  6 1 5 7 3 5 bookshelf
+  9 1 5 10 3 5 bookshelf
+  3 1 7 4 3 7 bookshelf
+  6 1 7 7 3 7 bookshelf
+  9 1 7 10 3 7 bookshelf
+  3 1 9 4 3 9 bookshelf
+  6 1 9 7 3 9 bookshelf
+  9 1 9 10 3 9 bookshelf
+  3 1 11 4 3 11 bookshelf
+  6 1 11 7 3 11 bookshelf
+  9 1 11 10 3 11 bookshelf
+  1 5 1 3 5 13 oak_planks
+  10 5 1 12 5 13 oak_planks
+  4 5 1 9 5 2 oak_planks
+  4 5 12 9 5 13 oak_planks
+  8 5 11 9 5 11 oak_planks
+  9 5 10 oak_planks
+  3 6 3 3 6 11 oak_fence[north=true,south=true]
+  10 6 3 10 6 9 oak_fence[north=true,south=true]
+  4 6 2 9 6 2 oak_fence[east=true,west=true]
+  4 6 12 7 6 12 oak_fence[east=true,west=true]
+  3 6 2 oak_fence[east=true,north=true]
+  3 6 12 oak_fence[east=true,south=true]
+  10 6 2 oak_fence[north=true,west=true]
+  8 6 12 oak_fence[south=true,west=true]
+  8 6 11 oak_fence[east=true,north=true]
+  9 6 11 oak_fence[south=true,west=true]
+  9 6 10 oak_fence[east=true,north=true]
+  10 6 10 oak_fence[south=true,west=true]
+  10 1 13 10 7 13 ladder[facing=south]
+  6 8 7 6 9 7 oak_fence[east=true]
+  7 8 7 7 9 7 oak_fence[west=true]
+  6 7 7 7 7 7 oak_fence[east=true,north=true,south=true,west=true]
+  5 7 7 oak_fence[east=true]
+  8 7 7 oak_fence[west=true]
+  6 7 6 oak_fence[east=true,north=true]
+  6 7 8 oak_fence[east=true,south=true]
+  7 7 6 oak_fence[north=true,west=true]
+  7 7 8 oak_fence[south=true,west=true]
+  5 8 7 torch
+  8 8 7 torch
+  6 8 6 7 8 6 torch
+  6 8 8 7 8 8 torch
+  chest 3 3 5 chests/stronghold_library
+  12 9 1 cave_air
+  chest 12 8 1 chests/stronghold_library
+
+stronghold/portal
+  0 0 0 10 7 15 *
+  grates 4 1 0
+  1 6 1 1 6 14 *
+  9 6 1 9 6 14 *
+  2 6 1 8 6 2 *
+  2 6 14 8 6 14 *
+  1 1 1 2 1 4 *
+  8 1 1 9 1 4 *
+  1 1 1 1 1 3 lava
+  9 1 1 9 1 3 lava
+  3 1 8 7 1 12 *
+  4 1 9 6 1 11 lava
+  0 3 3 0 4 3 iron_bars[north=true,south=true]
+  10 3 3 10 4 3 iron_bars[north=true,south=true]
+  0 3 5 0 4 5 iron_bars[north=true,south=true]
+  10 3 5 10 4 5 iron_bars[north=true,south=true]
+  0 3 7 0 4 7 iron_bars[north=true,south=true]
+  10 3 7 10 4 7 iron_bars[north=true,south=true]
+  0 3 9 0 4 9 iron_bars[north=true,south=true]
+  10 3 9 10 4 9 iron_bars[north=true,south=true]
+  0 3 11 0 4 11 iron_bars[north=true,south=true]
+  10 3 11 10 4 11 iron_bars[north=true,south=true]
+  0 3 13 0 4 13 iron_bars[north=true,south=true]
+  10 3 13 10 4 13 iron_bars[north=true,south=true]
+  2 3 15 2 4 15 iron_bars[east=true,west=true]
+  4 3 15 4 4 15 iron_bars[east=true,west=true]
+  6 3 15 6 4 15 iron_bars[east=true,west=true]
+  8 3 15 8 4 15 iron_bars[east=true,west=true]
+  4 1 5 6 1 7 *
+  4 2 6 6 2 7 *
+  4 3 7 6 3 7 *
+  4 1 4 6 1 4 stone_brick_stairs[facing=north]
+  4 2 5 6 2 5 stone_brick_stairs[facing=north]
+  4 3 6 6 3 6 stone_brick_stairs[facing=north]
+  4 3 8 6 3 8 end_portal_frame[eye=false,facing=north]
+  4 3 12 6 3 12 end_portal_frame[eye=false,facing=south]
+  3 3 9 3 3 11 end_portal_frame[eye=false,facing=east]
+  7 3 9 7 3 11 end_portal_frame[eye=false,facing=west]
+  0.1 4 3 8 6 3 8 end_portal_frame[facing=north,eye=true]
+  0.1 4 3 12 6 3 12 end_portal_frame[facing=south,eye=true]
+  0.1 3 3 9 3 3 11 end_portal_frame[facing=east,eye=true]
+  0.1 7 3 9 7 3 11 end_portal_frame[facing=west,eye=true]
+  spawner 5 3 6 silverfish
+
+fortress/bridge
+  0 3 0 4 4 18 nether_bricks
+  1 5 0 3 7 18 air
+  0 5 0 0 5 18 nether_bricks
+  4 5 0 4 5 18 nether_bricks
+  0 2 0 4 2 5 nether_bricks
+  0 2 13 4 2 18 nether_bricks
+  0 0 0 4 1 3 nether_bricks
+  0 0 15 4 1 18 nether_bricks
+  down 0 0 4 2 nether_bricks
+  down 0 16 4 18 nether_bricks
+  0 1 1 0 4 1 nether_brick_fence[east=true,north=true,south=true]
+  0 3 4 0 4 4 nether_brick_fence[east=true,north=true,south=true]
+  0 3 14 0 4 14 nether_brick_fence[east=true,north=true,south=true]
+  0 1 17 0 4 17 nether_brick_fence[east=true,north=true,south=true]
+  4 1 1 4 4 1 nether_brick_fence[north=true,south=true,west=true]
+  4 3 4 4 4 4 nether_brick_fence[north=true,south=true,west=true]
+  4 3 14 4 4 14 nether_brick_fence[north=true,south=true,west=true]
+  4 1 17 4 4 17 nether_brick_fence[north=true,south=true,west=true]
+
+fortress/bridge_crossing
+  7 3 0 11 4 18 nether_bricks
+  0 3 7 18 4 11 nether_bricks
+  8 5 0 10 7 18 air
+  0 5 8 18 7 10 air
+  7 5 0 7 5 7 nether_bricks
+  7 5 11 7 5 18 nether_bricks
+  11 5 0 11 5 7 nether_bricks
+  11 5 11 11 5 18 nether_bricks
+  0 5 7 7 5 7 nether_bricks
+  11 5 7 18 5 7 nether_bricks
+  0 5 11 7 5 11 nether_bricks
+  11 5 11 18 5 11 nether_bricks
+  7 2 0 11 2 5 nether_bricks
+  7 2 13 11 2 18 nether_bricks
+  7 0 0 11 1 3 nether_bricks
+  7 0 15 11 1 18 nether_bricks
+  down 7 0 11 2 nether_bricks
+  down 7 16 11 18 nether_bricks
+  0 2 7 5 2 11 nether_bricks
+  13 2 7 18 2 11 nether_bricks
+  0 0 7 3 1 11 nether_bricks
+  15 0 7 18 1 11 nether_bricks
+  down 0 7 2 11 nether_bricks
+  down 16 7 18 11 nether_bricks
+
+fortress/room
+  0 0 0 6 1 6 nether_bricks
+  0 2 0 6 7 6 air
+  0 2 0 1 6 0 nether_bricks
+  0 2 6 1 6 6 nether_bricks
+  5 2 0 6 6 0 nether_bricks
+  5 2 6 6 6 6 nether_bricks
+  0 2 0 0 6 1 nether_bricks
+  0 2 5 0 6 6 nether_bricks
+  6 2 0 6 6 1 nether_bricks
+  6 2 5 6 6 6 nether_bricks
+  2 6 0 4 6 0 nether_bricks
+  2 5 0 4 5 0 nether_brick_fence[east=true,west=true]
+  2 6 6 4 6 6 nether_bricks
+  2 5 6 4 5 6 nether_brick_fence[east=true,west=true]
+  0 6 2 0 6 4 nether_bricks
+  0 5 2 0 5 4 nether_brick_fence[north=true,south=true]
+  6 6 2 6 6 4 nether_bricks
+  6 5 2 6 5 4 nether_brick_fence[north=true,south=true]
+  down 0 0 6 6 nether_bricks
+
+fortress/stairs_room
+  0 0 0 6 1 6 nether_bricks
+  0 2 0 6 10 6 air
+  0 2 0 1 8 0 nether_bricks
+  5 2 0 6 8 0 nether_bricks
+  0 2 1 0 8 6 nether_bricks
+  6 2 1 6 8 6 nether_bricks
+  1 2 6 5 8 6 nether_bricks
+  0 3 2 0 5 4 nether_brick_fence[north=true,south=true]
+  6 3 2 6 5 2 nether_brick_fence[north=true,south=true]
+  6 3 4 6 5 4 nether_brick_fence[north=true,south=true]
+  5 2 5 nether_bricks
+  4 2 5 4 3 5 nether_bricks
+  3 2 5 3 4 5 nether_bricks
+  2 2 5 2 5 5 nether_bricks
+  1 2 5 1 6 5 nether_bricks
+  1 7 1 5 7 4 nether_bricks
+  6 8 2 6 8 4 air
+  2 6 0 4 8 0 nether_bricks
+  2 5 0 4 5 0 nether_brick_fence[east=true,west=true]
+  down 0 0 6 6 nether_bricks
+
+fortress/throne
+  0 2 0 6 7 7 air
+  1 0 0 5 1 7 nether_bricks
+  1 2 1 5 2 7 nether_bricks
+  1 3 2 5 3 7 nether_bricks
+  1 4 3 5 4 7 nether_bricks
+  1 2 0 1 4 2 nether_bricks
+  5 2 0 5 4 2 nether_bricks
+  1 5 2 1 5 3 nether_bricks
+  5 5 2 5 5 3 nether_bricks
+  0 5 3 0 5 8 nether_bricks
+  6 5 3 6 5 8 nether_bricks
+  1 5 8 5 5 8 nether_bricks
+  1 6 3 nether_brick_fence[west=true]
+  5 6 3 nether_brick_fence[east=true]
+  0 6 3 nether_brick_fence[east=true,north=true]
+  6 6 3 nether_brick_fence[north=true,west=true]
+  0 6 4 0 6 7 nether_brick_fence[north=true,south=true]
+  6 6 4 6 6 7 nether_brick_fence[north=true,south=true]
+  0 6 8 nether_brick_fence[east=true,south=true]
+  6 6 8 nether_brick_fence[south=true,west=true]
+  1 6 8 5 6 8 nether_brick_fence[east=true,west=true]
+  1 7 8 nether_brick_fence[east=true]
+  2 7 8 4 7 8 nether_brick_fence[east=true,west=true]
+  5 7 8 nether_brick_fence[west=true]
+  2 8 8 nether_brick_fence[east=true]
+  3 8 8 nether_brick_fence[east=true,west=true]
+  4 8 8 nether_brick_fence[west=true]
+  down 0 0 6 6 nether_bricks
+  spawner 3 5 5 blaze
+
+fortress/entrance
+  0 3 0 12 4 12 nether_bricks
+  0 5 0 12 13 12 air
+  0 5 0 1 12 12 nether_bricks
+  11 5 0 12 12 12 nether_bricks
+  2 5 11 4 12 12 nether_bricks
+  8 5 11 10 12 12 nether_bricks
+  5 9 11 7 12 12 nether_bricks
+  2 5 0 4 12 1 nether_bricks
+  8 5 0 10 12 1 nether_bricks
+  5 9 0 7 12 1 nether_bricks
+  2 11 2 10 12 10 nether_bricks
+  5 8 0 7 8 0 nether_brick_fence
+  1 10 0 1 11 0 nether_brick_fence[east=true,west=true]
+  1 10 12 1 11 12 nether_brick_fence[east=true,west=true]
+  0 10 1 0 11 1 nether_brick_fence[north=true,south=true]
+  12 10 1 12 11 1 nether_brick_fence[north=true,south=true]
+  1 13 0 nether_bricks
+  1 13 12 nether_bricks
+  0 13 1 nether_bricks
+  12 13 1 nether_bricks
+  2 13 0 nether_brick_fence[east=true,west=true]
+  2 13 12 nether_brick_fence[east=true,west=true]
+  0 13 2 nether_brick_fence[north=true,south=true]
+  12 13 2 nether_brick_fence[north=true,south=true]
+  3 10 0 3 11 0 nether_brick_fence[east=true,west=true]
+  3 10 12 3 11 12 nether_brick_fence[east=true,west=true]
+  0 10 3 0 11 3 nether_brick_fence[north=true,south=true]
+  12 10 3 12 11 3 nether_brick_fence[north=true,south=true]
+  3 13 0 nether_bricks
+  3 13 12 nether_bricks
+  0 13 3 nether_bricks
+  12 13 3 nether_bricks
+  4 13 0 nether_brick_fence[east=true,west=true]
+  4 13 12 nether_brick_fence[east=true,west=true]
+  0 13 4 nether_brick_fence[north=true,south=true]
+  12 13 4 nether_brick_fence[north=true,south=true]
+  5 10 0 5 11 0 nether_brick_fence[east=true,west=true]
+  5 10 12 5 11 12 nether_brick_fence[east=true,west=true]
+  0 10 5 0 11 5 nether_brick_fence[north=true,south=true]
+  12 10 5 12 11 5 nether_brick_fence[north=true,south=true]
+  5 13 0 nether_bricks
+  5 13 12 nether_bricks
+  0 13 5 nether_bricks
+  12 13 5 nether_bricks
+  6 13 0 nether_brick_fence[east=true,west=true]
+  6 13 12 nether_brick_fence[east=true,west=true]
+  0 13 6 nether_brick_fence[north=true,south=true]
+  12 13 6 nether_brick_fence[north=true,south=true]
+  7 10 0 7 11 0 nether_brick_fence[east=true,west=true]
+  7 10 12 7 11 12 nether_brick_fence[east=true,west=true]
+  0 10 7 0 11 7 nether_brick_fence[north=true,south=true]
+  12 10 7 12 11 7 nether_brick_fence[north=true,south=true]
+  7 13 0 nether_bricks
+  7 13 12 nether_bricks
+  0 13 7 nether_bricks
+  12 13 7 nether_bricks
+  8 13 0 nether_brick_fence[east=true,west=true]
+  8 13 12 nether_brick_fence[east=true,west=true]
+  0 13 8 nether_brick_fence[north=true,south=true]
+  12 13 8 nether_brick_fence[north=true,south=true]
+  9 10 0 9 11 0 nether_brick_fence[east=true,west=true]
+  9 10 12 9 11 12 nether_brick_fence[east=true,west=true]
+  0 10 9 0 11 9 nether_brick_fence[north=true,south=true]
+  12 10 9 12 11 9 nether_brick_fence[north=true,south=true]
+  9 13 0 nether_bricks
+  9 13 12 nether_bricks
+  0 13 9 nether_bricks
+  12 13 9 nether_bricks
+  10 13 0 nether_brick_fence[east=true,west=true]
+  10 13 12 nether_brick_fence[east=true,west=true]
+  0 13 10 nether_brick_fence[north=true,south=true]
+  12 13 10 nether_brick_fence[north=true,south=true]
+  11 10 0 11 11 0 nether_brick_fence[east=true,west=true]
+  11 10 12 11 11 12 nether_brick_fence[east=true,west=true]
+  0 10 11 0 11 11 nether_brick_fence[north=true,south=true]
+  12 10 11 12 11 11 nether_brick_fence[north=true,south=true]
+  11 13 0 nether_bricks
+  11 13 12 nether_bricks
+  0 13 11 nether_bricks
+  12 13 11 nether_bricks
+  0 13 0 nether_brick_fence[east=true,north=true]
+  0 13 12 nether_brick_fence[east=true,south=true]
+  12 13 12 nether_brick_fence[south=true,west=true]
+  12 13 0 nether_brick_fence[north=true,west=true]
+  1 7 3 1 8 3 nether_brick_fence[north=true,south=true,west=true]
+  11 7 3 11 8 3 nether_brick_fence[east=true,north=true,south=true]
+  1 7 5 1 8 5 nether_brick_fence[north=true,south=true,west=true]
+  11 7 5 11 8 5 nether_brick_fence[east=true,north=true,south=true]
+  1 7 7 1 8 7 nether_brick_fence[north=true,south=true,west=true]
+  11 7 7 11 8 7 nether_brick_fence[east=true,north=true,south=true]
+  1 7 9 1 8 9 nether_brick_fence[north=true,south=true,west=true]
+  11 7 9 11 8 9 nether_brick_fence[east=true,north=true,south=true]
+  4 2 0 8 2 12 nether_bricks
+  0 2 4 12 2 8 nether_bricks
+  4 0 0 8 1 3 nether_bricks
+  4 0 9 8 1 12 nether_bricks
+  0 0 4 3 1 8 nether_bricks
+  9 0 4 12 1 8 nether_bricks
+  down 4 0 8 2 nether_bricks
+  down 4 10 8 12 nether_bricks
+  down 0 4 2 8 nether_bricks
+  down 10 4 12 8 nether_bricks
+  5 5 5 7 5 7 nether_bricks
+  6 1 6 6 4 6 air
+  6 0 6 nether_bricks
+  6 5 6 lava
+
+fortress/corridor
+  0 0 0 4 1 4 nether_bricks
+  0 2 0 4 5 4 air
+  0 2 0 0 5 4 nether_bricks
+  4 2 0 4 5 4 nether_bricks
+  0 3 1 0 4 1 nether_brick_fence[north=true,south=true]
+  0 3 3 0 4 3 nether_brick_fence[north=true,south=true]
+  4 3 1 4 4 1 nether_brick_fence[north=true,south=true]
+  4 3 3 4 4 3 nether_brick_fence[north=true,south=true]
+  0 6 0 4 6 4 nether_bricks
+  down 0 0 4 4 nether_bricks
+
+fortress/corridor_crossing
+  0 0 0 4 1 4 nether_bricks
+  0 2 0 4 5 4 air
+  0 2 0 0 5 0 nether_bricks
+  4 2 0 4 5 0 nether_bricks
+  0 2 4 0 5 4 nether_bricks
+  4 2 4 4 5 4 nether_bricks
+  0 6 0 4 6 4 nether_bricks
+  down 0 0 4 4 nether_bricks
+
+fortress/corridor_right
+  0 0 0 4 1 4 nether_bricks
+  0 2 0 4 5 4 air
+  0 2 0 0 5 4 nether_bricks
+  0 3 1 0 4 1 nether_brick_fence[north=true,south=true]
+  0 3 3 0 4 3 nether_brick_fence[north=true,south=true]
+  4 2 0 4 5 0 nether_bricks
+  1 2 4 4 5 4 nether_bricks
+  1 3 4 1 4 4 nether_brick_fence[east=true,west=true]
+  3 3 4 3 4 4 nether_brick_fence[east=true,west=true]
+  chest: chest 1 2 3 chests/nether_bridge
+  0 6 0 4 6 4 nether_bricks
+  down 0 0 4 4 nether_bricks
+
+fortress/corridor_left
+  0 0 0 4 1 4 nether_bricks
+  0 2 0 4 5 4 air
+  4 2 0 4 5 4 nether_bricks
+  4 3 1 4 4 1 nether_brick_fence[north=true,south=true]
+  4 3 3 4 4 3 nether_brick_fence[north=true,south=true]
+  0 2 0 0 5 0 nether_bricks
+  0 2 4 3 5 4 nether_bricks
+  1 3 4 1 4 4 nether_brick_fence[east=true,west=true]
+  3 3 4 3 4 4 nether_brick_fence[east=true,west=true]
+  chest: chest 3 2 3 chests/nether_bridge
+  0 6 0 4 6 4 nether_bricks
+  down 0 0 4 4 nether_bricks
+
+fortress/corridor_stairs
+  0 0 0 4 7 0 nether_bricks
+  1 8 0 3 12 0 air
+  1 8 0 3 8 0 nether_brick_stairs[facing=south]
+  0 13 0 4 13 0 nether_bricks
+  0 8 0 0 12 0 nether_bricks
+  4 8 0 4 12 0 nether_bricks
+  0 9 0 0 10 0 nether_brick_fence[north=true,south=true]
+  4 9 0 4 10 0 nether_brick_fence[north=true,south=true]
+  down 0 0 4 0 nether_bricks
+  0 0 1 4 6 1 nether_bricks
+  1 7 1 3 12 1 air
+  1 7 1 3 7 1 nether_brick_stairs[facing=south]
+  0 13 1 4 13 1 nether_bricks
+  0 7 1 0 12 1 nether_bricks
+  4 7 1 4 12 1 nether_bricks
+  down 0 1 4 1 nether_bricks
+  0 0 2 4 5 2 nether_bricks
+  1 6 2 3 11 2 air
+  1 6 2 3 6 2 nether_brick_stairs[facing=south]
+  0 12 2 4 12 2 nether_bricks
+  0 6 2 0 11 2 nether_bricks
+  4 6 2 4 11 2 nether_bricks
+  0 7 2 0 8 2 nether_brick_fence[north=true,south=true]
+  4 7 2 4 8 2 nether_brick_fence[north=true,south=true]
+  down 0 2 4 2 nether_bricks
+  0 0 3 4 4 3 nether_bricks
+  1 5 3 3 10 3 air
+  1 5 3 3 5 3 nether_brick_stairs[facing=south]
+  0 11 3 4 11 3 nether_bricks
+  0 5 3 0 10 3 nether_bricks
+  4 5 3 4 10 3 nether_bricks
+  down 0 3 4 3 nether_bricks
+  0 0 4 4 3 4 nether_bricks
+  1 4 4 3 9 4 air
+  1 4 4 3 4 4 nether_brick_stairs[facing=south]
+  0 10 4 4 10 4 nether_bricks
+  0 4 4 0 9 4 nether_bricks
+  4 4 4 4 9 4 nether_bricks
+  0 5 4 0 6 4 nether_brick_fence[north=true,south=true]
+  4 5 4 4 6 4 nether_brick_fence[north=true,south=true]
+  down 0 4 4 4 nether_bricks
+  0 0 5 4 2 5 nether_bricks
+  1 3 5 3 8 5 air
+  1 3 5 3 3 5 nether_brick_stairs[facing=south]
+  0 9 5 4 9 5 nether_bricks
+  0 3 5 0 8 5 nether_bricks
+  4 3 5 4 8 5 nether_bricks
+  down 0 5 4 5 nether_bricks
+  0 0 6 4 1 6 nether_bricks
+  1 2 6 3 7 6 air
+  1 2 6 3 2 6 nether_brick_stairs[facing=south]
+  0 8 6 4 8 6 nether_bricks
+  0 2 6 0 7 6 nether_bricks
+  4 2 6 4 7 6 nether_bricks
+  0 3 6 0 4 6 nether_brick_fence[north=true,south=true]
+  4 3 6 4 4 6 nether_brick_fence[north=true,south=true]
+  down 0 6 4 6 nether_bricks
+  0 0 7 4 1 7 nether_bricks
+  1 2 7 3 6 7 air
+  0 7 7 4 7 7 nether_bricks
+  0 2 7 0 6 7 nether_bricks
+  4 2 7 4 6 7 nether_bricks
+  down 0 7 4 7 nether_bricks
+  0 0 8 4 1 8 nether_bricks
+  1 2 8 3 5 8 air
+  0 6 8 4 6 8 nether_bricks
+  0 2 8 0 5 8 nether_bricks
+  4 2 8 4 5 8 nether_bricks
+  0 3 8 0 4 8 nether_brick_fence[north=true,south=true]
+  4 3 8 4 4 8 nether_brick_fence[north=true,south=true]
+  down 0 8 4 8 nether_bricks
+  0 0 9 4 1 9 nether_bricks
+  1 2 9 3 5 9 air
+  0 6 9 4 6 9 nether_bricks
+  0 2 9 0 5 9 nether_bricks
+  4 2 9 4 5 9 nether_bricks
+  down 0 9 4 9 nether_bricks
+
+fortress/balcony
+  0 0 0 8 1 8 nether_bricks
+  0 2 0 8 5 8 air
+  0 6 0 8 6 5 nether_bricks
+  0 2 0 2 5 0 nether_bricks
+  6 2 0 8 5 0 nether_bricks
+  1 3 0 1 4 0 nether_brick_fence[east=true,west=true]
+  7 3 0 7 4 0 nether_brick_fence[east=true,west=true]
+  0 2 4 8 2 8 nether_bricks
+  1 1 4 2 2 4 air
+  6 1 4 7 2 4 air
+  1 3 8 7 3 8 nether_brick_fence[east=true,west=true]
+  0 3 8 nether_brick_fence[east=true,south=true]
+  8 3 8 nether_brick_fence[south=true,west=true]
+  0 3 6 0 3 7 nether_brick_fence[north=true,south=true]
+  8 3 6 8 3 7 nether_brick_fence[north=true,south=true]
+  0 3 4 0 5 5 nether_bricks
+  8 3 4 8 5 5 nether_bricks
+  1 3 5 2 5 5 nether_bricks
+  6 3 5 7 5 5 nether_bricks
+  1 4 5 1 5 5 nether_brick_fence[east=true,west=true]
+  7 4 5 7 5 5 nether_brick_fence[east=true,west=true]
+  down 0 0 8 5 nether_bricks
+
+fortress/wart_room
+  0 3 0 12 4 12 nether_bricks
+  0 5 0 12 13 12 air
+  0 5 0 1 12 12 nether_bricks
+  11 5 0 12 12 12 nether_bricks
+  2 5 11 4 12 12 nether_bricks
+  8 5 11 10 12 12 nether_bricks
+  5 9 11 7 12 12 nether_bricks
+  2 5 0 4 12 1 nether_bricks
+  8 5 0 10 12 1 nether_bricks
+  5 9 0 7 12 1 nether_bricks
+  2 11 2 10 12 10 nether_bricks
+  1 10 0 1 11 0 nether_brick_fence[east=true,west=true]
+  1 10 12 1 11 12 nether_brick_fence[east=true,west=true]
+  0 10 1 0 11 1 nether_brick_fence[north=true,south=true]
+  12 10 1 12 11 1 nether_brick_fence[north=true,south=true]
+  1 13 0 nether_bricks
+  1 13 12 nether_bricks
+  0 13 1 nether_bricks
+  12 13 1 nether_bricks
+  2 13 0 nether_brick_fence[east=true,west=true]
+  2 13 12 nether_brick_fence[east=true,west=true]
+  0 13 2 nether_brick_fence[north=true,south=true]
+  12 13 2 nether_brick_fence[north=true,south=true]
+  3 10 0 3 11 0 nether_brick_fence[east=true,west=true]
+  3 10 12 3 11 12 nether_brick_fence[east=true,west=true]
+  0 10 3 0 11 3 nether_brick_fence[north=true,south=true]
+  12 10 3 12 11 3 nether_brick_fence[north=true,south=true]
+  3 13 0 nether_bricks
+  3 13 12 nether_bricks
+  0 13 3 nether_bricks
+  12 13 3 nether_bricks
+  4 13 0 nether_brick_fence[east=true,west=true]
+  4 13 12 nether_brick_fence[east=true,west=true]
+  0 13 4 nether_brick_fence[north=true,south=true]
+  12 13 4 nether_brick_fence[north=true,south=true]
+  5 10 0 5 11 0 nether_brick_fence[east=true,west=true]
+  5 10 12 5 11 12 nether_brick_fence[east=true,west=true]
+  0 10 5 0 11 5 nether_brick_fence[north=true,south=true]
+  12 10 5 12 11 5 nether_brick_fence[north=true,south=true]
+  5 13 0 nether_bricks
+  5 13 12 nether_bricks
+  0 13 5 nether_bricks
+  12 13 5 nether_bricks
+  6 13 0 nether_brick_fence[east=true,west=true]
+  6 13 12 nether_brick_fence[east=true,west=true]
+  0 13 6 nether_brick_fence[north=true,south=true]
+  12 13 6 nether_brick_fence[north=true,south=true]
+  7 10 0 7 11 0 nether_brick_fence[east=true,west=true]
+  7 10 12 7 11 12 nether_brick_fence[east=true,west=true]
+  0 10 7 0 11 7 nether_brick_fence[north=true,south=true]
+  12 10 7 12 11 7 nether_brick_fence[north=true,south=true]
+  7 13 0 nether_bricks
+  7 13 12 nether_bricks
+  0 13 7 nether_bricks
+  12 13 7 nether_bricks
+  8 13 0 nether_brick_fence[east=true,west=true]
+  8 13 12 nether_brick_fence[east=true,west=true]
+  0 13 8 nether_brick_fence[north=true,south=true]
+  12 13 8 nether_brick_fence[north=true,south=true]
+  9 10 0 9 11 0 nether_brick_fence[east=true,west=true]
+  9 10 12 9 11 12 nether_brick_fence[east=true,west=true]
+  0 10 9 0 11 9 nether_brick_fence[north=true,south=true]
+  12 10 9 12 11 9 nether_brick_fence[north=true,south=true]
+  9 13 0 nether_bricks
+  9 13 12 nether_bricks
+  0 13 9 nether_bricks
+  12 13 9 nether_bricks
+  10 13 0 nether_brick_fence[east=true,west=true]
+  10 13 12 nether_brick_fence[east=true,west=true]
+  0 13 10 nether_brick_fence[north=true,south=true]
+  12 13 10 nether_brick_fence[north=true,south=true]
+  11 10 0 11 11 0 nether_brick_fence[east=true,west=true]
+  11 10 12 11 11 12 nether_brick_fence[east=true,west=true]
+  0 10 11 0 11 11 nether_brick_fence[north=true,south=true]
+  12 10 11 12 11 11 nether_brick_fence[north=true,south=true]
+  11 13 0 nether_bricks
+  11 13 12 nether_bricks
+  0 13 11 nether_bricks
+  12 13 11 nether_bricks
+  0 13 0 nether_brick_fence[east=true,north=true]
+  0 13 12 nether_brick_fence[east=true,south=true]
+  12 13 12 nether_brick_fence[south=true,west=true]
+  12 13 0 nether_brick_fence[north=true,west=true]
+  1 7 3 1 8 3 nether_brick_fence[north=true,south=true,west=true]
+  11 7 3 11 8 3 nether_brick_fence[east=true,north=true,south=true]
+  1 7 5 1 8 5 nether_brick_fence[north=true,south=true,west=true]
+  11 7 5 11 8 5 nether_brick_fence[east=true,north=true,south=true]
+  1 7 7 1 8 7 nether_brick_fence[north=true,south=true,west=true]
+  11 7 7 11 8 7 nether_brick_fence[east=true,north=true,south=true]
+  1 7 9 1 8 9 nether_brick_fence[north=true,south=true,west=true]
+  11 7 9 11 8 9 nether_brick_fence[east=true,north=true,south=true]
+  5 5 4 7 5 4 nether_brick_stairs[facing=north]
+  5 6 5 7 6 5 nether_brick_stairs[facing=north]
+  5 5 5 7 5 5 nether_bricks
+  5 7 5 7 10 5 air
+  5 7 6 7 7 6 nether_brick_stairs[facing=north]
+  5 5 6 7 6 6 nether_bricks
+  5 8 6 7 11 6 air
+  5 8 7 7 8 7 nether_brick_stairs[facing=north]
+  5 5 7 7 7 7 nether_bricks
+  5 9 7 7 12 7 air
+  5 9 8 7 9 8 nether_brick_stairs[facing=north]
+  5 5 8 7 8 8 nether_bricks
+  5 10 8 7 13 8 air
+  5 10 9 7 10 9 nether_brick_stairs[facing=north]
+  5 8 9 7 9 9 nether_bricks
+  5 11 9 7 14 9 air
+  5 11 10 7 11 10 nether_brick_stairs[facing=north]
+  5 8 10 7 10 10 nether_bricks
+  5 12 10 7 15 10 air
+  5 12 11 7 12 11 nether_brick_stairs[facing=north]
+  5 6 7 5 7 7 nether_brick_fence[east=true,north=true,south=true]
+  7 6 7 7 7 7 nether_brick_fence[north=true,south=true,west=true]
+  5 13 12 7 13 12 air
+  2 5 2 3 5 3 nether_bricks
+  2 5 9 3 5 10 nether_bricks
+  2 5 4 2 5 8 nether_bricks
+  9 5 2 10 5 3 nether_bricks
+  9 5 9 10 5 10 nether_bricks
+  10 5 4 10 5 8 nether_bricks
+  4 5 2 4 5 3 nether_brick_stairs[facing=west]
+  4 5 9 4 5 10 nether_brick_stairs[facing=west]
+  8 5 2 8 5 3 nether_brick_stairs[facing=east]
+  8 5 9 8 5 10 nether_brick_stairs[facing=east]
+  3 4 4 4 4 8 soul_sand
+  8 4 4 9 4 8 soul_sand
+  3 5 4 4 5 8 nether_wart
+  8 5 4 9 5 8 nether_wart
+  4 2 0 8 2 12 nether_bricks
+  0 2 4 12 2 8 nether_bricks
+  4 0 0 8 1 3 nether_bricks
+  4 0 9 8 1 12 nether_bricks
+  0 0 4 3 1 8 nether_bricks
+  9 0 4 12 1 8 nether_bricks
+  down 4 0 8 2 nether_bricks
+  down 4 10 8 12 nether_bricks
+  down 0 4 2 8 nether_bricks
+  down 10 4 12 8 nether_bricks
+
+temple/cellar_stairs
+  13 -1 17 sandstone_stairs[facing=west]
+  14 -2 17 sandstone_stairs[facing=west]
+  15 -3 17 sandstone_stairs[facing=west]
+  12 0 17 16 0 17 sand
+  14 -1 17 16 -1 17 sand
+  left: 16 -1 17 sandstone
+  right: 15 -1 17 sandstone
+  15 -2 17 sand
+  16 -2 17 sandstone
+  16 -3 17 sand
+
+stronghold/door
+  open: 0 0 0 2 2 0 cave_air
+  wood: 0 0 0 2 2 0 stone_bricks
+  wood: 1 0 0 oak_door
+  wood: 1 1 0 oak_door[half=upper]
+  bars: 1 0 0 1 1 0 cave_air
+  bars: 0 0 0 0 1 0 iron_bars[west=true]
+  bars: 0 2 0 2 2 0 iron_bars[east=true,west=true]
+  bars: 2 0 0 2 1 0 iron_bars[east=true]
+  iron: 0 0 0 2 2 0 stone_bricks
+  iron: 1 0 0 iron_door
+  iron: 1 1 0 iron_door[half=upper]
+  iron: 2 1 1 stone_button[facing=north]
+  iron: 2 1 -1 stone_button[facing=south]

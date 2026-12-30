@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     Result,
+    decor::Decor,
     loot::{self, Dice},
     menus,
     nbt::Nbt,
@@ -72,9 +73,11 @@ pub(crate) struct Canvas<'a> {
     pub born: Vec<Newborn>,
     /// Every place that got a block.
     pub touched: HashSet<Point>,
+    /// Blocks of drawn rooms, which join their neighbours in the end.
+    pub(super) drawn: Vec<Point>,
 }
 
-fn at_place(at: Point, salt: u64) -> Dice {
+pub(super) fn at_place(at: Point, salt: u64) -> Dice {
     let [x, y, z] = at.map(|axis| axis as u32 as u64);
     Dice::new(salt ^ x.wrapping_mul(0x9e37_79b9) ^ y << 40 ^ z.wrapping_mul(0x5851_f42d_4c95) << 8)
 }
@@ -94,6 +97,7 @@ impl<'a> Canvas<'a> {
             tops: BTreeMap::new(),
             born: Vec::new(),
             touched: HashSet::new(),
+            drawn: Vec::new(),
         };
         for chunk in chunks {
             let mut tops = [MIN_Y; 256];
@@ -162,12 +166,41 @@ impl<'a> Canvas<'a> {
         Some(state.key())
     }
 
-    fn has(&self, [x, _, z]: Point) -> bool {
+    pub(super) fn blocks(&self) -> &'a zerqon_blocks::Catalog {
+        &self.library.blocks
+    }
+
+    /// The steps that draw a room.
+    pub(super) fn room(&self, name: &str) -> Result<std::sync::Arc<[super::rooms::Step]>> {
+        let room = self.library.rooms.get(name);
+        Ok(std::sync::Arc::clone(room.ok_or("an unknown room")?))
+    }
+
+    /// Lets a block remember something.
+    pub(super) fn keep(&mut self, [x, y, z]: Point, decor: &Decor) -> Result<()> {
+        if let Some(chunk) = self.chunks.get_mut(&(x.div_euclid(16), z.div_euclid(16))) {
+            let [x, z] = [x, z].map(|axis| axis.rem_euclid(16) as u8);
+            chunk.set_block_entity(x, y, z, Some(decor.encode()?))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn inhabit(&mut self, kind: MobKind, [x, y, z]: Point) {
+        self.born.push(Newborn {
+            kind,
+            at: [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5],
+            yaw: 0.0,
+            baby: false,
+            craft: None,
+        });
+    }
+
+    pub(super) fn has(&self, [x, _, z]: Point) -> bool {
         self.chunks
             .contains_key(&(x.div_euclid(16), z.div_euclid(16)))
     }
 
-    fn top(&self, x: i32, z: i32) -> Option<i32> {
+    pub(super) fn top(&self, x: i32, z: i32) -> Option<i32> {
         let tops = self.tops.get(&(x.div_euclid(16), z.div_euclid(16)))?;
         Some(tops[(z.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize])
     }
@@ -187,7 +220,7 @@ impl<'a> Canvas<'a> {
         Ok(())
     }
 
-    fn put(&mut self, at: Point, name: &str) -> Result<()> {
+    pub(super) fn put(&mut self, at: Point, name: &str) -> Result<()> {
         let state = super::template::parse_state(&self.library.blocks, name)?;
         self.set(at, state)
     }
@@ -204,6 +237,8 @@ impl<'a> Canvas<'a> {
                 self.piece(&piece.element, piece, seed)?;
             }
         }
+        let drawn = std::mem::take(&mut self.drawn);
+        self.join(&drawn)?;
         if site.name == "pillager_outpost" {
             self.guard(site);
         }
@@ -224,13 +259,7 @@ impl<'a> Canvas<'a> {
         ];
         for [x, z] in corners {
             if let Some(y) = self.top(x, z) {
-                self.born.push(Newborn {
-                    kind: MobKind::Pillager,
-                    at: [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5],
-                    yaw: 0.0,
-                    baby: false,
-                    craft: None,
-                });
+                self.inhabit(MobKind::Pillager, [x, y, z]);
             }
         }
     }
@@ -242,6 +271,24 @@ impl<'a> Canvas<'a> {
                 .iter()
                 .try_for_each(|element| self.piece(element, piece, seed)),
             Element::Feature(name, _) => self.grow(name, piece.at, seed),
+            Element::Treasure if self.has(piece.at) => self.treasure(piece.at, seed),
+            Element::Treasure => Ok(()),
+            Element::Drawn(..) | Element::Shaft(_) => {
+                // Every chunk is drawn alone, so that it never matters which come together.
+                let chunks: Vec<_> = self.chunks.keys().copied().collect();
+                for (x, z) in chunks {
+                    if !piece.bounds.in_chunk(x, z) {
+                        continue;
+                    }
+                    let clip = super::draw::clip(x, z);
+                    match element {
+                        Element::Drawn(name, flags) => self.draw(name, flags, piece, clip, seed)?,
+                        Element::Shaft(shaft) => self.dig(shaft, piece, clip, seed)?,
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
             Element::Single {
                 location,
                 processors,
@@ -408,6 +455,16 @@ impl<'a> Canvas<'a> {
         dice: &mut Dice,
     ) -> Result<()> {
         let block = self.library.blocks.state(state)?;
+        if let Some(table) = loot
+            && block.key().starts_with("minecraft:suspicious_")
+        {
+            let buried = Decor::Buried {
+                table: table.to_owned(),
+                seed: dice.next(),
+                brushed: 0,
+            };
+            return self.keep(at, &buried);
+        }
         let Some(kind) = menus::storage_kind(block.key()) else {
             return Ok(());
         };
@@ -444,7 +501,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Fills a container that stands there already.
-    fn stock(&mut self, at: Point, table: &str, seed: u64) -> Result<()> {
+    pub(super) fn stock(&mut self, at: Point, table: &str, seed: u64) -> Result<()> {
         let Some(state) = self.block(at) else {
             return Ok(());
         };
@@ -482,17 +539,7 @@ impl<'a> Canvas<'a> {
                 self.stock(at, table, seed)
             }
             ("underwater_ruin", "drowned") => {
-                self.born.push(Newborn {
-                    kind: MobKind::Drowned,
-                    at: [
-                        f64::from(at[0]) + 0.5,
-                        f64::from(at[1]),
-                        f64::from(at[2]) + 0.5,
-                    ],
-                    yaw: 0.0,
-                    baby: false,
-                    craft: None,
-                });
+                self.inhabit(MobKind::Drowned, at);
                 Ok(())
             }
             _ => Ok(()),

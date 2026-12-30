@@ -44,7 +44,7 @@ impl Dice {
     pub(crate) fn random() -> Self {
         Self(uuid::Uuid::new_v4().as_u128() as u64)
     }
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut x = self.0;
         x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

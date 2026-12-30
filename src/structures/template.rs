@@ -58,6 +58,11 @@ impl Bounds {
     pub(super) fn touches(&self, other: &Self) -> bool {
         (0..3).all(|axis| self.min[axis] <= other.max[axis] && other.min[axis] <= self.max[axis])
     }
+    /// Every block of it.
+    pub(super) fn cells(&self) -> impl Iterator<Item = Point> + use<> {
+        let ([x0, y0, z0], [x1, y1, z1]) = (self.min, self.max);
+        (y0..=y1).flat_map(move |y| (x0..=x1).flat_map(move |x| (z0..=z1).map(move |z| [x, y, z])))
+    }
     pub(super) fn holds(&self, other: &Self) -> bool {
         self.contains(other.min) && self.contains(other.max)
     }

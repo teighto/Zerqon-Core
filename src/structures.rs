@@ -1,8 +1,12 @@
 //! Villages, ruins and other buildings of a new world. The buildings come from
 //! the files of the official server, which every installation has.
+mod draw;
+mod halls;
 mod jigsaw;
 mod library;
 mod raise;
+mod rooms;
+mod shafts;
 mod sites;
 mod template;
 #[cfg(test)]
@@ -10,6 +14,7 @@ mod tests;
 
 use library::Library;
 pub(crate) use raise::{Built, Canvas, FEATURES, Newborn};
+use sites::Spot;
 pub(crate) use sites::{Site, Terrain};
 pub(crate) use template::{Mirror, Turn};
 
@@ -25,7 +30,7 @@ use uuid::Uuid;
 use zerqon_inventory::ItemCatalog;
 use zerqon_world::{Chunk, Shaping};
 
-/// The most chunks between the beginning of a structure and its last piece.
+/// The most chunks between the beginning of a village and its last house.
 const REACH: i32 = 8;
 /// How many answers about the grid stay in memory.
 const KNOWN: usize = 4096;
@@ -86,6 +91,8 @@ pub(crate) struct Builder {
     known: Mutex<Known>,
     /// The sets that can be anywhere in this land.
     fitting: OnceLock<Vec<usize>>,
+    /// The places of sets that stand in rings, by the number of the set.
+    rings: OnceLock<HashMap<usize, Vec<Spot>>>,
 }
 
 impl std::fmt::Debug for Builder {
@@ -164,6 +171,9 @@ impl Shape {
                     shape.rock.push(wider(&piece.bounds, 2, 2, 2));
                     continue;
                 }
+                if piece.element.hidden() {
+                    continue;
+                }
                 // A crown is up to three blocks wide.
                 shape.yards.push(wider(&piece.bounds, 3, 0, 0));
                 if site.adaptation == Adaptation::Beard && piece.element.rigid() {
@@ -191,6 +201,7 @@ impl Builder {
             seed,
             known: Mutex::default(),
             fitting: OnceLock::new(),
+            rings: OnceLock::new(),
         }))
     }
 
@@ -216,16 +227,42 @@ impl Builder {
         })
     }
 
+    /// The places of a set in rings, or none for one on a grid.
+    fn spots(&self, library: &Library, set: usize) -> Option<&[Spot]> {
+        let rings = self.rings.get_or_init(|| {
+            let sets = library.sets.iter().enumerate();
+            sets.filter_map(|(index, set)| {
+                Some((index, set.placement.rings.as_ref()?.spots(self.seed)))
+            })
+            .collect()
+        });
+        rings.get(&set).map(Vec::as_slice)
+    }
+
     fn site(&self, set: usize, cell: [i32; 2], terrain: &dyn Terrain) -> Option<Arc<Site>> {
         let key = (set, cell);
+        let library = self.library()?;
+        let placement = &library.sets[set].placement;
+        // Nearly all cells of the finest grids are empty.
+        if placement.spacing == 1
+            && placement.rings.is_none()
+            && !placement.lucky(self.seed, placement.spot(self.seed, cell))
+        {
+            return None;
+        }
         if let Ok(known) = self.known.lock()
             && let Some(site) = known.sites.get(&key)
         {
             return site.clone();
         }
-        let library = self.library()?;
         let sets = &library.sets;
-        let found = library.site(&sets[set], cell, self.seed, terrain, &self.shelf.data);
+        let chunk = match (&placement.rings, self.spots(library, set)) {
+            (Some(rings), Some(spots)) => {
+                rings.settle(*spots.get(cell[0] as usize)?, terrain, &self.shelf.data)
+            }
+            _ => placement.spot(self.seed, cell),
+        };
+        let found = library.site(&sets[set], chunk, self.seed, terrain, &self.shelf.data);
         let site = match found {
             Ok(site) => site
                 .and_then(|site| match self.spawn {
@@ -258,22 +295,32 @@ impl Builder {
             return found;
         };
         for &index in self.fitting(library, terrain) {
-            let placement = &library.sets[index].placement;
-            // What stands in every second chunk is small.
-            let reach = if placement.spacing <= 2 { 2 } else { REACH };
-            let low = placement.cell([x - reach, z - reach]);
-            let high = placement.cell([x + reach, z + reach]);
-            for cell_x in low[0]..=high[0] {
-                for cell_z in low[1]..=high[1] {
-                    if let Some(site) = self.site(index, [cell_x, cell_z], terrain) {
-                        let slope = SLOPE as i32 + 3;
-                        let wide = Bounds {
-                            min: site.bounds.min.map(|axis| axis - slope),
-                            max: site.bounds.max.map(|axis| axis + slope),
-                        };
-                        if wide.in_chunk(x, z) {
-                            found.push(site);
-                        }
+            let set = &library.sets[index];
+            let reach = library.reach(set);
+            let cells: Vec<_> = if let Some(spots) = self.spots(library, index) {
+                // Each of them may move by seven chunks.
+                let near = |spot: &Spot| {
+                    (spot.chunk[0] - x).abs().max((spot.chunk[1] - z).abs()) <= reach + 8
+                };
+                let spots = (0..).zip(spots).filter(|(_, spot)| near(spot));
+                spots.map(|(number, _)| [number, 0]).collect()
+            } else {
+                let low = set.placement.cell([x - reach, z - reach]);
+                let high = set.placement.cell([x + reach, z + reach]);
+                let columns = low[0]..=high[0];
+                columns
+                    .flat_map(|x| (low[1]..=high[1]).map(move |z| [x, z]))
+                    .collect()
+            };
+            for cell in cells {
+                if let Some(site) = self.site(index, cell, terrain) {
+                    let slope = SLOPE as i32 + 3;
+                    let wide = Bounds {
+                        min: site.bounds.min.map(|axis| axis - slope),
+                        max: site.bounds.max.map(|axis| axis + slope),
+                    };
+                    if wide.in_chunk(x, z) {
+                        found.push(site);
                     }
                 }
             }
@@ -320,6 +367,39 @@ impl Builder {
         (built.unwrap_or(bare), canvas.born)
     }
 
+    /// The building here that has mobs of its own. A fortress has them in its rooms
+    /// and on `bricks` between them.
+    pub(crate) fn inhabited(
+        &self,
+        at: Point,
+        bricks: bool,
+        terrain: &dyn Terrain,
+    ) -> Option<&'static str> {
+        let sites = self.near(at[0].div_euclid(16), at[2].div_euclid(16), terrain);
+        sites.iter().find_map(|site| {
+            let within = || site.bounds.contains(at);
+            let inside = || site.pieces.iter().any(|piece| piece.bounds.contains(at));
+            match site.name.as_str() {
+                "fortress" if inside() || bricks && within() => Some("fortress"),
+                "swamp_hut" if inside() => Some("swamp_hut"),
+                "pillager_outpost" if within() => Some("pillager_outpost"),
+                _ => None,
+            }
+        })
+    }
+
+    /// The names of the structures that have a room here.
+    pub(crate) fn rooms_at(&self, at: Point, terrain: &dyn Terrain) -> Vec<String> {
+        let sites = self.near(at[0].div_euclid(16), at[2].div_euclid(16), terrain);
+        let inside = sites.iter().filter(|site| {
+            let mut pieces = site.pieces.iter();
+            pieces.any(|piece| piece.bounds.contains(at))
+        });
+        inside
+            .map(|site| format!("minecraft:{}", site.name))
+            .collect()
+    }
+
     /// The nearest of these structures.
     pub(crate) fn locate(
         &self,
@@ -343,6 +423,23 @@ impl Builder {
                 .iter()
                 .any(|(name, _)| names.contains(&name.as_str()))
             {
+                continue;
+            }
+            if let Some(spots) = self.spots(library, index) {
+                let mut near: Vec<_> = (0..).zip(spots).collect();
+                near.sort_by_key(|(_, spot)| {
+                    let [x, z] = [0, 1].map(|axis| i64::from(spot.chunk[axis] - from[axis]));
+                    x * x + z * z
+                });
+                // Another one may come closer when it moves to its biome.
+                let sites = near.iter().take(4);
+                let sites = sites.filter_map(|(number, _)| self.site(index, [*number, 0], terrain));
+                let site = sites.min_by_key(|site| away(site));
+                if let Some(site) = site
+                    && best.as_ref().is_none_or(|known| away(&site) < away(known))
+                {
+                    best = Some(site);
+                }
                 continue;
             }
             let center = set.placement.cell(from);

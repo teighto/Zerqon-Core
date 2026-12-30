@@ -124,7 +124,9 @@ impl<'a> Planner<'a> {
         if let Some(ammo) = ammo(self.items, stack, key) {
             return used(Effect::Arrow(ammo));
         }
-        if let Some(kind) = Thrown::from_key(key).filter(|kind| *kind != Thrown::Pearl) {
+        if let Some(kind) =
+            Thrown::from_key(key).filter(|kind| !matches!(kind, Thrown::Pearl | Thrown::Eye))
+        {
             return used(Effect::Throw(kind));
         }
         if let Some(kind) = MobKind::from_spawn_egg(key) {

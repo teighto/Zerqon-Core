@@ -15,6 +15,8 @@ pub(crate) struct Judge<'a> {
     pub tag: &'a dyn Fn(&str, &str) -> Vec<String>,
     pub block: &'a dyn Fn([i32; 3]) -> Option<State<'a>>,
     pub biome: &'a dyn Fn([i32; 3]) -> Option<String>,
+    /// The structures that have a room here.
+    pub structures: &'a dyn Fn([i32; 3]) -> Vec<String>,
     pub dimension: Dimension,
     pub player: [f64; 3],
     /// The armor and the hands of the player: `feet`, `mainhand` and so on.
@@ -205,6 +207,10 @@ impl Judge<'_> {
             "biomes" => {
                 (self.biome)(at).is_some_and(|biome| self.among(value, "worldgen/biome", &biome))
             }
+            "structures" => {
+                let mut here = (self.structures)(at).into_iter();
+                here.any(|name| self.among(value, "worldgen/structure", &name))
+            }
             "block" => (self.block)(at).is_some_and(|block| self.fits(value, block)),
             // Smoke rises from a campfire up to five blocks below.
             "smokey" => {
@@ -330,11 +336,26 @@ mod tests {
             },
             block: &|_| None,
             biome: &|at| (at[0] < 100).then(|| "minecraft:plains".to_owned()),
+            structures: &|at| match at[1] {
+                0 => vec!["minecraft:stronghold".to_owned()],
+                _ => Vec::new(),
+            },
             dimension: Dimension::Overworld,
             player: [0.5, 64.0, 0.5],
             gear: &gear,
         };
         work(&judge, stack);
+    }
+
+    #[test]
+    fn a_place_can_be_inside_of_a_structure() {
+        with_judge(|judge, _| {
+            let wanted = json!({"structures": "minecraft:stronghold"});
+            let inside = |at: [i32; 3]| judge.place(&wanted, at.map(f64::from), at);
+            assert!(inside([5, 0, 5]) && !inside([5, 1, 5]));
+            let other = json!({"structures": "minecraft:fortress"});
+            assert!(!judge.place(&other, [5.0, 0.0, 5.0], [5, 0, 5]));
+        });
     }
 
     #[test]

@@ -660,6 +660,7 @@ impl State {
                         let biome = data.biome_name(world.biome_at(at[0], at[2]));
                         biome.map(str::to_owned)
                     },
+                    structures: &|at| world.structures_at(at),
                     dimension: player.dimension,
                     player: player.position.xyz,
                     gear,

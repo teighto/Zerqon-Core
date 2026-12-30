@@ -27,6 +27,39 @@ pub(super) fn of(biome: &str) -> Option<&'static Spawns> {
     tables.get(biome.trim_start_matches("minecraft:"))
 }
 
+/// What appears in some buildings, whatever their biome is.
+pub(super) fn inside(building: &str, category: Category) -> Option<&'static Spawns> {
+    type Tables = BTreeMap<&'static str, BTreeMap<Category, Spawns>>;
+    static TABLES: OnceLock<Tables> = OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        let fortress = [
+            (MobKind::Blaze, 10, 2, 3),
+            (MobKind::ZombifiedPiglin, 5, 4, 4),
+            (MobKind::WitherSkeleton, 8, 5, 5),
+            (MobKind::Skeleton, 2, 5, 5),
+            (MobKind::MagmaCube, 3, 4, 4),
+        ];
+        let one = |kind| vec![(kind, 1, 1, 1)];
+        let mut tables = Tables::new();
+        for (building, category, lines) in [
+            ("fortress", Category::Monster, fortress.to_vec()),
+            ("swamp_hut", Category::Monster, one(MobKind::Witch)),
+            ("swamp_hut", Category::Creature, one(MobKind::Cat)),
+            (
+                "pillager_outpost",
+                Category::Monster,
+                one(MobKind::Pillager),
+            ),
+        ] {
+            let groups = read([(category.name().to_owned(), lines)].into());
+            let own = tables.entry(building).or_default();
+            own.insert(category, Spawns { groups });
+        }
+        tables
+    });
+    tables.get(building)?.get(&category)
+}
+
 fn read(groups: BTreeMap<String, Vec<Line>>) -> BTreeMap<Category, Vec<SpawnEntry>> {
     Category::NATURAL
         .into_iter()
@@ -77,5 +110,8 @@ mod tests {
             MobKind::Enderman
         ));
         assert!(of("minecraft:nowhere").is_none());
+        let fortress = inside("fortress", Category::Monster).unwrap();
+        assert_eq!(fortress.groups[&Category::Monster].len(), 5);
+        assert!(inside("fortress", Category::Creature).is_none());
     }
 }

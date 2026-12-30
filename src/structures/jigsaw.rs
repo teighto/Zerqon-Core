@@ -105,7 +105,9 @@ impl Library {
     /// The joints of an element, the important ones first.
     fn joints(&self, element: &Element, turn: Turn, dice: &mut Dice) -> Result<Vec<Joint>> {
         let mut joints = match element {
-            Element::Empty => Vec::new(),
+            Element::Empty | Element::Drawn(..) | Element::Shaft(_) | Element::Treasure => {
+                Vec::new()
+            }
             Element::Single { location, .. } => self.template(location)?.joints(turn),
             Element::List(elements, _) => match elements.first() {
                 Some(first) => return self.joints(first, turn, dice),

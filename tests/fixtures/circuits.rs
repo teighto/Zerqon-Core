@@ -356,9 +356,31 @@ impl Site {
         .unwrap_or_else(|_| panic!("no entity of type {kind} appeared"));
     }
 
+    /// Waits until a dispenser has this state, as far as it was ever seen.
+    async fn triggered(&mut self, at: Pos, wanted: bool) {
+        let wait = async {
+            loop {
+                let known = self.client.block_updates.get(&at).map(|&id| {
+                    let state = self.blocks.state(StateId(id as u32)).unwrap();
+                    state.property("triggered") == Some("true")
+                });
+                if known.unwrap_or(false) == wanted {
+                    break;
+                }
+                let (id, body) = self.client.read().await;
+                self.client.inspect(id, &body).await;
+            }
+        };
+        let done = timeout(Duration::from_secs(20), wait).await;
+        assert!(done.is_ok(), "{at:?} is never triggered={wanted}");
+    }
+
     async fn pulse(&mut self, at: Pos) {
+        // The part behind the signal must notice both of its ends.
+        let part = [at[0] + 1, at[1], at[2]];
+        self.triggered(part, false).await;
         self.set(at, "redstone_block").await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        self.triggered(part, true).await;
         self.set(at, "air").await;
     }
 }

@@ -141,6 +141,17 @@ pub(crate) enum Decor {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         item: Option<StoredStack>,
     },
+    /// The mob that comes out of a spawner.
+    Spawner {
+        mob: Option<String>,
+    },
+    /// What a brush finds in sand or gravel, and how far it has come.
+    Buried {
+        table: String,
+        seed: u64,
+        #[serde(default)]
+        brushed: u8,
+    },
 }
 
 impl Decor {
@@ -215,7 +226,7 @@ impl Decor {
             | Self::Holder {
                 item: Some(item), ..
             } => decode_stack(Some(item), catalog).ok()?,
-            Self::Sign(_) | Self::Beacon { .. } | Self::Holder { .. } => None,
+            _ => None,
         }
     }
 
@@ -288,6 +299,16 @@ impl Decor {
                     crate::player_data::stored_item(stack, index, out);
                 }
             }
+            Self::Spawner { mob } => {
+                if let Some(mob) = mob {
+                    name(10, "SpawnData", out);
+                    name(10, "entity", out);
+                    name(8, "id", out);
+                    utf(mob, out);
+                    out.extend_from_slice(&[0, 0]);
+                }
+            }
+            Self::Buried { .. } => {}
             Self::Holder { item, .. } => {
                 for value in item.iter().flat_map(|item| item.values()) {
                     if matches!(value, ComponentValue::PotDecorations(_)) {

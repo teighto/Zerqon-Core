@@ -20,6 +20,50 @@ fn shown([x, y, z]: Pos) -> String {
 }
 
 impl State {
+    /// Where an eye of ender flies to from here.
+    pub(crate) async fn eye_target(
+        &self,
+        dimension: Dimension,
+        from: [f64; 3],
+    ) -> Result<Option<[f64; 3]>> {
+        let Some(world) = self.world_in(dimension) else {
+            return Ok(None);
+        };
+        let Some(builder) = world.architect().filter(|_| world.has_structures()) else {
+            return Ok(None);
+        };
+        let (builder, land) = (Arc::clone(builder), Arc::clone(world));
+        world
+            .execute(move || {
+                let library = builder.library().ok_or("Structures are unavailable")?;
+                let names = library.named("#minecraft:eye_of_ender_located");
+                let chunk = [from[0], from[2]].map(|axis| (axis.floor() as i32).div_euclid(16));
+                let site = builder.locate(&names, chunk, &land.land());
+                Ok(site.map(|site| {
+                    let [x, z] = site.chunk.map(|axis| f64::from(axis * 16));
+                    [x, 0.0, z]
+                }))
+            })
+            .await
+    }
+
+    pub(crate) fn is_portal_frame(
+        &self,
+        dimension: Dimension,
+        at: zerqon_inventory::BlockPosition,
+    ) -> Result<bool> {
+        let (Some(world), Some(blocks)) = (self.world_in(dimension), &self.blocks) else {
+            return Ok(false);
+        };
+        let index = world.chunk_index()?;
+        let chunk = index.get(&(at.x.div_euclid(16), at.z.div_euclid(16)));
+        let state = chunk.and_then(|chunk| {
+            chunk.get_block(at.x.rem_euclid(16) as u8, at.y, at.z.rem_euclid(16) as u8)
+        });
+        let state = state.and_then(|id| blocks.state(zerqon_blocks::StateId(id)).ok());
+        Ok(state.is_some_and(|block| block.key() == "minecraft:end_portal_frame"))
+    }
+
     /// The nearest structure of this name or tag: where it is and what it is called.
     pub(super) async fn nearest_structure(
         &self,

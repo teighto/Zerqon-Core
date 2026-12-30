@@ -68,7 +68,10 @@ fn suits(
             y < 40 && random(&mut seed).is_multiple_of(10)
         }
         MobKind::Rabbit => world.rabbit_ground(x, y - 1, z),
+        // By day too, but not beside torches.
+        MobKind::Pillager => world.block_light_near(x, y, z) <= 8,
         MobKind::Ghast
+        | MobKind::Blaze
         | MobKind::MagmaCube
         | MobKind::ZombifiedPiglin
         | MobKind::Piglin
@@ -78,7 +81,86 @@ fn suits(
     }
 }
 
+/// Where a spawner may put a kind. It needs no ground, but monsters want the dark.
+fn hatches(kind: MobKind, [x, y, z]: [i32; 3], world: &impl WorldQuery) -> bool {
+    if kind.motion() == Motion::Swim || matches!(kind, MobKind::Axolotl | MobKind::Drowned) {
+        return world.water_at(x, y, z);
+    }
+    match kind {
+        MobKind::Strider => world.lava_at(x, y, z),
+        MobKind::Blaze
+        | MobKind::Ghast
+        | MobKind::Hoglin
+        | MobKind::MagmaCube
+        | MobKind::Piglin
+        | MobKind::Silverfish
+        | MobKind::ZombifiedPiglin => true,
+        kind if kind.category() == Category::Monster => {
+            !world.daylit_at(x, y, z) && world.block_light_near(x, y, z) == 0
+        }
+        kind if kind.category() == Category::Creature => {
+            world.block_solid(x, y - 1, z)
+                && (world.daylit_at(x, y, z) || world.block_light_near(x, y, z) > 8)
+        }
+        _ => true,
+    }
+}
+
 impl EntityWorld {
+    /// What comes out of a spawner when its time is over, and whether it waits again.
+    /// Without any place for a mob it tries once more soon.
+    pub fn spawn_from(
+        &mut self,
+        spawner: [i32; 3],
+        kind: MobKind,
+        world: &impl WorldQuery,
+        habitat: SpawnHabitat,
+        mut identity: impl FnMut() -> Option<(i32, Uuid)>,
+    ) -> Result<(Vec<EntityChange>, bool), EntityError> {
+        const CROWD: usize = 6;
+        let mut born = Vec::new();
+        if self.peaceful && kind.category() == Category::Monster {
+            return Ok((born, false));
+        }
+        for _ in 0..4 {
+            let rng = &mut self.random_state;
+            let mut luck = || (random(rng) >> 11) as f64 / (1u64 << 53) as f64;
+            let position = [
+                f64::from(spawner[0]) + (luck() - luck()) * 4.0 + 0.5,
+                f64::from(spawner[1]) + (luck() * 3.0).floor() - 1.0,
+                f64::from(spawner[2]) + (luck() - luck()) * 4.0 + 0.5,
+            ];
+            let cell = position.map(|axis| axis.floor() as i32);
+            if !valid_position(position)
+                || !world.loaded_at(cell[0], cell[2])
+                || !matches!(physics::try_overlaps(position, kind, world), Ok(false))
+                || !hatches(kind, cell, world)
+            {
+                continue;
+            }
+            let middle = spawner.map(|axis| f64::from(axis) + 0.5);
+            let crowd = self.nearby(middle, 9.0)?;
+            let crowd = crowd.iter().filter(|mob| {
+                let near = |axis: usize| (mob.position[axis] - middle[axis]).abs() <= 4.5;
+                mob.kind == kind && (0..3).all(near)
+            });
+            if crowd.count() >= CROWD {
+                return Ok((born, true));
+            }
+            let Some((id, uuid)) = identity() else {
+                break;
+            };
+            match self.spawn_in(id, uuid, kind, position, world, habitat) {
+                Ok(change) => born.push(change),
+                Err(EntityError::Collision | EntityError::Physics(_)) => {}
+                Err(EntityError::Capacity) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        let done = !born.is_empty();
+        Ok((born, done))
+    }
+
     /// The herds that a new chunk begins with. The first one is certain, more
     /// come with this chance.
     pub fn populate(
@@ -148,7 +230,7 @@ impl EntityWorld {
         world: &impl WorldQuery,
         players: &[PlayerTarget],
         calm: bool,
-        table: impl Fn(i32, i32, i32) -> Option<&'a Spawns>,
+        table: impl Fn(Category, i32, i32, i32) -> Option<&'a Spawns>,
         habitat: impl Fn(i32, i32) -> SpawnHabitat,
         mut identity: impl FnMut() -> Option<(i32, Uuid)>,
     ) -> Result<Vec<EntityChange>, EntityError> {
@@ -205,7 +287,7 @@ impl EntityWorld {
                     None => continue,
                 }
             };
-            let Some(spawns) = table(x, y, z) else {
+            let Some(spawns) = table(category, x, y, z) else {
                 continue;
             };
             let Some(entry) = spawns.pick(category, random(&mut self.random_state)) else {
@@ -354,7 +436,7 @@ mod tests {
                     &Plain,
                     &[player],
                     true,
-                    |_, _, _| Some(&spawns),
+                    |_, _, _, _| Some(&spawns),
                     |_, _| SpawnHabitat::Temperate,
                     || {
                         next += 1;
@@ -406,7 +488,7 @@ mod tests {
                         &Plain,
                         &[player],
                         false,
-                        |_, _, _| Some(&spawns),
+                        |_, _, _, _| Some(&spawns),
                         |_, _| SpawnHabitat::Temperate,
                         identity,
                     )
@@ -414,6 +496,37 @@ mod tests {
             }
             assert!(world.entities().all(|mob| mob.kind == MobKind::Cod));
         }
+    }
+
+    #[test]
+    fn a_spawner_stops_when_it_is_crowded() {
+        let mut world = EntityWorld::new(3, 1000).unwrap();
+        let mut next = 0;
+        let mut identity = || {
+            next += 1;
+            Some((next, Uuid::from_u128(next as u128)))
+        };
+        let at = [0, 64, 0];
+        let place = SpawnHabitat::Temperate;
+        let mut waits = 0;
+        for _ in 0..200 {
+            let kind = MobKind::CaveSpider;
+            let (born, done) = world
+                .spawn_from(at, kind, &Plain, place, &mut identity)
+                .unwrap();
+            assert!(born.len() <= 4 && (done || born.is_empty()));
+            waits += usize::from(done);
+        }
+        assert!(waits > 50);
+        let mobs: Vec<_> = world.entities().collect();
+        assert!((6..=9).contains(&mobs.len()), "{}", mobs.len());
+        for mob in mobs {
+            assert!((mob.position[0] - 0.5).abs() <= 4.0 && mob.position[1] >= 64.0);
+        }
+        world.set_peaceful(true);
+        let far = [30, 64, 30];
+        let calm = world.spawn_from(far, MobKind::Zombie, &Plain, place, &mut identity);
+        assert_eq!(calm.unwrap().0.len(), 0);
     }
 
     #[test]

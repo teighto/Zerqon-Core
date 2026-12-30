@@ -61,12 +61,14 @@ struct LiveMobs {
     feeders: HashMap<i32, Uuid>,
     tasks: Tasks,
     shops: trading::Shops,
+    nests: nests::Nests,
 }
 
 mod effects;
 mod eggs;
 mod husbandry;
 mod look;
+mod nests;
 mod projectiles;
 mod rewards;
 pub(crate) mod spawns;
@@ -567,6 +569,7 @@ impl Mobs {
                 dirty: false,
                 feeders: HashMap::new(),
                 shops: Default::default(),
+                nests: Default::default(),
                 tasks: Tasks::default(),
             })),
             serial: tokio::sync::Mutex::new(()),
@@ -613,7 +616,8 @@ impl Mobs {
                 && !live.dirty
                 && live.visible.values().all(|visible| visible.ids.is_empty())
         };
-        if no_work && !natural && !self.world.has_newborn() {
+        let nests = self.nests(tick, &observers)?;
+        if no_work && !natural && nests.is_empty() && !self.world.has_newborn() {
             return Ok(());
         }
         // The player registry and LiveMobs locks are both released before
@@ -632,7 +636,7 @@ impl Mobs {
         let capacity = self.config.capacity;
         let targets = self.players.combat_targets()?;
         let players = self.players.clone();
-        let (batches, save_error, explosions, grazing, landings, tasks) = self
+        let (batches, save_error, explosions, grazing, landings, tasks, broods) = self
             .world
             .execute(move || {
                 let _gameplay = gameplay;
@@ -870,9 +874,24 @@ impl Mobs {
                         changes.extend(herd);
                     }
                 }
+                let mut broods = Vec::new();
+                if !nests.is_empty() {
+                    let habitat = |x, z| husbandry::habitat(&world, &data, x, z);
+                    let identity = || Some((ids.next().ok()?, Uuid::new_v4()));
+                    let (mut born, done) = live.hatch(nests, &view, capacity, habitat, identity)?;
+                    for change in &mut born {
+                        live.settle_in(change, &world, &data);
+                    }
+                    changes.extend(born);
+                    broods = done;
+                }
                 if natural && live.engine.len() < capacity {
                     let habitat = |x, z| husbandry::habitat(&world, &data, x, z);
-                    let table = |x, _, z| spawns::of(data.biome_name(world.biome_at(x, z))?);
+                    let table = |category, x, y, z| {
+                        let building = view.building(&world, [x, y, z]);
+                        let own = building.and_then(|name| spawns::inside(name, category));
+                        own.or_else(|| spawns::of(data.biome_name(world.biome_at(x, z))?))
+                    };
                     let identity = || Some((ids.next().ok()?, Uuid::new_v4()));
                     let mut born = live.engine.spawn_naturally(
                         &view,
@@ -924,10 +943,13 @@ impl Mobs {
                         _ => None,
                     })
                     .collect();
-                Ok((batches, save_error, explosions, grazing, landings, tasks))
+                Ok((
+                    batches, save_error, explosions, grazing, landings, tasks, broods,
+                ))
             })
             .await?;
         self.players.dispatch_batches(batches)?;
+        self.show_broods(broods)?;
         {
             let mut known = self.tasks.lock().map_err(|_| "mob task lock poisoned")?;
             known.throws.extend(tasks.throws);
@@ -2543,6 +2565,7 @@ mod tests {
                 dirty: false,
                 feeders: HashMap::new(),
                 shops: Default::default(),
+                nests: Default::default(),
                 tasks: Tasks::default(),
             },
             data,

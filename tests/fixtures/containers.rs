@@ -104,6 +104,8 @@ async fn shulker_boxes_carry_their_items_and_copper_chests_keep_them() {
         "setblock 5 101 1 redstone_block",
         "summon tnt 6.5 101 3.5",
     ] {
+        // A client that reads nothing for long is thrown out.
+        one.ordered_snapshot().await;
         all(
             &mut server,
             &[
@@ -600,6 +602,8 @@ async fn crafters_work_by_signal_and_dispensers_place_boxes() {
         )
         .await;
     }
+    // The comparator must see the empty crafter before it is filled again.
+    until(&mut server, &wire(1), passed).await;
     all(
         &mut server,
         &[

@@ -1,6 +1,9 @@
 //! The official structure files: templates, pools, rules and where they stand.
 //! They come from the server archive that the person already has.
-use super::template::{Template, parse_state};
+use super::{
+    rooms::{self, Rooms},
+    template::{Template, parse_state},
+};
 use crate::{Result, game_data::GameData, nbt::Nbt};
 use serde_json::Value;
 use std::{
@@ -91,12 +94,26 @@ pub(super) enum Element {
     },
     List(Vec<Element>, bool),
     Feature(String, bool),
+    /// A room with its properties.
+    Drawn(&'static str, Arc<[&'static str]>),
+    Shaft(super::shafts::Shaft),
+    /// A chest below a beach.
+    Treasure,
 }
 
 impl Element {
+    /// Whether nothing of it shows above the ground.
+    pub(super) fn hidden(&self) -> bool {
+        match self {
+            Self::Shaft(_) | Self::Treasure => true,
+            Self::Drawn(name, _) => !name.starts_with("temple"),
+            _ => false,
+        }
+    }
+
     pub(super) fn rigid(&self) -> bool {
         match self {
-            Self::Empty => false,
+            Self::Empty | Self::Drawn(..) | Self::Shaft(_) | Self::Treasure => false,
             Self::Single { rigid, .. } | Self::List(_, rigid) | Self::Feature(_, rigid) => *rigid,
         }
     }
@@ -171,6 +188,17 @@ pub(super) struct Placement {
     pub method: String,
     /// Not close to anything of another set.
     pub away: Option<(String, i32)>,
+    /// Around the middle of the world instead of on a grid.
+    pub rings: Option<Rings>,
+}
+
+#[derive(Debug)]
+pub(super) struct Rings {
+    pub distance: i32,
+    pub spread: i32,
+    pub count: i32,
+    /// The biomes that it looks for nearby.
+    pub preferred: Vec<(bool, String)>,
 }
 
 pub(crate) struct Library {
@@ -181,6 +209,7 @@ pub(crate) struct Library {
     pub(super) structures: BTreeMap<String, Structure>,
     pub(super) sets: Vec<Set>,
     tags: BTreeMap<String, Vec<String>>,
+    pub(super) rooms: Rooms,
 }
 
 impl std::fmt::Debug for Library {
@@ -405,20 +434,23 @@ pub(super) fn height(value: &Value) -> Height {
     }
 }
 
-fn structure(name: &str, value: &Value) -> Result<Structure> {
-    let kind = text(&value["type"])?;
-    let list = match &value["biomes"] {
-        Value::Array(list) => list.clone(),
-        one => vec![one.clone()],
+/// One biome, one tag or a list of biomes.
+fn biomes(value: &Value) -> Vec<(bool, String)> {
+    let list = match value {
+        Value::Array(list) => list.as_slice(),
+        one => std::slice::from_ref(one),
     };
-    let biomes = list
-        .iter()
+    list.iter()
         .filter_map(Value::as_str)
         .map(|biome| match biome.strip_prefix('#') {
             Some(tag) => (true, tag.to_owned()),
             None => (false, biome.to_owned()),
         })
-        .collect();
+        .collect()
+}
+
+fn structure(name: &str, value: &Value) -> Result<Structure> {
+    let kind = text(&value["type"])?;
     let adaptation = match value["terrain_adaptation"].as_str() {
         Some("beard_thin" | "beard_box") => Adaptation::Beard,
         Some("bury" | "encapsulate") => Adaptation::Buried,
@@ -451,7 +483,7 @@ fn structure(name: &str, value: &Value) -> Result<Structure> {
     };
     Ok(Structure {
         name: name.to_owned(),
-        biomes,
+        biomes: biomes(&value["biomes"]),
         adaptation,
         plan,
     })
@@ -459,10 +491,17 @@ fn structure(name: &str, value: &Value) -> Result<Structure> {
 
 fn set(name: &str, value: &Value) -> Result<Option<Set>> {
     let placement = &value["placement"];
-    if plain(placement["type"].as_str().unwrap_or_default()) != "random_spread" {
-        return Ok(None);
-    }
     let number = |key: &str| placement[key].as_i64().unwrap_or(0) as i32;
+    let rings = match plain(placement["type"].as_str().unwrap_or_default()) {
+        "random_spread" => None,
+        "concentric_rings" => Some(Rings {
+            distance: number("distance"),
+            spread: number("spread"),
+            count: number("count").clamp(0, 4095),
+            preferred: biomes(&placement["preferred_biomes"]),
+        }),
+        _ => return Ok(None),
+    };
     let zone = &placement["exclusion_zone"];
     let structures = value["structures"].as_array().into_iter().flatten();
     Ok(Some(Set {
@@ -481,6 +520,7 @@ fn set(name: &str, value: &Value) -> Result<Option<Set>> {
                 let chunks = zone["chunk_count"].as_i64().unwrap_or(1) as i32;
                 (plain(other).to_owned(), chunks)
             }),
+            rings,
         },
         structures: structures
             .map(|entry| {
@@ -556,6 +596,7 @@ impl Library {
             })
             .collect();
         Ok(Self {
+            rooms: rooms::read(&blocks)?,
             blocks,
             archive: Mutex::new(archive),
             templates: Mutex::default(),
@@ -640,7 +681,11 @@ impl Library {
 
     pub(super) fn size(&self, element: &Element) -> Result<[i32; 3]> {
         Ok(match element {
-            Element::Empty | Element::Feature(..) => [1, 1, 1],
+            Element::Empty
+            | Element::Feature(..)
+            | Element::Drawn(..)
+            | Element::Shaft(_)
+            | Element::Treasure => [1, 1, 1],
             Element::Single { location, .. } => self.template(location)?.size,
             Element::List(elements, _) => {
                 let mut size = [0; 3];

@@ -65,7 +65,9 @@ fn every_kind_is_built_where_the_search_finds_it() {
     // The kinds, whether they have containers and whether somebody lives there.
     let kinds = [
         ("abandoned_camp_forest", true, false),
+        ("desert_pyramid", true, false),
         ("igloo", true, true),
+        ("mineshaft", false, false),
         ("ocean_ruin_cold", true, false),
         ("pillager_outpost", true, true),
         ("ruined_portal", true, false),
@@ -77,12 +79,14 @@ fn every_kind_is_built_where_the_search_finds_it() {
         ("village_desert", true, true),
         ("village_plains", false, true),
         ("village_snowy", true, true),
+        ("stronghold", true, false),
+        ("fortress", true, false),
         ("nether_fossil", false, false),
         ("ruined_portal_nether", true, false),
     ];
     let (upper, lower) = (overworld(&shelf), nether(&shelf));
     for (name, stores, lived_in) in kinds {
-        let land = if name.starts_with("nether") || name.ends_with("nether") {
+        let land = if name.contains("nether") || name == "fortress" {
             &lower
         } else {
             &upper
@@ -144,7 +148,11 @@ fn a_command_builds_every_known_kind_in_any_land() {
         canvas
             .raise(&site)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert!(canvas.touched.len() > 5, "{name}");
+        // There is no stone below a flat world, on which a treasure lies.
+        assert!(
+            canvas.touched.len() > 5 || name == "buried_treasure",
+            "{name}"
+        );
         kinds += 1;
     }
     assert!(kinds > 30, "{kinds}");
@@ -155,7 +163,12 @@ fn a_command_builds_every_known_kind_in_any_land() {
 fn chunks_do_not_depend_on_the_order_in_which_they_come() {
     let shelf = shelf();
     let (one, two) = (overworld(&shelf), overworld(&shelf));
-    for name in ["village_desert", "trial_chambers"] {
+    for name in [
+        "village_desert",
+        "trial_chambers",
+        "stronghold",
+        "mineshaft",
+    ] {
         let site = nearest(&one, &shelf, name).unwrap();
         let mut keys: Vec<_> = site.chunks().collect();
         let first: Vec<_> = keys
@@ -221,6 +234,245 @@ fn chests_hold_the_loot_of_their_table() {
         }
     }
     assert!(full > 0);
+}
+
+/// Every block of a structure with its name and what it remembers.
+fn blocks_of(shelf: &Shelf, land: &Generator, site: &Site) -> BTreeMap<Point, (String, bool)> {
+    let (chunks, _) = built(land, shelf, site);
+    let mut found = BTreeMap::new();
+    for at in site.pieces.iter().flat_map(|piece| cells(&piece.bounds)) {
+        let state = block(&chunks, at).unwrap();
+        let state = shelf.blocks.state(state).unwrap();
+        let chunk = &chunks[&(at[0].div_euclid(16), at[2].div_euclid(16))];
+        let [x, z] = [at[0], at[2]].map(|axis| axis.rem_euclid(16) as u8);
+        let record = chunk.block_entity(x, at[1], z).is_some();
+        let mut name = state.key().trim_start_matches("minecraft:").to_owned();
+        for (key, value) in state.properties() {
+            name.push_str(&format!(" {key}={value}"));
+        }
+        found.insert(at, (name, record));
+    }
+    found
+}
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn a_stronghold_has_a_portal_that_eyes_can_open() {
+    let shelf = shelf();
+    let land = overworld(&shelf);
+    let site = nearest(&land, &shelf, "stronghold").unwrap();
+    let blocks = blocks_of(&shelf, &land, &site);
+    let frames: Vec<_> = blocks
+        .iter()
+        .filter(|(_, (name, _))| name.starts_with("end_portal_frame"))
+        .collect();
+    assert_eq!(frames.len(), 12);
+    let middle: Point =
+        std::array::from_fn(|axis| frames.iter().map(|(at, _)| at[axis]).sum::<i32>() / 12);
+    for (at, (name, _)) in frames {
+        // Every frame looks into the ring.
+        let look = if at[0] < middle[0] - 1 {
+            "east"
+        } else if at[0] > middle[0] + 1 {
+            "west"
+        } else if at[2] < middle[2] {
+            "south"
+        } else {
+            "north"
+        };
+        assert!(
+            name.contains(&format!("facing={look}")),
+            "{name} at {at:?}, {middle:?}"
+        );
+    }
+    let nests = blocks.values().filter(|(name, _)| name == "spawner");
+    assert!(nests.clone().count() == 1 && nests.clone().all(|(_, record)| *record));
+    // Rock closes around it, and the rooms are not full of it.
+    let air = blocks
+        .values()
+        .filter(|(name, _)| name == "cave_air")
+        .count();
+    let mut counts = BTreeMap::new();
+    for (name, _) in blocks.values() {
+        *counts.entry(name.split(' ').next().unwrap()).or_insert(0) += 1;
+    }
+    assert!(
+        air * 3 > blocks.len(),
+        "{air} of {}: {counts:?}",
+        blocks.len()
+    );
+}
+
+/// Walks through all rooms and names those that it cannot reach.
+fn unreached(shelf: &Shelf, land: &Generator, name: &str, seed: u64) -> Vec<String> {
+    let builder = land.builder().unwrap();
+    let view = land.land(&shelf.data);
+    let site = builder.plan(name, [200, 64, 200], seed, &view);
+    let site = site.unwrap().unwrap();
+    let bare = site
+        .chunks()
+        .map(|(x, z)| land.generate(x, z, &shelf.data).0);
+    let mut canvas = builder.canvas(bare).unwrap();
+    canvas.raise(&site).unwrap();
+    let ways = [
+        "air", "_door", "torch", "ladder", "button", "_slab", "_stairs", "cobweb",
+    ];
+    let open = |at: Point| {
+        let key = canvas.key(at).unwrap_or("minecraft:stone");
+        ways.iter().any(|end| key.ends_with(end))
+            && site.pieces.iter().any(|piece| piece.bounds.contains(at))
+    };
+    let named = |piece: &jigsaw::Piece| format!("{:?}", piece.element);
+    // As in the official game, a crossing may open another door than the one
+    // behind which its corridor begins.
+    let crossings = site.pieces.iter();
+    let crossings = crossings.filter(|piece| named(piece).contains("stronghold/crossing"));
+    let crossings: Vec<_> = crossings
+        .map(|piece| Bounds {
+            min: piece.bounds.min.map(|axis| axis - 1),
+            max: piece.bounds.max.map(|axis| axis + 1),
+        })
+        .collect();
+    let entrances = site.pieces.iter().enumerate().filter(|(index, piece)| {
+        let mut crossings = crossings.iter();
+        *index == 0 || crossings.any(|crossing| crossing.touches(&piece.bounds))
+    });
+    let mut next: Vec<_> = entrances
+        .flat_map(|(_, piece)| cells(&piece.bounds))
+        .filter(|at| open(*at))
+        .collect();
+    let mut seen: std::collections::BTreeSet<_> = next.iter().copied().collect();
+    while let Some(at) = next.pop() {
+        for side in zerqon_blocks::Direction::ALL {
+            let beside = shafts::beside(at, side);
+            if open(beside) && seen.insert(beside) {
+                next.push(beside);
+            }
+        }
+    }
+    let left = site.pieces.iter().filter(|piece| {
+        let mut inside = cells(&piece.bounds);
+        !inside.any(|at| seen.contains(&at))
+    });
+    left.map(named).collect()
+}
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn all_rooms_of_a_stronghold_are_joined() {
+    let shelf = shelf();
+    let land = overworld(&shelf);
+    for seed in 0..3 {
+        let left = unreached(&shelf, &land, "stronghold", seed);
+        assert!(left.is_empty(), "{seed}: {left:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn all_rooms_of_a_fortress_are_joined() {
+    let shelf = shelf();
+    let land = nether(&shelf);
+    for seed in 0..3 {
+        // A broken bridge may begin behind a wall.
+        let mut left = unreached(&shelf, &land, "fortress", seed);
+        left.retain(|name| !name.contains(halls::BROKEN_END));
+        assert!(left.is_empty(), "{seed}: {left:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn rails_follow_their_corridor() {
+    let shelf = shelf();
+    let land = overworld(&shelf);
+    let builder = land.builder().unwrap();
+    let (mut rails, mut planks) = (0, 0);
+    for seed in 0..4 {
+        let view = land.land(&shelf.data);
+        let site = builder
+            .plan("mineshaft", [0, 40, 0], seed, &view)
+            .unwrap()
+            .unwrap();
+        let bare = site
+            .chunks()
+            .map(|(x, z)| land.generate(x, z, &shelf.data).0);
+        let mut canvas = builder.canvas(bare).unwrap();
+        canvas.raise(&site).unwrap();
+        for piece in &site.pieces {
+            let [x, _, z] = [0, 1, 2].map(|axis| piece.bounds.max[axis] - piece.bounds.min[axis]);
+            for at in cells(&piece.bounds) {
+                let state = canvas
+                    .block(at)
+                    .and_then(|id| shelf.blocks.state(id).ok())
+                    .unwrap();
+                if state.key() == "minecraft:rail" {
+                    let shape = if x > z { "east_west" } else { "north_south" };
+                    assert_eq!(state.property("shape"), Some(shape));
+                    rails += 1;
+                }
+                planks += usize::from(state.key() == "minecraft:oak_planks");
+            }
+        }
+    }
+    assert!(rails > 20 && planks > 50, "{rails} {planks}");
+}
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn treasures_lie_below_the_ground() {
+    let shelf = shelf();
+    let land = overworld(&shelf);
+    let builder = land.builder().unwrap();
+    let view = land.land(&shelf.data);
+    for chunk in [[0, 0], [5, -3], [-8, 12], [30, 7]] {
+        let at = [chunk[0] * 16, 64, chunk[1] * 16];
+        let site = builder
+            .plan("buried_treasure", at, 1, &view)
+            .unwrap()
+            .unwrap();
+        let bare = land.generate(chunk[0], chunk[1], &shelf.data).0;
+        let mut canvas = builder.canvas([bare]).unwrap();
+        canvas.raise(&site).unwrap();
+        let is_chest = |at: &&Point| canvas.key(**at) == Some("minecraft:chest");
+        let chests: Vec<_> = canvas.touched.iter().filter(is_chest).collect();
+        assert_eq!(chests.len(), 1, "{chunk:?}");
+        let [x, y, z] = *chests[0];
+        assert_eq!([x, z], [at[0] + 9, at[2] + 9]);
+        // Nobody sees it from any side.
+        for side in zerqon_blocks::Direction::ALL {
+            let key = canvas.key(shafts::beside([x, y, z], side)).unwrap();
+            assert!(!key.ends_with("air") && key != "minecraft:water", "{key}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn strongholds_stand_in_rings() {
+    let shelf = shelf();
+    let library = shelf.library().unwrap();
+    let set = library
+        .sets
+        .iter()
+        .find(|set| set.name == "strongholds")
+        .unwrap();
+    let spots = set.placement.rings.as_ref().unwrap().spots(SEED);
+    assert_eq!(spots.len(), 128);
+    for spot in &spots[..3] {
+        let far = f64::from(spot.chunk[0]).hypot(f64::from(spot.chunk[1]));
+        assert!((87.0..=169.0).contains(&far), "{far}");
+    }
+    // java.util.Random with this seed gives the same first three places.
+    let angles: Vec<_> = spots[..3]
+        .iter()
+        .map(|spot| f64::from(spot.chunk[1]).atan2(f64::from(spot.chunk[0])))
+        .collect();
+    let apart = (angles[1] - angles[0]).rem_euclid(std::f64::consts::TAU);
+    assert!(
+        (apart - std::f64::consts::TAU / 3.0).abs() < 0.05,
+        "{apart}"
+    );
 }
 
 #[test]

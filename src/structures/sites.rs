@@ -1,10 +1,12 @@
 //! Where structures stand, by the same grid as in the official game.
 use super::{
+    halls::{self, Way},
     jigsaw::Piece,
     library::{
-        Adaptation, Element, Height, Jigsaw, Library, Placement, Plan, Processor, Rule, Set,
+        Adaptation, Element, Height, Jigsaw, Library, Placement, Plan, Processor, Rings, Rule, Set,
         Structure, Test,
     },
+    shafts,
     template::{Bounds, Mirror, Point, Turn, carry, parse_state},
 };
 use crate::{Result, loot::Dice};
@@ -23,6 +25,9 @@ pub(crate) trait Terrain {
     /// The lowest and the highest layer.
     fn heights(&self) -> [i32; 2];
 }
+
+/// The first layer above the sea.
+const SEA: i32 = zerqon_world::NORMAL_SEA_LEVEL + 1;
 
 /// Java's generator of chance, which decides about the grid.
 struct Chance(i64);
@@ -80,7 +85,7 @@ impl Chance {
 
 impl Placement {
     /// The chunk of one cell of the grid that may have a structure.
-    fn spot(&self, seed: u64, cell: [i32; 2]) -> [i32; 2] {
+    pub(super) fn spot(&self, seed: u64, cell: [i32; 2]) -> [i32; 2] {
         let mut chance = Chance::region(seed, cell[0], cell[1], self.salt);
         let span = (self.spacing - self.separation).max(1);
         let mut offset = || {
@@ -94,7 +99,7 @@ impl Placement {
         [cell[0] * self.spacing + x, cell[1] * self.spacing + z]
     }
 
-    fn lucky(&self, seed: u64, [x, z]: [i32; 2]) -> bool {
+    pub(super) fn lucky(&self, seed: u64, [x, z]: [i32; 2]) -> bool {
         if self.frequency >= 1.0 {
             return true;
         }
@@ -113,6 +118,71 @@ impl Placement {
 
     pub(super) fn cell(&self, chunk: [i32; 2]) -> [i32; 2] {
         chunk.map(|axis| axis.div_euclid(self.spacing))
+    }
+}
+
+/// A place on a ring, and the luck with which it looks for its biome.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Spot {
+    pub chunk: [i32; 2],
+    luck: i64,
+}
+
+impl Rings {
+    /// Every place around the middle of the world.
+    pub(super) fn spots(&self, seed: u64) -> Vec<Spot> {
+        let mut chance = Chance::new(seed as i64);
+        let whole = std::f64::consts::TAU;
+        let mut angle = chance.double() * whole;
+        let (mut spread, mut ring, mut placed) = (self.spread.max(1), 0, 0);
+        let mut spots = Vec::new();
+        for index in 0..self.count {
+            let distance = f64::from(4 * self.distance + self.distance * ring * 6)
+                + (chance.double() - 0.5) * f64::from(self.distance) * 2.5;
+            // Java rounds halves upwards.
+            let round = |value: f64| (value + 0.5).floor() as i32;
+            spots.push(Spot {
+                chunk: [round(angle.cos() * distance), round(angle.sin() * distance)],
+                luck: chance.long(),
+            });
+            angle += whole / f64::from(spread);
+            placed += 1;
+            if placed == spread {
+                ring += 1;
+                placed = 0;
+                spread += 2 * spread / (ring + 1);
+                spread = spread.min(self.count - index).max(1);
+                angle += chance.double() * whole;
+            }
+        }
+        spots
+    }
+
+    /// Moves a place to a biome that it prefers, if there is one nearby.
+    pub(super) fn settle(
+        &self,
+        spot: Spot,
+        terrain: &dyn Terrain,
+        data: &crate::game_data::GameData,
+    ) -> [i32; 2] {
+        let mut chance = Chance::new(spot.luck);
+        let [x, z] = spot.chunk.map(|axis| (axis * 16 + 8) >> 2);
+        let mut found = None;
+        let mut count = 0;
+        for dz in -28..=28 {
+            for dx in -28..=28 {
+                let at = [(x + dx) * 4, (z + dz) * 4];
+                let biome = terrain.biome(at[0], at[1]);
+                let mut wanted = self.preferred.iter();
+                if wanted.any(|(tag, name)| data.is_biome(biome, name, *tag)) {
+                    count += 1;
+                    if found.is_none() || chance.below(count) == 0 {
+                        found = Some(at.map(|axis| axis.div_euclid(16)));
+                    }
+                }
+            }
+        }
+        found.unwrap_or(spot.chunk)
     }
 }
 
@@ -201,7 +271,18 @@ impl Library {
                 Plan::Jigsaw(_) => true,
                 Plan::Own(kind, _) => matches!(
                     kind.as_str(),
-                    "igloo" | "shipwreck" | "ocean_ruin" | "nether_fossil" | "ruined_portal"
+                    "igloo"
+                        | "shipwreck"
+                        | "ocean_ruin"
+                        | "nether_fossil"
+                        | "ruined_portal"
+                        | "mineshaft"
+                        | "stronghold"
+                        | "fortress"
+                        | "desert_pyramid"
+                        | "jungle_temple"
+                        | "swamp_hut"
+                        | "buried_treasure"
                 ),
             })
     }
@@ -221,10 +302,25 @@ impl Library {
     }
 
     fn lives(&self, structure: &Structure, biome: &str, data: &crate::game_data::GameData) -> bool {
-        structure
-            .biomes
-            .iter()
-            .any(|(tag, name)| data.is_biome(biome, name, *tag))
+        let mut biomes = structure.biomes.iter();
+        biomes.any(|(tag, name)| data.is_biome(biome, name, *tag))
+    }
+
+    /// How many chunks the last piece of a set may be away from the first.
+    pub(super) fn reach(&self, set: &Set) -> i32 {
+        let kinds = set.structures.iter().filter_map(|(name, _)| {
+            Some(match &self.structures.get(name)?.plan {
+                Plan::Own(kind, _) => match kind.as_str() {
+                    "fortress" | "stronghold" => 9,
+                    "mineshaft" => 8,
+                    "nether_fossil" | "swamp_hut" | "jungle_temple" | "desert_pyramid" => 2,
+                    "buried_treasure" => 1,
+                    _ => 3,
+                },
+                Plan::Jigsaw(_) => super::REACH,
+            })
+        });
+        kinds.max().unwrap_or(0)
     }
 
     /// Whether the grid of a set has this chunk.
@@ -233,16 +329,15 @@ impl Library {
         placement.spot(seed, placement.cell(chunk)) == chunk && placement.lucky(seed, chunk)
     }
 
-    /// The structure of a set that begins in one cell of its grid.
+    /// The structure of a set that begins in one chunk of its grid.
     pub(super) fn site(
         &self,
         set: &Set,
-        cell: [i32; 2],
+        chunk: [i32; 2],
         seed: u64,
         terrain: &dyn Terrain,
         data: &crate::game_data::GameData,
     ) -> Result<Option<Site>> {
-        let chunk = set.placement.spot(seed, cell);
         if !set.placement.lucky(seed, chunk) {
             return Ok(None);
         }
@@ -472,6 +567,41 @@ impl Library {
                 Ok(vec![self.put(block, [px, ground, pz])?])
             }
             "ruined_portal" => self.ruined_portal(value, [x, z], terrain, dice),
+            "mineshaft" => {
+                let mesa = value["mineshaft_type"] == "mesa";
+                Ok(shafts::assemble([x, z], mesa, terrain, SEA, dice))
+            }
+            "stronghold" => Ok(halls::stronghold([x, z], SEA, terrain.heights()[0], dice)),
+            "fortress" => Ok(halls::fortress([x, z], dice)),
+            "buried_treasure" => {
+                let at = [x + 9, 90, z + 9];
+                let bounds = Bounds { min: at, max: at };
+                Ok(vec![halls::piece(Element::Treasure, bounds, Way::North)])
+            }
+            "desert_pyramid" | "jungle_temple" | "swamp_hut" => {
+                let (name, size) = match kind {
+                    "desert_pyramid" => ("temple/desert", [21, 15, 21]),
+                    "jungle_temple" => ("temple/jungle", [12, 10, 15]),
+                    _ => ("temple/swamp_hut", [7, 7, 9]),
+                };
+                let way = Way::any(dice);
+                let mut bounds = super::draw::alone([x, z], 0, size, way);
+                let (x, z) = (bounds.min[0]..=bounds.max[0], bounds.min[2]..=bounds.max[2]);
+                let ground = x.flat_map(|x| z.clone().map(move |z| [x, z]));
+                let ground: Vec<_> = ground.map(|[x, z]| terrain.surface(x, z) + 1).collect();
+                let y = if kind == "desert_pyramid" {
+                    // It stands on the lowest place and a bit deeper.
+                    ground.iter().min().copied().unwrap_or(64) - dice.below(3) as i32
+                } else {
+                    ground.iter().sum::<i32>() / ground.len().max(1) as i32
+                };
+                bounds = bounds.moved([0, y, 0]);
+                Ok(vec![halls::piece(
+                    Element::Drawn(name, Arc::from([])),
+                    bounds,
+                    way,
+                )])
+            }
             _ => Ok(Vec::new()),
         }
     }
@@ -730,6 +860,7 @@ mod tests {
             frequency: 1.0,
             method: "default".into(),
             away: None,
+            rings: None,
         };
         for x in -4..4 {
             for z in -4..4 {

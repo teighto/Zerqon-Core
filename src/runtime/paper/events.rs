@@ -536,7 +536,7 @@ impl State {
     }
 
     /// Puts items into the world as one stored change.
-    pub(in crate::runtime) async fn paper_items_drop(
+    pub(crate) async fn paper_items_drop(
         &self,
         dimension: Dimension,
         records: Vec<crate::drop_record::DropRecord>,

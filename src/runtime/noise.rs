@@ -11,7 +11,7 @@ pub(super) const PLAYER_SOUNDS: i32 = 7;
 /// Particles and the sound of a destroyed block.
 const DESTROYED: i32 = 2001;
 
-pub(super) struct Noise {
+pub(crate) struct Noise {
     at: [i32; 3],
     range: f64,
     packet: Bytes,
@@ -49,12 +49,22 @@ impl Noise {
     }
 
     /// An effect that the client knows by number.
-    pub(super) fn effect(at: [i32; 3], event: i32, data: i32, except: Option<Uuid>) -> Self {
+    pub(crate) fn effect(at: [i32; 3], event: i32, data: i32, except: Option<Uuid>) -> Self {
         Self {
             at,
             range: EVENT_RANGE,
             packet: crate::players::throwables::level_event(at.map(f64::from), event, data),
             except,
+        }
+    }
+
+    /// Something that a mob near this block does.
+    pub(crate) fn entity(at: [i32; 3], id: i32, event: u8) -> Self {
+        Self {
+            at,
+            range: EVENT_RANGE,
+            packet: crate::entity_packets::entity_event(id, event).into(),
+            except: None,
         }
     }
 
@@ -65,7 +75,7 @@ impl Noise {
     }
 
     /// A block of the registry id `kind` does something that only clients show.
-    pub(super) fn acted(at: [i32; 3], kind: i32, action: [u8; 2]) -> Self {
+    pub(crate) fn acted(at: [i32; 3], kind: i32, action: [u8; 2]) -> Self {
         let [x, y, z] = at.map(i64::from);
         let position = ((x & 0x3ff_ffff) << 38) | ((z & 0x3ff_ffff) << 12) | (y & 0xfff);
         let mut packet = vec![7];
@@ -202,6 +212,12 @@ impl Noise {
     }
 }
 
+/// The sound of an eye of ender that ends its flight.
+pub(crate) fn eye_sound(at: [i32; 3]) -> Bytes {
+    const NEUTRAL: i32 = 6;
+    sound_packet("minecraft:entity.ender_eye.death", NEUTRAL, at, [1.0, 1.0])
+}
+
 /// A sound in the middle of a block.
 pub(super) fn sound_packet(
     name: &str,
@@ -224,7 +240,7 @@ pub(super) fn sound_packet(
 }
 
 impl World {
-    pub(super) fn make_noise(&self, noises: &[Noise]) -> Result<()> {
+    pub(crate) fn make_noise(&self, noises: &[Noise]) -> Result<()> {
         if noises.is_empty() {
             return Ok(());
         }

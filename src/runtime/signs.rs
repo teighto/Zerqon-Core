@@ -60,7 +60,7 @@ impl World {
     }
 
     /// Changes what a block remembers, if it is still the same block, and shows it.
-    pub(super) async fn change_record(
+    pub(crate) async fn change_record(
         self: &Arc<Self>,
         position: [i32; 3],
         expected: u32,

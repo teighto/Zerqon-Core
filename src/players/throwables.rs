@@ -1,5 +1,6 @@
 //! Thrown items share a collision path, viewer index and session checks.
 //! from moving a new connection, a respawned player or a different dimension.
+mod eyes;
 mod impacts;
 mod orbs;
 use super::*;
@@ -15,6 +16,8 @@ pub(crate) enum Kind {
     Splash,
     Lingering,
     Wind,
+    /// An eye of ender, which looks for a stronghold.
+    Eye,
 }
 
 impl Kind {
@@ -27,6 +30,7 @@ impl Kind {
             "minecraft:splash_potion" => Self::Splash,
             "minecraft:lingering_potion" => Self::Lingering,
             "minecraft:wind_charge" => Self::Wind,
+            "minecraft:ender_eye" => Self::Eye,
             _ => return None,
         })
     }
@@ -46,6 +50,7 @@ impl Kind {
             Self::Wind => "minecraft:wind_charge",
             Self::Splash => "minecraft:splash_potion",
             Self::Lingering => "minecraft:lingering_potion",
+            Self::Eye => "minecraft:eye_of_ender",
         }
     }
     fn sound(self) -> &'static str {
@@ -57,6 +62,7 @@ impl Kind {
             Self::Wind => "minecraft:entity.wind_charge.throw",
             Self::Splash => "minecraft:entity.splash_potion.throw",
             Self::Lingering => "minecraft:entity.lingering_potion.throw",
+            Self::Eye => "minecraft:entity.ender_eye.launch",
         }
     }
 }
@@ -125,6 +131,8 @@ struct Flight {
     velocity: Point,
     viewers: HashSet<Session>,
     age: u16,
+    /// Where an eye of ender flies to.
+    target: Point,
 }
 
 pub(crate) struct Throwables {
@@ -187,6 +195,7 @@ impl Throwables {
                 velocity,
                 age: 0,
                 viewers: HashSet::new(),
+                target: position,
             });
         Ok(())
     }
@@ -235,6 +244,16 @@ impl Throwables {
         }
         let mut position = origin.eye;
         position[1] -= 0.1;
+        let mut target = position;
+        if object == Kind::Eye {
+            // It starts in the middle of the body.
+            position[1] -= 0.62;
+            velocity = [0.0; 3];
+            let Some(found) = state.eye_target(origin.dimension, position).await? else {
+                return Ok(false);
+            };
+            target = eyes::signal(position, found);
+        }
         let id = self.ids.next()?;
         let item = stack.with_count(1)?;
         if !inventory
@@ -259,6 +278,7 @@ impl Throwables {
             velocity,
             age: 0,
             viewers: HashSet::new(),
+            target,
         });
         drop(pending);
         let (_, delay) = object.cooldown();
@@ -435,6 +455,7 @@ impl Flight {
         let dimension = self.origin.dimension;
         if self.age >= 200
             || (self.owner != NOBODY
+                && self.object != Kind::Eye
                 && !state.players.throw_source(uuid, owner)?.is_some_and(|s| {
                     s.revision == self.origin.revision && s.dimension == dimension
                 }))
@@ -520,6 +541,9 @@ impl Flight {
             .players
             .dispatch_batches_in(Some(dimension), packets)?;
         self.age += 1;
+        if self.object == Kind::Eye {
+            return self.seek(state, hits);
+        }
         let start = self.position;
         let steps = (self.velocity.iter().map(|d| d.abs()).fold(0., f64::max) * 32.)
             .ceil()

@@ -1260,6 +1260,26 @@ fn pane(key: &str) -> bool {
     key.ends_with("_pane") || key.ends_with("_bars")
 }
 
+impl State<'_> {
+    /// Whether a fence or a pane reaches out to the block on this side.
+    pub fn joins(self, neighbor: State<'_>, direction: Direction) -> bool {
+        let same = if pane(self.key()) {
+            pane(neighbor.key()) || neighbor.key().ends_with("_wall")
+        } else {
+            neighbor.key().ends_with("_fence")
+                && (neighbor.key() == "minecraft:nether_brick_fence")
+                    == (self.key() == "minecraft:nether_brick_fence")
+        };
+        let gate = !pane(self.key())
+            && neighbor.key().ends_with("_fence_gate")
+            && neighbor
+                .property("facing")
+                .and_then(Direction::parse)
+                .is_some_and(|facing| facing.axis() != direction.axis());
+        same || gate || (!vanilla::never_joins(neighbor) && neighbor.sturdy(direction.opposite()))
+    }
+}
+
 fn fence_state<V: BlockView>(
     reads: &mut Reads<'_, V>,
     position: Position,
@@ -1276,22 +1296,7 @@ fn fence_state<V: BlockView>(
                 .relative(direction)
                 .ok_or(BuildError::OutOfBounds)?,
         )?;
-        let same = if pane(state.key()) {
-            pane(neighbor.key()) || neighbor.key().ends_with("_wall")
-        } else {
-            neighbor.key().ends_with("_fence")
-                && (neighbor.key() == "minecraft:nether_brick_fence")
-                    == (state.key() == "minecraft:nether_brick_fence")
-        };
-        let gate = !pane(state.key())
-            && neighbor.key().ends_with("_fence_gate")
-            && neighbor
-                .property("facing")
-                .and_then(Direction::parse)
-                .is_some_and(|facing| facing.axis() != direction.axis());
-        let connected = same
-            || gate
-            || (!vanilla::never_joins(neighbor) && neighbor.sturdy(direction.opposite()));
+        let connected = state.joins(neighbor, direction);
         properties.push((direction.name(), if connected { "true" } else { "false" }));
     }
     Ok(reads.catalog.with_properties(id, properties)?)

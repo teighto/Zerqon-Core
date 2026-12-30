@@ -68,6 +68,7 @@ pub(crate) mod daylight;
 mod mixed;
 pub(crate) mod nature;
 mod noise;
+pub(crate) use noise::{Noise, eye_sound};
 mod ore;
 pub mod paper;
 mod plugin_effects;
@@ -1941,6 +1942,18 @@ impl World {
         self.architect.get()
     }
 
+    /// The building whose own mobs appear here instead of those of the biome.
+    pub(crate) fn building_at(&self, at: [i32; 3], bricks: bool) -> Option<&'static str> {
+        let builder = self.generator.builder()?;
+        builder.inhabited(at, bricks, &self.land())
+    }
+
+    /// The names of the structures that have a room here.
+    pub(crate) fn structures_at(&self, at: [i32; 3]) -> Vec<String> {
+        let builder = self.generator.builder();
+        builder.map_or_else(Vec::new, |builder| builder.rooms_at(at, &self.land()))
+    }
+
     /// Whether new chunks get structures.
     pub(crate) fn has_structures(&self) -> bool {
         self.generator.builder().is_some()
@@ -1969,11 +1982,9 @@ impl World {
     }
 
     pub(crate) fn keep_newborn(&self, newborn: Vec<Newborn>) -> Result<()> {
-        self.new_chunks
-            .born
-            .lock()
-            .map_err(|_| "chunk list lock poisoned")?
-            .extend(newborn);
+        let list = self.new_chunks.born.lock();
+        let mut list = list.map_err(|_| "chunk list lock poisoned")?;
+        enqueue(&mut list, newborn);
         Ok(())
     }
 
@@ -2613,11 +2624,19 @@ fn load_or_generate(
         let list = new_chunks.born.lock();
         let mut list =
             list.map_err(|_| zerqon_world::WorldError::Corrupt("chunk list poisoned"))?;
-        if list.len() < 4096 {
-            list.extend(born);
-        }
+        enqueue(&mut list, born);
     }
     Ok(chunk)
+}
+
+/// The most inhabitants that wait for their chunk.
+const MAX_NEWBORN: usize = 4096;
+
+/// Those that have waited longest make room, because their chunk is far away by now.
+fn enqueue(list: &mut Vec<Newborn>, newborn: Vec<Newborn>) {
+    list.extend(newborn);
+    let excess = list.len().saturating_sub(MAX_NEWBORN);
+    list.drain(..excess);
 }
 
 /// Chunks that nobody has seen before and that begin with animals.

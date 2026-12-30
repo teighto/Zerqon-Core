@@ -1114,6 +1114,8 @@ async fn play(
     let mut last_hit: Option<Instant> = None;
     let mut elytra_wear = None;
     let mut throw_cooldowns = [0u64; 3];
+    // An eye does not fly away when its owner looks at a portal frame.
+    let mut frame_click = None;
     let boundary_notice = false;
     let rate_start = Instant::now();
     let packet_count = 0u32;
@@ -1992,7 +1994,9 @@ async fn play(
                 {
                     let tick = state.tick.load(std::sync::atomic::Ordering::Acquire);
                     let (group, delay) = kind.cooldown();
-                    if tick >= throw_cooldowns[group] {
+                    let framed = kind == crate::players::throwables::Kind::Eye
+                        && frame_click.is_some_and(|click| tick <= click + 2);
+                    if tick >= throw_cooldowns[group] && !framed {
                         let launched = output
                             .wait(
                                 &mut play,
@@ -2267,6 +2271,9 @@ async fn play(
                         request.block.x.div_euclid(16),
                         request.block.z.div_euclid(16),
                     ));
+                if reachable && state.is_portal_frame(dimension, request.block)? {
+                    frame_click = Some(state.tick.load(std::sync::atomic::Ordering::Acquire));
+                }
                 if reachable && state.spawn_protects(profile.uuid, dimension, request.block)? {
                     let refused = Err("The spawn is protected".into());
                     item_response(refused, &state, inventory, &mut writer).await?;
@@ -2381,11 +2388,10 @@ async fn play(
                         match output
                             .wait(
                                 &mut play,
-                                mobs.use_spawn_egg(
+                                mobs.use_egg_on(
                                     (profile.uuid, registration.id()),
-                                    hand,
                                     inventory,
-                                    crate::mobs::EggTarget::Block(request.clone()),
+                                    &request,
                                 ),
                             )
                             .await?

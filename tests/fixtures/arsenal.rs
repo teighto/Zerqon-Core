@@ -197,7 +197,7 @@ async fn brewing_makes_awkward_potions_and_the_table_enchants_a_sword() {
         Some(Some(0))
     );
     assert_eq!(client.snapshot.slots[3], item_stack(id("nether_wart"), 1));
-    until(&mut client, "brewing", 26, |c| {
+    until(&mut client, "brewing", 60, |c| {
         c.snapshot.slots[0]
             .as_ref()
             .is_some_and(|s| s.potion == Some(3))

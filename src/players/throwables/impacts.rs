@@ -39,10 +39,19 @@ pub(super) enum Action {
     Hatch(Dimension, Point, u8),
     Potion(Dimension, Point, EffectsList, bool),
     Extinguish(Dimension, Point),
+    /// An item that falls down.
+    Drop(Dimension, Point, ItemStack),
 }
 impl Action {
     pub(super) async fn run(self, state: &State) -> Result<()> {
         match self {
+            Self::Drop(dim, at, stack) => {
+                let key = zerqon_world::DropKey::new(Uuid::new_v4());
+                let cell = at.map(|axis| axis.floor() as i32);
+                let mut record = crate::item_drops::mined_record(key, stack, cell);
+                record.position = at;
+                state.paper_items_drop(dim, vec![record]).await?;
+            }
             Self::Hatch(dim, at, count) => {
                 if let Some(mobs) = state.mobs_in(dim) {
                     for _ in 0..count {
@@ -131,6 +140,16 @@ impl Impact {
         actions: &mut Vec<Action>,
     ) -> Result<()> {
         match self.kind {
+            Kind::Eye => {
+                let at = self.at.map(|axis| axis.floor() as i32);
+                self.send(state, crate::runtime::eye_sound(at))?;
+                // One in five breaks.
+                if Uuid::new_v4().as_u128().is_multiple_of(5) {
+                    self.send(state, event(self.at, 2003, 0))?;
+                } else {
+                    actions.push(Action::Drop(self.dim, self.at, self.item.clone()));
+                }
+            }
             Kind::Experience => {
                 self.send(state, event(self.at, 2002, 0x385dc6))?;
                 let seed = Uuid::new_v4().as_u128();
