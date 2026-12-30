@@ -522,7 +522,11 @@ impl State {
             found.push(Entity {
                 uuid: serde_json::from_value(view["uuid"].clone())?,
                 id: view["id"].as_i64().unwrap_or_default() as i32,
-                name: super::gameplay::title(shown),
+                name: view["custom_name"]
+                    .as_str()
+                    .or_else(|| view["custom_name"]["text"].as_str())
+                    .filter(|name| !name.is_empty())
+                    .map_or_else(|| super::gameplay::title(shown), str::to_owned),
                 kind: kind.to_owned(),
                 dimension,
                 xyz: [number("x"), number("y"), number("z")],

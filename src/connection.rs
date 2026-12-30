@@ -1558,10 +1558,14 @@ async fn play(
                 }
                 let actor = (profile.uuid, registration.id());
                 let vehicle = if can_interact {
-                    match output
-                        .wait(&mut play, state.use_vehicle(actor, target, hand, inventory))
-                        .await?
-                    {
+                    let used = async {
+                        let click = (hand, location[1]);
+                        match state.use_vehicle(actor, target, hand, inventory).await? {
+                            None => state.use_prop(actor, target, click, inventory).await,
+                            used => Ok(used),
+                        }
+                    };
+                    match output.wait(&mut play, used).await? {
                         Ok(vehicle) => vehicle,
                         Err(error) => {
                             tracing::debug!(%error, "Vehicle interaction rejected");
@@ -2473,6 +2477,26 @@ async fn play(
                         }
                         Err(error) => Err(error),
                     }
+                } else if mode.builds() && state.holds_prop(inventory, request.hand)? {
+                    let actor = (profile.uuid, registration.id());
+                    match output
+                        .wait(&mut play, state.place_prop(actor, inventory, &request))
+                        .await?
+                    {
+                        Ok(true) => {
+                            let hand = request.hand;
+                            state
+                                .players
+                                .swing(profile.uuid, registration.id(), hand, false)?;
+                            Ok(())
+                        }
+                        Ok(false) => {
+                            output
+                                .wait(&mut play, edit(BlockInteraction::Place(request)))
+                                .await?
+                        }
+                        Err(error) => Err(error),
+                    }
                 } else if mode.builds()
                     && let Some(stack) = inventory.held_stack(request.hand)?
                     && zerqon_entities::MobKind::from_spawn_egg(&inventory.item_key(&stack)?)
@@ -2578,7 +2602,10 @@ async fn play(
                         Some(landed) => Some(landed),
                         None => {
                             let actor = (profile.uuid, registration.id());
-                            state.hit_vehicle(actor, target, &terrain).await?
+                            match state.hit_vehicle(actor, target, &terrain).await? {
+                                None => state.hit_prop(actor, target, &terrain).await?,
+                                struck => struck,
+                            }
                         }
                     };
                     let landed = match struck {

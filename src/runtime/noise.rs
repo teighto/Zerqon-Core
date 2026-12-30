@@ -33,7 +33,7 @@ impl Noise {
         }
     }
 
-    pub(super) fn sound(
+    pub(crate) fn sound(
         name: &str,
         source: i32,
         at: [i32; 3],
@@ -45,6 +45,26 @@ impl Noise {
             range: 16.0 * f64::from(volume.max(1.0)),
             packet: sound_packet(name, source, at, [volume, pitch]),
             except,
+        }
+    }
+
+    /// Splinters of a block that fly out of the middle of something.
+    pub(crate) fn splinters(from: [f64; 3], spread: [f32; 3], kind: i32, block: u32) -> Self {
+        let mut packet = vec![48, 0, 0];
+        for axis in from {
+            packet.extend_from_slice(&axis.to_be_bytes());
+        }
+        for value in spread.into_iter().chain([0.05]) {
+            packet.extend_from_slice(&value.to_be_bytes());
+        }
+        packet.extend_from_slice(&10_i32.to_be_bytes());
+        put_varint(kind, &mut packet);
+        put_varint(block as i32, &mut packet);
+        Self {
+            at: from.map(|axis| axis.floor() as i32),
+            range: 32.0,
+            packet: packet.into(),
+            except: None,
         }
     }
 

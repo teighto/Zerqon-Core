@@ -107,6 +107,8 @@ pub struct GameData {
     item_tags: NamedTags,
     container_types: [Option<i32>; 12],
     songs: BTreeMap<String, Song>,
+    /// Width and height of every painting in blocks.
+    paintings: BTreeMap<String, [i32; 2]>,
 }
 
 /// A song that a jukebox plays.
@@ -210,6 +212,24 @@ impl GameData {
         let entries = self.looks.get(registry)?;
         entries.get(&format!("minecraft:{name}")).copied()
     }
+    pub(crate) fn has_painting(&self, name: &str) -> bool {
+        self.paintings.contains_key(name)
+    }
+    /// Width and height of a painting in blocks.
+    pub(crate) fn painting(&self, name: &str) -> [i32; 2] {
+        self.paintings.get(name).copied().unwrap_or([1, 1])
+    }
+    /// The paintings that appear when somebody hangs one up.
+    pub(crate) fn paintings(&self) -> impl Iterator<Item = (&str, [i32; 2])> {
+        // These four exist only for commands.
+        let hidden = |name: &str| {
+            let name = name.trim_start_matches("minecraft:");
+            matches!(name, "earth" | "fire" | "water" | "wind")
+        };
+        let all = self.paintings.iter();
+        all.map(|(name, size)| (name.as_str(), *size))
+            .filter(move |(name, _)| !hidden(name))
+    }
     pub fn entity_type(&self, name: &str) -> Option<i32> {
         self.entity_types.get(name).copied()
     }
@@ -294,6 +314,19 @@ impl GameData {
             items: ids("minecraft:item")?,
             entity_types: ids("minecraft:entity_type")?,
         });
+        let paintings = registry_data
+            .registries
+            .iter()
+            .filter(|registry| registry.name == "minecraft:painting_variant")
+            .flat_map(|registry| &registry.entries)
+            .map(|entry| {
+                let side = |key: &str| {
+                    let side = entry.data.get(key).and_then(serde_json::Value::as_i64);
+                    side.map_or(1, |side| side.clamp(1, 16) as i32)
+                };
+                (entry.id.clone(), [side("width"), side("height")])
+            })
+            .collect();
         let mut songs = BTreeMap::new();
         for (id, entry) in registry_data
             .registries
@@ -492,6 +525,7 @@ impl GameData {
                 .collect(),
             item_tags,
             block_entity_states,
+            paintings,
             songs,
             container_types,
             flat,

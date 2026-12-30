@@ -2,23 +2,23 @@
 use super::commands::{all, answering, until};
 use super::*;
 
-const SET: &str = "Changed the block at";
-const FILLED: &str = "Successfully filled";
+pub(super) const SET: &str = "Changed the block at";
+pub(super) const FILLED: &str = "Successfully filled";
 
 /// A floor in the air with nothing else around.
-async fn start(directory: &std::path::Path, mode: &str) -> (Server, Client) {
+pub(super) async fn start(directory: &std::path::Path, mode: &str) -> (Server, Client) {
     let mut server = Server::start_in_mode(directory, mode);
     let client = Client::join(&server.address, "Driver").await;
     all(&mut server, &[("fill -4 99 -4 28 99 28 stone", FILLED)]).await;
     (server, client)
 }
 
-fn found(kind: &str, more: &str) -> String {
+pub(super) fn found(kind: &str, more: &str) -> String {
     format!("execute if entity @e[type={kind}{more}]")
 }
 
 /// The number of an entity that was just put into the world.
-async fn appears(client: &mut Client, kind: i32) -> i32 {
+pub(super) async fn appears(client: &mut Client, kind: i32) -> i32 {
     timeout(Duration::from_secs(10), async {
         loop {
             let (id, body) = client.read().await;
@@ -58,14 +58,14 @@ async fn carries(client: &mut Client, vehicle: i32, riders: &[i32]) {
     .unwrap_or_else(|_| panic!("vehicle {vehicle} never carried {riders:?}"));
 }
 
-async fn click(client: &mut Client, target: i32, sneaking: bool) {
+pub(super) async fn click(client: &mut Client, target: i32, sneaking: bool) {
     let mut body = Vec::new();
     put_varint(target, &mut body);
     body.extend_from_slice(&[0, 0, u8::from(sneaking)]);
     client.send(26, &body).await;
 }
 
-async fn put_player(server: &mut Server, client: &mut Client, at: [f64; 3]) {
+pub(super) async fn put_player(server: &mut Server, client: &mut Client, at: [f64; 3]) {
     server.command(&format!("tp Driver {:?} {:?} {:?}", at[0], at[1], at[2]));
     client.position = [f64::NAN; 3];
     timeout(Duration::from_secs(8), async {
@@ -78,7 +78,7 @@ async fn put_player(server: &mut Server, client: &mut Client, at: [f64; 3]) {
     .expect("teleport");
 }
 
-fn entity_types() -> impl Fn(&str) -> i32 {
+pub(super) fn entity_types() -> impl Fn(&str) -> i32 {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(".cache/vanilla/26.3/generated/reports/registries.json");
     let registries: serde_json::Value =
@@ -488,6 +488,8 @@ async fn players_place_ride_open_and_break_carts() {
     // Joining may already have read the packet, so go away and come back.
     put_player(&mut server, &mut client, [300.5, 120.0, 0.5]).await;
     client.ordered_snapshot().await;
+    // The server has to notice that the player is far away.
+    answering(&mut client, server.live_through(20)).await;
     server.command("tp Driver 8.5 100.0 2.5");
     let chest = appears(&mut client, types("chest_minecart")).await;
     answering(&mut client, async {

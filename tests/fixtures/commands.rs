@@ -881,6 +881,16 @@ async fn biomes_can_be_painted_and_stay() {
                 "fillbiome 0 -64 0 200 200 200 desert",
                 "Too many blocks in the specified volume (maximum 32768",
             ),
+            // No rule lets one command take the whole world.
+            (
+                "gamerule max_block_modifications 2147483647",
+                "is now set to",
+            ),
+            (
+                "fillbiome -4000 -64 -4000 4000 300 4000 desert",
+                "Too many blocks in the specified volume (maximum 1048576",
+            ),
+            ("gamerule max_block_modifications 32768", "is now set to"),
             // Five by three by three cells, in two chunks.
             (
                 "fillbiome 17 70 9 0 60 0 desert",

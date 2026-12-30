@@ -56,6 +56,8 @@ struct LiveMobs {
     visible: HashMap<Observer, Visibility>,
     last_head: BTreeMap<i32, u8>,
     arrows: Vec<Arrow>,
+    /// What arrows may hit in the next tick besides players and mobs.
+    things: projectiles::Things,
     dirty: bool,
     /// Who fed an animal last.
     feeders: HashMap<i32, Uuid>,
@@ -331,6 +333,18 @@ impl Mobs {
         Ok(live.engine.entities().map(plugin_entity).collect())
     }
 
+    /// Whether anything flies that could hit something.
+    pub(crate) fn shooting(&self) -> Result<bool> {
+        let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
+        Ok(live.arrows.iter().any(Arrow::flies))
+    }
+
+    pub(crate) fn show_things(&self, things: projectiles::Things) -> Result<()> {
+        let mut live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
+        live.things = things;
+        Ok(())
+    }
+
     /// What the mobs did in this tick and the server still has to carry out.
     pub(crate) fn take_tasks(&self) -> Result<Tasks> {
         let mut tasks = self.tasks.lock().map_err(|_| "mob task lock poisoned")?;
@@ -595,6 +609,7 @@ impl Mobs {
                 visible: HashMap::new(),
                 last_head: BTreeMap::new(),
                 arrows: Vec::new(),
+                things: Vec::new(),
                 dirty: false,
                 feeders: HashMap::new(),
                 shops: Default::default(),
@@ -985,6 +1000,7 @@ impl Mobs {
         {
             let mut known = self.tasks.lock().map_err(|_| "mob task lock poisoned")?;
             known.throws.extend(tasks.throws);
+            known.struck.extend(tasks.struck);
             known.sparks.extend(tasks.sparks);
             known.gifts.extend(tasks.gifts);
         }
@@ -2594,6 +2610,7 @@ mod tests {
                 visible: HashMap::new(),
                 last_head: BTreeMap::new(),
                 arrows: Vec::new(),
+                things: Vec::new(),
                 dirty: false,
                 feeders: HashMap::new(),
                 shops: Default::default(),

@@ -439,9 +439,7 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
     if running
         && !*state.shutdown.borrow()
         && let Some(mobs) = &state.mobs
-        && let Err(error) = mobs
-            .tick_with_inventory(tick, state.inventories.as_deref())
-            .await
+        && let Err(error) = state.run_mobs(mobs, tick).await
     {
         if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
             cancellation = Some(error);
@@ -481,6 +479,7 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             }
             let overworld = zerqon_world::Dimension::Overworld;
             state.tick_vehicles(overworld, tick).await?;
+            state.tick_props(overworld, tick).await?;
             let candidates = drops.tick(tick).await?;
             for (uuid, id, key) in candidates {
                 state.pickup_item(uuid, id, key).await?;
@@ -500,10 +499,7 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             break;
         }
         if let Some(mobs) = &realm.mobs {
-            if let Err(error) = mobs
-                .tick_with_inventory(tick, state.inventories.as_deref())
-                .await
-            {
+            if let Err(error) = state.run_mobs(mobs, tick).await {
                 failures.push(format!("{} mob tick: {error}", realm.world.dimension.key()));
             }
             if let Some(tnt) = &realm.tnt
@@ -523,6 +519,7 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
                     state.settle_mobs(mobs, drops).await?;
                 }
                 state.tick_vehicles(realm.world.dimension, tick).await?;
+                state.tick_props(realm.world.dimension, tick).await?;
                 for (uuid, id, key) in drops.tick(tick).await? {
                     state.pickup_item(uuid, id, key).await?;
                 }

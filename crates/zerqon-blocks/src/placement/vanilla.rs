@@ -140,7 +140,8 @@ impl State<'_> {
     pub(super) fn covers_top(self) -> bool {
         self.face_full(Direction::Up)
     }
-    pub(super) fn solid(self) -> bool {
+    /// Whether frames and paintings hold on to it.
+    pub fn solid(self) -> bool {
         self.fact(24)
     }
     pub fn solid_render(self) -> bool {

@@ -418,6 +418,22 @@ pub fn arrow_in_ground(id: i32) -> Vec<u8> {
     packet
 }
 
+/// An entity that stands or hangs still. `data` is the side that it faces.
+pub fn add_still(
+    id: i32,
+    uuid: Uuid,
+    type_id: i32,
+    position: [f64; 3],
+    [yaw, pitch]: [f32; 2],
+    data: i32,
+) -> Result<Vec<u8>, EntityPacketError> {
+    validate_transform(id, position, yaw, pitch)?;
+    let mut packet = entity_header(id, uuid, type_id, position);
+    packet.extend_from_slice(&[0, angle(pitch), angle(yaw), angle(yaw)]);
+    put_varint(data, &mut packet);
+    Ok(packet)
+}
+
 pub fn add_projectile(
     id: i32,
     uuid: Uuid,

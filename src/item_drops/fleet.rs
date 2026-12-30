@@ -52,6 +52,12 @@ impl Fleet {
         self.berths.len()
     }
 
+    pub(super) fn bodies(&self) -> impl Iterator<Item = (i32, Aabb)> {
+        let here = |berth: &&Berth| berth.vehicle.away.is_none();
+        let berths = self.berths.values().filter(here);
+        berths.map(|berth| (berth.id, berth.vehicle.bounds()))
+    }
+
     fn by_id(&mut self, id: i32) -> Option<(DropKey, &mut Berth)> {
         let found = self.berths.iter_mut().find(|(_, berth)| berth.id == id);
         found.map(|(key, berth)| (*key, berth))
@@ -65,7 +71,7 @@ impl Fleet {
 }
 
 /// How much of the memory for items a record takes.
-fn cost(data: &zerqon_world::DropData) -> usize {
+pub(super) fn cost(data: &zerqon_world::DropData) -> usize {
     data.data.len().saturating_mul(2).saturating_add(4096)
 }
 
@@ -875,7 +881,7 @@ impl ItemDrops {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let revision = self.commit_fleet(live, &writes)?;
+            let revision = self.commit_records(live, &writes)?;
             for write in &writes {
                 live.settle(write);
                 if write.replacement.is_some() {
@@ -892,15 +898,14 @@ impl ItemDrops {
         Ok(())
     }
 
-    fn commit_fleet(&self, live: &Live, writes: &[DropWrite]) -> Result<u64> {
+    pub(super) fn commit_records(&self, live: &Live, writes: &[DropWrite]) -> Result<u64> {
         let storage = self.world.storage();
         let keys: Vec<_> = writes.iter().map(|write| write.key).collect();
         let reads = storage.snapshot_domain(&[], &[], &keys)?;
         let known = |key: DropKey| {
-            live.fleet
-                .berths
-                .get(&key)
-                .map_or(0, |berth| berth.revision)
+            let berth = live.fleet.berths.get(&key);
+            let vehicle = berth.map(|berth| berth.revision);
+            vehicle.or_else(|| live.gallery.revision(key)).unwrap_or(0)
         };
         if reads
             .drops
@@ -908,7 +913,7 @@ impl ItemDrops {
             .any(|read| known(read.key()) != read.revision())
         {
             self.world.stop_after_storage_failure();
-            return Err("vehicle records changed outside the simulation".into());
+            return Err("entity records changed outside the simulation".into());
         }
         let receipt = storage
             .commit_domain(Uuid::new_v4(), &reads, &[], &[], writes)
@@ -1094,7 +1099,7 @@ impl ItemDrops {
         self.world
             .execute(move || {
                 let write = lease.stage_vehicle(key, vehicle)?;
-                let revision = service.commit_fleet(&lease.live, &[write])?;
+                let revision = service.commit_records(&lease.live, &[write])?;
                 lease.publish_new(revision)?;
                 Ok((lease.live.fleet.berths[&key].id, key.uuid))
             })
@@ -1441,7 +1446,7 @@ impl DropLease {
                     Err(error) => return Err(error),
                 }
             }
-            let revision = service.commit_fleet(&self.live, &writes)?;
+            let revision = service.commit_records(&self.live, &writes)?;
             self.live.settle(&writes[0]);
             self.live.fleet.forget(&service.players, key)?;
             self.publish_new(revision)?;

@@ -159,7 +159,7 @@ impl State {
         Ok(held.is_some_and(|(kind, _)| kind.boat() == boat))
     }
 
-    fn terrain_of(&self, dimension: Dimension) -> Result<Ground> {
+    pub(super) fn terrain_of(&self, dimension: Dimension) -> Result<Ground> {
         let world = self.world_in(dimension).ok_or("World unavailable")?;
         Ok(Ground {
             chunks: world.chunk_index()?,
@@ -258,7 +258,7 @@ impl State {
 }
 
 /// How far a point is from a body.
-fn distance(from: [f64; 3], body: &zerqon_blocks::Aabb) -> f64 {
+pub(super) fn distance(from: [f64; 3], body: &zerqon_blocks::Aabb) -> f64 {
     (0..3)
         .map(|axis| (from[axis] - from[axis].clamp(body.min[axis], body.max[axis])).powi(2))
         .sum::<f64>()

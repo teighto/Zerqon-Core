@@ -347,6 +347,7 @@ fn mobs() -> impl Iterator<Item = (&'static str, &'static str)> {
         .map(zerqon_entities::MobKind::identifier)
         .chain(["minecraft:tnt"])
         .chain(zerqon_entities::VEHICLES)
+        .chain(zerqon_entities::PROPS)
         .map(|name| (name.trim_start_matches("minecraft:"), name))
 }
 

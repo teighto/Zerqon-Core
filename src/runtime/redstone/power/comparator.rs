@@ -14,12 +14,17 @@ pub(in crate::runtime::redstone) struct Signals<'a> {
     pub crowds: &'a HashMap<Pos, u8>,
     /// How full the carts on detector rails are.
     pub carts: &'a HashMap<Pos, u8>,
+    /// What the item frames say.
+    pub frames: &'a Frames,
     pub data: &'a crate::game_data::GameData,
     pub items: Option<&'a ItemCatalog>,
     pub world: Uuid,
     /// Whether power lights TNT.
     pub explosive: bool,
 }
+
+/// The signals of item frames by their cell and the side that they face.
+pub(in crate::runtime) type Frames = HashMap<(Pos, u8), u8>;
 
 /// The reading of blocks that show their content in the block state.
 fn shown(state: Block<'_>) -> Option<u8> {
@@ -213,7 +218,10 @@ impl<'a> Circuit<'a> {
             input = value;
         } else if input < 15
             && block.is_some_and(|s| s.conducts_redstone())
-            && let Some(value) = self.content(step(behind, rear), rear)
+            && let beyond = step(behind, rear)
+            && let Some(value) = self
+                .content(beyond, rear)
+                .max(self.signals.frames.get(&(beyond, rear.id())).copied())
         {
             input = value;
         }

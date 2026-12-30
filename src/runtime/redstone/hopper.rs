@@ -582,7 +582,9 @@ impl World {
                 .lock()
                 .map_err(|_| "trapped chests poisoned")?;
             let carts = self.redstone.carts.lock().map_err(|_| "carts poisoned")?;
+            let frames = power::Frames::new();
             let inputs = power::Signals {
+                frames: &frames,
                 carts: &carts,
                 playing: &playing,
                 crowds: &crowds,

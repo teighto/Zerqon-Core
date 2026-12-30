@@ -1,9 +1,11 @@
-"""Runs a test command, passes its output on and names every failed test in the
-annotations of GitHub Actions, where they can be read without the whole log."""
+"""Runs a command, passes its output on and names every failed test in the
+annotations of GitHub Actions, where they can be read without the whole log.
+If something else failed, the annotation shows the end of the output."""
 import re
 import subprocess
 import sys
 
+END = 25
 MOST = 9  # GitHub shows ten annotations of a step, one is its exit code.
 
 
@@ -19,11 +21,11 @@ def failures(lines):
             name = None
         elif name and line.strip():
             found[name].append(line)
-    return found
+    return found or {"The command failed": [line for line in lines if line.strip()][-END:]}
 
 
 def annotation(name, lines):
-    text = "\n".join(lines)[:3000]
+    text = "\n".join(lines)[:4000]
     for sign, code in (("%", "%25"), ("\r", "%0D"), ("\n", "%0A")):
         text = text.replace(sign, code)
     title = name.replace("%", "%25").replace(":", "%3A").replace(",", "%2C")

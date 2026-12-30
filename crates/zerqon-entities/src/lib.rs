@@ -17,6 +17,19 @@ pub use extra::{Extra, Offer, Trade};
 pub use husbandry::{AnimalAction, WOOL};
 mod navigation;
 pub use effects::MobEffect;
+/// What only stands or hangs somewhere.
+pub const PROPS: [&str; 10] = [
+    "minecraft:item_frame",
+    "minecraft:glow_item_frame",
+    "minecraft:painting",
+    "minecraft:armor_stand",
+    "minecraft:end_crystal",
+    "minecraft:text_display",
+    "minecraft:block_display",
+    "minecraft:item_display",
+    "minecraft:interaction",
+    "minecraft:marker",
+];
 /// Minecarts and boats, which the server moves itself.
 pub const VEHICLES: [&str; 27] = [
     "minecraft:minecart",

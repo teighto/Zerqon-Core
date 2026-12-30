@@ -263,8 +263,10 @@ async fn live_completion_tracks_online_names_and_operator_changes() {
     assert_eq!(find(&tree, "execute run").unwrap().redirect, Some(0));
     let again = find(&tree, "execute as targets").unwrap().redirect.unwrap();
     assert_eq!(tree[again].name, "execute");
-    server.command("scoreboard objectives add kills dummy");
-    server.command("team add red");
+    server
+        .confirmed("scoreboard objectives add kills dummy", "[kills]")
+        .await;
+    server.confirmed("team add red", "[red]").await;
     complete(
         &mut player,
         "/execute as @a[limit=1] at @s run gamem",

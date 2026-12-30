@@ -179,6 +179,8 @@ pub(super) struct Queue {
     crowds: Mutex<HashMap<Pos, u8>>,
     /// How full the carts on detector rails are.
     carts: Mutex<HashMap<Pos, u8>>,
+    /// What the item frames tell comparators.
+    frames: Mutex<power::Frames>,
     detectors: Mutex<sources::Detectors>,
 }
 
@@ -475,6 +477,34 @@ impl World {
         self.tick_dispensers(state, tick).await
     }
 
+    /// Remembers what the item frames say, and wakes the comparators of those
+    /// that changed. A comparator reads a frame behind a solid block.
+    pub(crate) fn read_frames(&self, now: power::Frames) -> Result<()> {
+        let mut frames = self.redstone.frames.lock().map_err(|_| "frames poisoned")?;
+        if *frames == now {
+            return Ok(());
+        }
+        let places = frames.keys().chain(now.keys());
+        let changed: BTreeSet<_> = places
+            .filter(|place| frames.get(*place) != now.get(*place))
+            .copied()
+            .collect();
+        *frames = now;
+        drop(frames);
+        let mut queue = self
+            .redstone
+            .pending
+            .lock()
+            .map_err(|_| "redstone queue poisoned")?;
+        for (cell, facing) in changed {
+            let back = Direction::from_id(facing).map(Direction::opposite);
+            if let Some(back) = back.filter(|back| back.horizontal()) {
+                queue.push(step(step(cell, back), back));
+            }
+        }
+        Ok(())
+    }
+
     /// Wakes the comparators whose container has a new record.
     fn watch_containers(&self, blocks: &Catalog) -> Result<()> {
         let positions: Vec<_> = {
@@ -597,7 +627,13 @@ impl World {
                     .lock()
                     .map_err(|_| "trapped chests poisoned")?;
                 let carts = world.redstone.carts.lock().map_err(|_| "carts poisoned")?;
+                let frames = world
+                    .redstone
+                    .frames
+                    .lock()
+                    .map_err(|_| "frames poisoned")?;
                 let signals = power::Signals {
+                    frames: &frames,
                     carts: &carts,
                     playing: &playing,
                     crowds: &crowds,

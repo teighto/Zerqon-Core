@@ -77,6 +77,7 @@ struct Details {
     mobs: HashMap<i32, serde_json::Value>,
     items: HashMap<i32, crate::drop_record::DropRecord>,
     vehicles: HashMap<i32, crate::vehicles::Vehicle>,
+    props: HashMap<i32, crate::props::Prop>,
 }
 
 impl State {
@@ -253,6 +254,7 @@ impl State {
         if let Some(drops) = self.drops_in(dimension) {
             details.items = drops.records().await;
             details.vehicles = drops.vehicles().await;
+            details.props = drops.props().await;
         }
         Ok(details)
     }
@@ -298,6 +300,10 @@ impl State {
                 ("OnGround", Nbt::Byte(i8::from(record.on_ground))),
                 ("Motion", doubles(record.velocity)),
             ]));
+        }
+        if let Some(prop) = details.props.get(&entity.id) {
+            let items = self.items.as_ref().ok_or("Items are unavailable")?;
+            data.append(&mut prop.nbt(items)?);
         }
         if let Some(vehicle) = details.vehicles.get(&entity.id) {
             use crate::vehicles::Body;
@@ -440,13 +446,49 @@ impl State {
         Ok(())
     }
 
+    /// Everything but the tags of a frame, painting, stand, crystal or display.
+    async fn prop_write(&self, entity: &Entity, fields: &[String], new: &Nbt) -> Result<()> {
+        let drops = self
+            .drops_in(entity.dimension)
+            .ok_or("Entities unavailable")?;
+        let change = |prop: &mut crate::props::Prop, words: &crate::props::Lexicon<'_>| {
+            for field in fields {
+                let value = new.get(field);
+                match (field.as_str(), value) {
+                    ("UUID" | "id", _) | ("Pos" | "Rotation", None) => {
+                        return Err(format!("This server cannot change {field} of entities").into());
+                    }
+                    ("Pos", Some(value)) => {
+                        let turn = [prop.yaw, prop.pitch];
+                        prop.place(numbers(value)?, turn, words.data);
+                    }
+                    ("Rotation", Some(value)) => {
+                        let turn = numbers(value)?.map(|angle| angle as f32);
+                        prop.place(prop.position, turn, words.data);
+                    }
+                    _ => prop.set(field, value, words)?,
+                }
+            }
+            Ok(())
+        };
+        if !drops.rewrite_prop(entity.id, change).await? {
+            return Err(format!("{} is gone", entity.name).into());
+        }
+        Ok(())
+    }
+
     async fn entity_write(&self, entity: &Entity, old: &Nbt, new: &Nbt) -> Result<()> {
-        let vehicle = crate::vehicles::Kind::named(&entity.kind).is_some();
+        let prop = crate::props::Body::named(&entity.kind).is_some();
+        let vehicle = prop || crate::vehicles::Kind::named(&entity.kind).is_some();
         if vehicle {
             let mut fields = changed(old, new);
             fields.retain(|field| field != "Tags");
             if !fields.is_empty() {
-                self.vehicle_write(entity, &fields, new).await?;
+                if prop {
+                    self.prop_write(entity, &fields, new).await?;
+                } else {
+                    self.vehicle_write(entity, &fields, new).await?;
+                }
             }
         }
         let mut edit = MobEdit::default();
@@ -599,7 +641,8 @@ impl State {
             mobs.edit_all(vec![entity.id], edit).await?;
         }
         let vehicle = crate::vehicles::Kind::named(&entity.kind).is_some();
-        if vehicle || entity.kind == "minecraft:item" {
+        let prop = crate::props::Body::named(&entity.kind).is_some();
+        if vehicle || prop || entity.kind == "minecraft:item" {
             let drops = self.drops_in(entity.dimension).ok_or("Items unavailable")?;
             drops.remove(&[entity.id].into()).await?;
         }

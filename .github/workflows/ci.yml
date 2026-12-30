@@ -223,7 +223,7 @@ jobs:
           $zerqonDependencies
           if ($zerqonDependencies -match '(?i)\b(?:vcruntime|msvcp|msvcr)\d\S*\.dll\b') { throw 'Executable requires a separate Visual C++ runtime' }
       - name: Build single executable
-        run: python scripts/build-single.py --output dist/single
+        run: python scripts/report-failures.py python scripts/build-single.py --output dist/single
       - name: Check single executable and first start
         shell: python
         run: |

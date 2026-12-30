@@ -67,6 +67,7 @@ mod plugin_storage;
 mod portals;
 mod potion_data;
 mod profiling;
+mod props;
 mod rich_text;
 mod runtime;
 mod rust_plugins;

@@ -28,6 +28,12 @@ class ReportFailures(unittest.TestCase):
         self.assertEqual(list(found), ["a::bad"])
         self.assertEqual(found["a::bad"][-1], "100% wrong")
 
+    def test_other_failures_show_the_last_lines(self):
+        found = report.failures([f"line {number}" for number in range(100)])
+        self.assertEqual(list(found), ["The command failed"])
+        self.assertEqual(found["The command failed"][-1], "line 99")
+        self.assertEqual(len(found["The command failed"]), report.END)
+
     def test_annotations_stay_on_one_line(self):
         text = report.annotation("a::bad", ["one", "100%"])
         self.assertEqual(text, "::error title=a%3A%3Abad::one%0A100%25")

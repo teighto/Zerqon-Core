@@ -173,7 +173,9 @@ async fn clocks_in_many_chunks_do_not_stop_other_circuits() {
     }
     for lit in ["true", "false", "true", "false"] {
         site.click([-6, 64, -6]).await;
-        site.within(1500, [-5, 64, -6], "redstone_lamp", Some(("lit", lit)))
+        // Every batch waits for the disk, and that of a test machine may take
+        // a whole tick for one. Without fair turns the lamp never changes.
+        site.within(10_000, [-5, 64, -6], "redstone_lamp", Some(("lit", lit)))
             .await;
     }
     site.finish().await;

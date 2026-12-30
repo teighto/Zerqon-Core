@@ -26,6 +26,17 @@ pub(crate) struct Tasks {
     /// Places where a small fireball may start a fire.
     pub sparks: Vec<[i32; 3]>,
     pub gifts: Vec<zerqon_entities::Gift>,
+    /// Vehicles, frames, stands and crystals that got hit.
+    pub struck: Vec<Struck>,
+}
+
+/// Something that is no mob and stops a projectile.
+pub(crate) struct Struck {
+    pub id: i32,
+    pub damage: f32,
+    pub fiery: bool,
+    /// The player who shot.
+    pub shooter: Option<Uuid>,
 }
 
 pub(crate) struct Burst {
@@ -230,7 +241,7 @@ impl Arrow {
 
     pub(super) fn shell_step(
         &mut self,
-        (view, players): (&ChunkView, &WorldPlayers),
+        (view, players, things): (&ChunkView, &WorldPlayers, &Things),
         mut hits: Vec<(f64, i32, bool)>,
         engine: &mut EntityWorld,
         changes: &mut Vec<EntityChange>,
@@ -259,10 +270,18 @@ impl Arrow {
                 .first()
                 .copied()
                 .filter(|(t, ..)| block.is_none_or(|(b, _)| *t < b));
+            let limit = first.map(|(t, ..)| t).or(block.map(|(t, _)| t));
+            let thing = self.first_thing(things, end, limit);
             let lost = self.age > 600
                 || !(-128.0..=2048.0).contains(&self.position[1])
                 || self.position[0].abs().max(self.position[2].abs()) > 29_999_984.0;
-            if let Some((t, id, player)) = first {
+            if let Some((t, id)) = thing {
+                self.position =
+                    std::array::from_fn(|axis| self.position[axis] + t * self.velocity[axis]);
+                tasks.struck.push(self.struck(id, shell.damage(), true));
+                self.burst(&shell, None, tasks);
+                false
+            } else if let Some((t, id, player)) = first {
                 self.position =
                     std::array::from_fn(|axis| self.position[axis] + t * self.velocity[axis]);
                 self.strike(&shell, (id, player), players, engine, changes)?;

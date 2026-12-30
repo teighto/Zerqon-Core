@@ -115,7 +115,7 @@ save-all
 | `fetchprofile name\|id\|entity` | 2 | Показывает профиль и скин аккаунта |
 | `advancement grant\|revoke` | 2 | Выдаёт и отбирает достижения: все, одно, ветку или отдельное условие |
 | `recipe give\|take` | 2 | Открывает и закрывает рецепты в книге рецептов |
-| `summon <тип> [x y z] [nbt]` | 2 | Создаёт моба, вагонетку, лодку или зажжённый TNT. В консоли без координат использует точку появления основного мира |
+| `summon <тип> [x y z] [nbt]` | 2 | Создаёт моба, вагонетку, лодку, стойку, рамку, картину, дисплей или зажжённый TNT. В консоли без координат использует точку появления основного мира |
 | `gamerule <правило> [значение]` | 2 | Показывает и меняет 59 правил игры. Подходят новые и старые имена, например `keep_inventory` и `keepInventory` |
 | `setworldspawn`, `spawnpoint` | 2 | Точка появления мира и игрока |
 | `spreadplayers` | 2 | Раскидывает игроков по области |
@@ -133,7 +133,9 @@ save-all
 
 Пока нет `compute`, `debug`, `jfr`, `perf`, `posteffect`, `test` и `waypoint`.
 
-Для `summon` подходят все мобы, вагонетки и лодки, а также `tnt`, `lightning_bolt` и `item`.
+Для `summon` подходят все мобы, вагонетки и лодки, а также `armor_stand`, `item_frame`,
+`glow_item_frame`, `painting`, `end_crystal`, `text_display`, `item_display`, `block_display`,
+`interaction`, `marker`, `tnt`, `lightning_bolt` и `item`.
 Полный список покажет подсказка в игре. NBT пишется после координат:
 `summon sheep ~ ~ ~ {Sheared:1b,Tags:["bald"]}`. Если сервер не умеет менять какое-то поле,
 он откажет и никого не создаст.

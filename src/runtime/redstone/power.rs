@@ -5,7 +5,7 @@ mod comparator;
 mod piston;
 mod shelf;
 mod track;
-pub(super) use comparator::{Signals, reads_container, sensed};
+pub(super) use comparator::{Frames, Signals, reads_container, sensed};
 
 /// How long a pressed button or plate stays down.
 pub(super) fn release_delay(block: Block<'_>) -> u64 {

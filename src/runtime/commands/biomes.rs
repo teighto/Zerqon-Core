@@ -50,7 +50,8 @@ impl State {
         let volume: i64 = (0..3)
             .map(|axis| i64::from(max[axis]) - i64::from(min[axis]) + 1)
             .fold(1, i64::saturating_mul);
-        let most = i64::from(self.players.rules.get(Rule::BlockLimit));
+        let most = self.players.rules.get(Rule::BlockLimit);
+        let most = i64::from(most.min(super::blocks::LIMIT));
         if volume > most {
             return Err(format!(
                 "Too many blocks in the specified volume (maximum {most}, but specified {volume})"

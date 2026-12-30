@@ -16,6 +16,9 @@ pub(super) const MAX_ARROWS: usize = 2048;
 type Point = [f64; 3];
 type Packets = HashMap<Observer, Vec<Bytes>>;
 
+/// Bodies of vehicles and standing entities by number.
+pub(super) type Things = Vec<(i32, Aabb)>;
+
 enum Source {
     Mob(MobKind),
     Player { uuid: Uuid, name: String, pvp: bool },
@@ -304,6 +307,38 @@ impl Arrow {
         }
     }
 
+    /// Whether it still moves.
+    pub(super) fn flies(&self) -> bool {
+        self.stuck.is_none()
+    }
+
+    /// The first of these things on the way, if nothing else comes earlier.
+    fn first_thing(&self, things: &Things, end: Point, limit: Option<f64>) -> Option<(f64, i32)> {
+        let margin = |bounds: &Aabb| Aabb {
+            min: bounds.min.map(|axis| axis - 0.25),
+            max: bounds.max.map(|axis| axis + 0.25),
+        };
+        things
+            .iter()
+            .filter(|(id, _)| !self.hit.contains(id))
+            .filter_map(|(id, bounds)| Some((segment(self.position, end, margin(bounds))?, *id)))
+            .filter(|(t, _)| limit.is_none_or(|limit| *t < limit))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    fn struck(&self, id: i32, damage: f32, fiery: bool) -> shells::Struck {
+        let shooter = match &self.source {
+            Source::Player { uuid, .. } => Some(*uuid),
+            _ => None,
+        };
+        shells::Struck {
+            id,
+            damage,
+            fiery,
+            shooter,
+        }
+    }
+
     fn hit_sound(&self, packets: &mut Packets) {
         let name = if self.crossbow.is_some() {
             "minecraft:item.crossbow.hit"
@@ -491,6 +526,7 @@ impl Arrow {
         &mut self,
         view: &ChunkView,
         players: &WorldPlayers,
+        things: &Things,
         mut hits: Vec<(f64, i32, bool)>,
         engine: &mut EntityWorld,
         changes: &mut Vec<EntityChange>,
@@ -499,7 +535,14 @@ impl Arrow {
     ) -> Result<bool> {
         self.age = self.age.saturating_add(1);
         if self.shell.is_some() {
-            return self.shell_step((view, players), hits, engine, changes, packets, tasks);
+            return self.shell_step(
+                (view, players, things),
+                hits,
+                engine,
+                changes,
+                packets,
+                tasks,
+            );
         }
         if self.rocket.is_some() {
             return self.firework_step(view, players, hits, engine, changes, packets);
@@ -531,8 +574,9 @@ impl Arrow {
             }
         }
         hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let thing = self.first_thing(things, end, block.map(|(t, _)| t));
         for (t, id, player) in hits {
-            if block.is_some_and(|(b, _)| t >= b) {
+            if block.is_some_and(|(b, _)| t >= b) || thing.is_some_and(|(b, _)| t >= b) {
                 break;
             }
             let hurt = if player {
@@ -545,6 +589,16 @@ impl Arrow {
                 self.hit_sound(packets);
             }
             if !hurt || self.hit.len() > usize::from(self.pierce) {
+                return Ok(false);
+            }
+        }
+        if let Some((_, id)) = thing {
+            self.hit.push(id);
+            tasks
+                .struck
+                .push(self.struck(id, self.damage(), self.flame));
+            self.hit_sound(packets);
+            if self.hit.len() > usize::from(self.pierce) {
                 return Ok(false);
             }
         }
@@ -620,6 +674,7 @@ impl LiveMobs {
             return Ok(Vec::new());
         }
         let targets = players.arrow_targets()?;
+        let things = std::mem::take(&mut self.things);
         let mut packets = Packets::new();
         let mut grid = HashMap::<(i32, i32), Vec<&PlayerSnapshot>>::new();
         let cell = |v: f64| (v / radius.max(16.)).floor() as i32;
@@ -693,6 +748,7 @@ impl LiveMobs {
             if arrow.step(
                 view,
                 players,
+                &things,
                 hits,
                 &mut self.engine,
                 changes,

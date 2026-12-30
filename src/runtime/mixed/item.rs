@@ -81,7 +81,8 @@ impl ItemEdit {
         let known_keys: Vec<_> = match &self.action {
             ItemAction::Pickup(key)
             | ItemAction::OpenCargo { vehicle: key }
-            | ItemAction::Stoke { vehicle: key, .. } => Some(*key),
+            | ItemAction::Stoke { vehicle: key, .. }
+            | ItemAction::Furnish { prop: key, .. } => Some(*key),
             _ => None,
         }
         .into_iter()
@@ -90,7 +91,10 @@ impl ItemEdit {
         .into_iter()
         .collect();
         let mut first_keys = known_keys.clone();
-        if matches!(self.action, ItemAction::Launch { .. }) {
+        if matches!(
+            self.action,
+            ItemAction::Launch { .. } | ItemAction::Exhibit { .. }
+        ) {
             first_keys.push(self.new_key);
         }
         let mut reads =
@@ -99,9 +103,11 @@ impl ItemEdit {
                 .snapshot_domain(&keys, &[PlayerKey::new(self.key.uuid)], &first_keys)?;
         player.check_snapshot(&reads.players[0])?;
         for read in &reads.drops {
-            let live = drops.vehicle(read.key()).map(|(_, revision)| revision);
+            let vehicle = drops.vehicle(read.key()).map(|(_, revision)| revision);
+            let prop = drops.prop(read.key()).map(|(_, revision)| revision);
+            let live = vehicle.or(prop);
             if live.is_some_and(|revision| revision != read.revision()) {
-                return Err(CleanupError("Vehicle record differs from the live one".into()).into());
+                return Err(CleanupError("Entity record differs from the live one".into()).into());
             }
         }
         let chunks: BTreeMap<_, _> = reads
@@ -229,6 +235,7 @@ impl ItemEdit {
         let mut used_bed = None;
         let mut chosen = None;
         let mut stoked = None;
+        let mut furnished = None;
         let mut deeds = Vec::new();
         let known = world.players.known_recipes(self.key.uuid);
         let limited = world.players.rules.enabled(Rule::LimitedCrafting);
@@ -430,6 +437,52 @@ impl ItemEdit {
                 writes.push(drops.stage_vehicle(self.new_key, (**vehicle).clone())?);
                 let name = inventory.catalog().item(expected.item())?.key.clone();
                 deeds.push(Deed::Count("minecraft:used", name, 1));
+            }
+            ItemAction::Exhibit {
+                prop,
+                hand,
+                expected,
+            } => {
+                let index = hand_slot(&next, *hand);
+                if next.inventory.slots()[index].as_ref() != Some(expected) {
+                    return Err("The item in this hand has changed".into());
+                }
+                if !policy.creative {
+                    use_up(&mut next, index, expected, inventory.catalog())?;
+                }
+                writes.push(drops.stage_prop(self.new_key, (**prop).clone())?);
+                let name = inventory.catalog().item(expected.item())?.key.clone();
+                deeds.push(Deed::Count("minecraft:used", name, 1));
+            }
+            ItemAction::Furnish {
+                prop: key,
+                hand,
+                height,
+            } => {
+                let index = hand_slot(&next, *hand);
+                let held = next.inventory.slots()[index].clone();
+                let catalog = inventory.catalog();
+                let Some((prop, _)) = drops.prop(*key) else {
+                    return Ok(());
+                };
+                let mut prop = prop.clone();
+                if prop.body.frame() {
+                    match (prop.present(&held)?, &held) {
+                        (Some(true), Some(stack)) if !policy.creative => {
+                            use_up(&mut next, index, stack, catalog)?;
+                        }
+                        (Some(_), _) => {}
+                        (None, _) => return Ok(()),
+                    }
+                } else {
+                    let left = prop.dress(*height, &held, policy.creative, catalog)?;
+                    let Some(left) = left else {
+                        return Ok(());
+                    };
+                    next.inventory.set_slot(catalog, index as i16, left)?;
+                }
+                writes.push(drops.write_prop(*key, &prop)?);
+                furnished = Some((*key, prop));
             }
             ItemAction::Stoke { vehicle: key, hand } => {
                 let index = hand_slot(&next, *hand);
@@ -1068,6 +1121,9 @@ impl ItemEdit {
         }
         if let Some((key, vehicle)) = stoked {
             drops.publish_vehicle(key, vehicle, receipt.revision);
+        }
+        if let Some((key, prop)) = furnished {
+            drops.publish_prop(key, prop, receipt.revision)?;
         }
         if let Some(key) = picked {
             drops.publish_pickup(

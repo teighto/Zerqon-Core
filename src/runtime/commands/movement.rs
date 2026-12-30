@@ -3,8 +3,11 @@ use super::{
     select::{Entity, Frame, View, eye_height, look, place, rotation},
     *,
 };
-use crate::vehicles::{Kind, Vehicle};
 use crate::{players::Position, world_view};
+use crate::{
+    props::{Body, Prop},
+    vehicles::{Kind, Vehicle},
+};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 use zerqon_entities::{MobEdit, MobKind};
@@ -205,6 +208,16 @@ impl State {
                 }
                 return Ok(());
             }
+            if Body::named(&subject.kind).is_some() {
+                let place = |prop: &mut Prop, words: &crate::props::Lexicon<'_>| {
+                    prop.place(xyz, [yaw, pitch], words.data);
+                    Ok(())
+                };
+                if !drops.rewrite_prop(subject.id, place).await? {
+                    return Err(format!("{} is gone", subject.name).into());
+                }
+                return Ok(());
+            }
             drops.disembark(subject.uuid, None).await?;
         }
         let mobs = self
@@ -339,13 +352,19 @@ impl State {
         } else if let Some(kind) = Kind::named(&format!("minecraft:{name}")) {
             let drops = self.drops_in(dimension).ok_or("Vehicles unavailable")?;
             drops.launch(Vehicle::new(kind, xyz, 0.0)).await?.0
+        } else if let Some(body) = Body::named(&format!("minecraft:{name}")) {
+            let drops = self.drops_in(dimension).ok_or("Entities unavailable")?;
+            drops.exhibit_new(Prop::new(body, xyz, 0.0)).await?.0
         } else {
             let kind = MobKind::from_name(name).ok_or_else(|| {
                 let names = MobKind::ALL.map(|kind| &kind.identifier()["minecraft:".len()..]);
                 format!(
-                    "Supported entities: {}, tnt, lightning_bolt, {}",
+                    "Supported entities: {}, tnt, lightning_bolt, {}, {}",
                     names.join(", "),
                     zerqon_entities::VEHICLES
+                        .map(|name| &name["minecraft:".len()..])
+                        .join(", "),
+                    zerqon_entities::PROPS
                         .map(|name| &name["minecraft:".len()..])
                         .join(", ")
                 )

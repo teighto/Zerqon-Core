@@ -102,6 +102,18 @@ pub(super) enum ItemAction {
         vehicle: DropKey,
         hand: zerqon_inventory::Hand,
     },
+    /// Puts the frame, painting, stand or crystal in a hand into the world.
+    Exhibit {
+        prop: Box<crate::props::Prop>,
+        hand: zerqon_inventory::Hand,
+        expected: zerqon_inventory::ItemStack,
+    },
+    /// Dresses a stand, or fills or turns a frame.
+    Furnish {
+        prop: DropKey,
+        hand: zerqon_inventory::Hand,
+        height: f64,
+    },
     Packet {
         id: i32,
         body: Vec<u8>,

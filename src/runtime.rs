@@ -50,6 +50,7 @@ mod fluids;
 pub(crate) mod forced;
 mod garage;
 mod gravity;
+mod hanging;
 mod hearths;
 pub mod java_host;
 mod journal;

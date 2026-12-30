@@ -12,6 +12,16 @@ use zerqon_entities::Shot;
 use zerqon_inventory::{ComponentValue, ItemStack, PotionContents};
 
 impl State {
+    pub(crate) async fn run_mobs(&self, mobs: &Mobs, tick: u64) -> Result<()> {
+        if mobs.shooting()?
+            && let Some(drops) = self.drops_in(mobs.world().dimension)
+        {
+            mobs.show_things(drops.targets().await)?;
+        }
+        mobs.tick_with_inventory(tick, self.inventories.as_deref())
+            .await
+    }
+
     pub(crate) async fn mob_explosions(&self, mobs: &Mobs, tnt: &TntService) -> Result<()> {
         for burst in mobs.take_explosions()? {
             let blast = Blast {
@@ -87,6 +97,25 @@ impl State {
             tracing::debug!(%error, "No room for a wandering trader");
         }
         let dimension = mobs.world().dimension;
+        for hit in tasks.struck {
+            let Some(drops) = self.drops_in(dimension) else {
+                continue;
+            };
+            let mode = hit.shooter.and_then(|uuid| self.players.game_mode_of(uuid));
+            if mode.is_some_and(|mode| !mode.builds()) {
+                continue;
+            }
+            let creative = mode == Some(crate::game_mode::GameMode::Creative);
+            let blow = crate::item_drops::Blow::Shot { creative };
+            match drops.knock(hit.id, blow).await? {
+                Some(toll) => self.finish_toll(dimension, toll).await?,
+                None => {
+                    drops
+                        .strike(hit.id, hit.damage, creative, hit.fiery)
+                        .await?;
+                }
+            }
+        }
         for throw in tasks.throws {
             let (kind, stack) = self.thrown(&throw, items)?;
             self.throwables

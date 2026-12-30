@@ -699,7 +699,7 @@ impl TntService {
             .drops
             .as_ref()
             .map(|(drops, _)| drops)
-            .filter(|drops| drops.has_vehicles());
+            .filter(|drops| drops.has_vehicles() || drops.has_props());
         let damage = self
             .damage
             .prepare_reaching(center, reach, !targets.is_empty() || vehicles.is_some())
@@ -742,6 +742,7 @@ impl TntService {
         self.destroyed.fetch_add(changed as u64, Ordering::Relaxed);
         if let Some(drops) = vehicles {
             drops.blast(|bounds| damage.strength(bounds)).await?;
+            drops.blast_props(|bounds| damage.strength(bounds)).await?;
         }
         self.damage.apply(damage).await?;
         Ok(Some(match ruins.silent {
