@@ -439,7 +439,7 @@ pub(crate) async fn command(state: &State, args: &[String], level: u8) -> Result
         let value = match field.as_str() {
             "daytime" => c.solar % DAY,
             "day" => c.solar / DAY,
-            "gametime" => c.game,
+            "gametime" => return Ok(vec![format!("The game time is {} tick(s)", c.game)]),
             _ => return Ok(vec!["Usage: /time query daytime|day|gametime".into()]),
         };
         return Ok(vec![format!("{field}: {value}")]);

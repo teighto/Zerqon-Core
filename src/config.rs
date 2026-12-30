@@ -74,6 +74,7 @@ const PROPERTY_KEYS: &[&str] = &[
     "network-compression-threshold",
     "level-name",
     "level-type",
+    "generate-structures",
     "level-seed",
     "white-list",
     "enforce-whitelist",
@@ -318,6 +319,7 @@ pub struct Properties {
     pub op_permission_level: u8,
     pub allow_flight: bool,
     pub allow_nether: bool,
+    pub generate_structures: bool,
     pub player_idle_timeout_minutes: u32,
     /// How far from the spawn point only operators build. Zero turns it off.
     pub spawn_protection: i32,
@@ -487,6 +489,7 @@ impl Properties {
             op_permission_level: number("op-permission-level", "4", 1, 4)? as u8,
             allow_flight: flag("allow-flight", "false")?,
             allow_nether: flag("allow-nether", "true")?,
+            generate_structures: flag("generate-structures", "true")?,
             player_idle_timeout_minutes: number("player-idle-timeout", "0", 0, 1_000_000)? as u32,
             spawn_protection: number("spawn-protection", "16", 0, 30_000_000)? as i32,
             difficulty,

@@ -31,6 +31,7 @@ pub(crate) mod pace;
 mod packs;
 mod progress;
 pub(super) mod select;
+mod structures;
 use execute::outcome;
 pub(super) use select::entity_tag;
 
@@ -149,6 +150,11 @@ pub const BUILTINS: &[Builtin] = &[
     ),
     builtin("recipe", 2, "/recipe give|take <targets> <recipe>|*"),
     builtin("locate", 2, "/locate biome|poi|structure <name>"),
+    builtin(
+        "place",
+        2,
+        "/place feature|structure <name> [x y z] | jigsaw <pool> <target> <depth> [x y z] | template <name> [x y z] [rotation] [mirror] [integrity] [seed] [strict]",
+    ),
     builtin("swing", 2, "/swing [targets] [mainhand|offhand]"),
     builtin(
         "loot",
@@ -591,6 +597,7 @@ impl State {
             "advancement" => self.advancement_command(source, command, &args).await,
             "recipe" => self.recipe_command(source, command, &args).await,
             "locate" => self.locate_command(source, command, &args).await,
+            "place" => self.place_command(source, command, &args).await,
             "rotate" => self.rotate_command(source, command, &args).await,
             "swing" => self.swing_command(source, command, &args).await,
             "particle" => self.particle_command(source, command, &args).await,

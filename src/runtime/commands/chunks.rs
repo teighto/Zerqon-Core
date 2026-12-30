@@ -227,10 +227,8 @@ impl State {
         let asked = if tag { format!("#{id}") } else { id.clone() };
         let (found, name, high) = match kind.as_str() {
             "structure" => {
-                // The world has none of its own yet.
-                return Err(
-                    format!("Could not find a structure of type \"{asked}\" nearby").into(),
-                );
+                let (at, name) = self.nearest_structure(world, from, &id, tag).await?;
+                (at, name, false)
             }
             "biome" => {
                 let data = self.data.as_ref().ok_or("Biomes are unavailable")?;

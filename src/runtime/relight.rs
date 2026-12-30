@@ -212,8 +212,14 @@ impl World {
                 if let Some(snapshot) = snapshots.get(&(nx, nz)) {
                     return Ok(Clone::clone(snapshot));
                 }
-                let chunk =
-                    light_neighbor(&self.store, &self.cache, nx, nz, &self.data, self.generator)?;
+                let chunk = light_neighbor(
+                    &self.store,
+                    &self.cache,
+                    nx,
+                    nz,
+                    &self.data,
+                    &self.generator,
+                )?;
                 snapshots.insert((nx, nz), chunk.clone());
                 Ok(chunk)
             })?;

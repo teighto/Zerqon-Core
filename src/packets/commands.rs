@@ -78,8 +78,14 @@ enum Parser {
     Resource(&'static str),
     /// The same or a tag.
     Tagged(&'static str),
-    TaggedKey(&'static str),
+    /// A structure and, if asked for, a tag of them.
+    Structure(bool),
+    Pool,
+    Template,
+    Feature,
     NonNegativeFloat,
+    /// From 0 to 1.
+    Unit,
     Decimal,
     Rotation,
     Command,
@@ -220,6 +226,10 @@ impl<'a> Node<'a> {
                 | LootTable
                 | Advancement
                 | Recipe
+                | Structure(_)
+                | Pool
+                | Template
+                | Feature
         );
         out.push(
             kind | (u8::from(self.executable) << 2)
@@ -274,6 +284,11 @@ impl<'a> Node<'a> {
                 put_string("minecraft:recipe", out);
             }
             Word => out.extend_from_slice(&[5, 0]),
+            Unit => {
+                out.extend_from_slice(&[1, 3]);
+                out.extend_from_slice(&0.0_f32.to_be_bytes());
+                out.extend_from_slice(&1.0_f32.to_be_bytes());
+            }
             Plain(id) => put_varint(id, out),
             Resource(registry) => {
                 out.push(46);
@@ -283,10 +298,16 @@ impl<'a> Node<'a> {
                 out.push(44);
                 put_string(registry, out);
             }
-            TaggedKey(registry) => {
-                out.push(45);
-                put_string(registry, out);
+            Structure(tags) => {
+                out.push(if tags { 45 } else { 47 });
+                put_string("minecraft:worldgen/structure", out);
             }
+            Pool => {
+                out.push(47);
+                put_string("minecraft:worldgen/template_pool", out);
+            }
+            Template => out.push(36),
+            Feature => out.push(59),
             NonNegativeFloat => {
                 out.extend_from_slice(&[1, 1]);
                 out.extend_from_slice(&0.0_f32.to_be_bytes());
@@ -544,9 +565,28 @@ fn command(name: &str, level: u8) -> Node<'_> {
         "locate" => node.required([
             literal("biome").required([arg("biome", Tagged("minecraft:worldgen/biome"))]),
             literal("poi").required([arg("poi", Tagged("minecraft:point_of_interest_type"))]),
-            literal("structure")
-                .required([arg("structure", TaggedKey("minecraft:worldgen/structure"))]),
+            literal("structure").required([arg("structure", Structure(true))]),
         ]),
+        "place" => {
+            let pos = || arg("pos", BlockPosition);
+            let last = arg("integrity", Unit)
+                .optional([arg("seed", Integer(i32::MIN, i32::MAX)).optional([literal("strict")])]);
+            let turned =
+                arg("rotation", Plain(50)).optional([arg("mirror", Plain(49)).optional([last])]);
+            node.required([
+                literal("feature").required([arg("feature", Feature).optional([pos()])]),
+                literal("jigsaw").required([arg("pool", Pool).required([arg(
+                    "target", IDENTIFIER,
+                )
+                .required([
+                    arg("max_depth", Integer(1, 20)).optional([arg("position", BlockPosition)])
+                ])])]),
+                literal("structure")
+                    .required([arg("structure", Structure(false)).optional([pos()])]),
+                literal("template")
+                    .required([arg("template", Template).optional([pos().optional([turned])])]),
+            ])
+        }
         "rotate" => node.required([arg("target", Entity).required([
             arg("rotation", Rotation),
             literal("facing").required([
@@ -1200,6 +1240,28 @@ fn starts_with(value: &str, prefix: &str) -> bool {
         .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
 }
 
+/// Whether a part of the name begins like this.
+fn has_part(value: &str, prefix: &str) -> bool {
+    let later = value.match_indices(['.', '_', '/']).map(|(at, _)| at + 1);
+    std::iter::once(0)
+        .chain(later)
+        .any(|at| starts_with(&value[at..], prefix))
+}
+
+/// `village_p` and `plains` also find `minecraft:village_plains`.
+fn names_resource(value: &str, prefix: &str) -> bool {
+    if value.starts_with('#') != prefix.starts_with('#') && !prefix.is_empty() {
+        return false;
+    }
+    let bare = |text: &str| text.trim_start_matches('#').to_owned();
+    let (value, prefix) = (bare(value), bare(prefix));
+    if prefix.contains(':') {
+        return has_part(&value, &prefix);
+    }
+    let (space, path) = value.split_once(':').unwrap_or(("minecraft", &value));
+    has_part(space, &prefix) || space == "minecraft" && has_part(path, &prefix)
+}
+
 /// Names that only the server knows.
 #[derive(Default)]
 pub(crate) struct Known {
@@ -1211,6 +1273,11 @@ pub(crate) struct Known {
     pub tables: Vec<String>,
     pub advancements: Vec<String>,
     pub recipes: Vec<String>,
+    pub structures: Vec<String>,
+    pub structure_tags: Vec<String>,
+    pub pools: Vec<String>,
+    pub templates: Vec<String>,
+    pub features: Vec<String>,
 }
 
 /// Splits at spaces, but keeps `@e[a = 1]` and `{"text": "a b"}` in one piece.
@@ -1335,39 +1402,50 @@ fn candidates(
     follow(&tree, &tree, words, &mut ends);
 
     let mut options: Vec<String> = Vec::new();
-    let mut offer = |values: &[String]| {
-        options.extend(
-            values
-                .iter()
-                .filter(|value| starts_with(value, prefix))
-                .cloned(),
-        );
+    let mut gather = |values: &[String], fits: fn(&str, &str) -> bool| {
+        let fitting = values.iter().filter(|value| fits(value, prefix));
+        options.extend(fitting.cloned());
     };
     let selectors = |letters: &[&str]| letters.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     for child in ends.iter().flat_map(|node| &node.children) {
         match child.parser {
             Command => return visible_commands(),
-            Literal => offer(&[child.name.to_owned()]),
+            Literal => gather(&[child.name.to_owned()], starts_with),
             Players => {
-                offer(&selectors(&["@a", "@p", "@r", "@s"]));
-                offer(&known.players);
+                gather(&selectors(&["@a", "@p", "@r", "@s"]), starts_with);
+                gather(&known.players, starts_with);
             }
             Entity | Entities => {
-                offer(&selectors(&["@a", "@e", "@n", "@p", "@r", "@s"]));
-                offer(&known.players);
+                gather(
+                    &selectors(&["@a", "@e", "@n", "@p", "@r", "@s"]),
+                    starts_with,
+                );
+                gather(&known.players, starts_with);
             }
             Holder | Holders => {
-                offer(&selectors(&["*", "@a", "@e", "@n", "@p", "@r", "@s"]));
-                offer(&known.players);
+                gather(
+                    &selectors(&["*", "@a", "@e", "@n", "@p", "@r", "@s"]),
+                    starts_with,
+                );
+                gather(&known.players, starts_with);
             }
-            Player | AddressOrPlayer => offer(&known.players),
-            Objective => offer(&known.objectives),
-            Team => offer(&known.teams),
-            BossBar => offer(&known.bars),
-            Function => offer(&known.functions),
-            LootTable => offer(&known.tables),
-            Advancement => offer(&known.advancements),
-            Recipe => offer(&known.recipes),
+            Player | AddressOrPlayer => gather(&known.players, starts_with),
+            Objective => gather(&known.objectives, starts_with),
+            Team => gather(&known.teams, starts_with),
+            BossBar => gather(&known.bars, starts_with),
+            Function => gather(&known.functions, names_resource),
+            LootTable => gather(&known.tables, names_resource),
+            Advancement => gather(&known.advancements, names_resource),
+            Recipe => gather(&known.recipes, names_resource),
+            Structure(tags) => {
+                gather(&known.structures, names_resource);
+                if tags {
+                    gather(&known.structure_tags, names_resource);
+                }
+            }
+            Pool => gather(&known.pools, names_resource),
+            Template => gather(&known.templates, names_resource),
+            Feature => gather(&known.features, names_resource),
             _ => {}
         }
     }
@@ -1410,4 +1488,28 @@ pub(crate) fn answer(id: i32, input: &str, start: usize, values: &[String]) -> V
         out.push(0); // No tooltip.
     }
     out
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::names_resource;
+
+    #[test]
+    fn resources_are_found_by_any_part_of_their_name() {
+        for (value, prefix, found) in [
+            ("minecraft:village_plains", "village_p", true),
+            ("minecraft:village_plains", "plains", true),
+            ("minecraft:village_plains", "lains", false),
+            ("minecraft:village_plains", "minecraft:vil", true),
+            ("minecraft:chests/igloo_chest", "igl", true),
+            ("other:village", "vil", false),
+            ("other:village", "oth", true),
+            ("#minecraft:village", "#vil", true),
+            ("#minecraft:village", "vil", false),
+            ("minecraft:village", "#vil", false),
+            ("#minecraft:village", "", true),
+        ] {
+            assert_eq!(names_resource(value, prefix), found, "{value} {prefix}");
+        }
+    }
 }

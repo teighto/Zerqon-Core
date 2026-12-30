@@ -43,6 +43,12 @@ const HOMES: [&str; 7] = [
 ];
 const NITWIT: u8 = 11;
 
+pub(crate) fn craft_number(name: &str) -> Option<u8> {
+    let name = name.trim_start_matches("minecraft:");
+    let index = CRAFTS.iter().position(|craft| *craft == name)?;
+    Some(index as u8)
+}
+
 /// The profession that a block teaches.
 fn craft_of(block: &str) -> Option<u8> {
     Some(match block.strip_prefix("minecraft:")? {

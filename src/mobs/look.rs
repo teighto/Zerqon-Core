@@ -326,6 +326,54 @@ pub(super) fn home(biome: &str) -> u8 {
 }
 
 impl LiveMobs {
+    /// Lets an inhabitant of a new structure move in.
+    pub(super) fn house(
+        &mut self,
+        id: i32,
+        newborn: crate::structures::Newborn,
+        view: &ChunkView,
+        habitat: zerqon_entities::SpawnHabitat,
+    ) -> Result<Option<EntityChange>> {
+        let (kind, at) = (newborn.kind, newborn.at);
+        let spawned = self
+            .engine
+            .spawn_in(id, Uuid::new_v4(), kind, at, view, habitat);
+        Ok(match spawned {
+            Ok(change) => Some(change),
+            // Some stand a little inside of a block.
+            Err(
+                zerqon_entities::EntityError::Collision | zerqon_entities::EntityError::Physics(_),
+            ) => {
+                let above = [at[0], at[1] + 1.0, at[2]];
+                self.engine
+                    .spawn_in(id, Uuid::new_v4(), kind, above, view, habitat)
+                    .ok()
+            }
+            Err(zerqon_entities::EntityError::Capacity) => None,
+            Err(error) => return Err(error.into()),
+        })
+    }
+
+    /// Gives it the age and the profession that its structure wants.
+    pub(super) fn engage(
+        &mut self,
+        change: &mut EntityChange,
+        newborn: crate::structures::Newborn,
+    ) {
+        let EntityChange::Spawned(mob) = change else {
+            return;
+        };
+        if let Some(extra) = self.engine.extra_mut(mob.id) {
+            extra.persistent = true;
+            if let (Some(trade), Some(craft)) = (extra.trade.as_mut(), newborn.craft) {
+                trade.craft = craft;
+            }
+        }
+        if let Some(live) = self.engine.orient(mob.id, newborn.yaw, newborn.baby) {
+            *mob = live;
+        }
+    }
+
     /// Fits a mob that has just appeared to the land around it.
     pub(super) fn settle_in(&mut self, change: &mut EntityChange, world: &World, data: &GameData) {
         let EntityChange::Spawned(mob) = change else {

@@ -347,7 +347,7 @@ impl State {
             "whitelist": access.whitelist_enabled(),
             "allow_flight": properties.allow_flight,
             "hardcore": false,
-            "generate_structures": false,
+            "generate_structures": properties.generate_structures,
             "spawn_protection": self.memory.spawn_area.load(Ordering::Relaxed),
             "default_gamemode": properties.game_mode.name(),
             "motd": properties.motd,

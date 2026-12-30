@@ -830,7 +830,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod command_tests {
+pub(crate) mod command_tests {
     use super::*;
     use crate::{
         config::{Properties, Settings},
@@ -1037,6 +1037,21 @@ mod command_tests {
         }
     }
 
+    /// Opens the world again. A worker thread may hold it for one more moment.
+    pub(crate) async fn reopened(path: std::path::PathBuf) -> zerqon_world::WorldStore {
+        let began = std::time::Instant::now();
+        loop {
+            match zerqon_world::WorldStore::open(&path) {
+                Err(zerqon_world::WorldError::Locked)
+                    if began.elapsed() < Duration::from_secs(5) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                opened => return opened.unwrap(),
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires prepared official Minecraft 26.3 data"]
     async fn cancelled_inventory_caller_settles_before_session_quit() {
@@ -1069,8 +1084,7 @@ mod command_tests {
         fixture.shutdown().await.unwrap();
         let catalog = Arc::clone(fixture.state.items.as_ref().unwrap());
         drop(fixture.state);
-        let world =
-            zerqon_world::WorldStore::open(fixture.directory.path().join("worlds/world")).unwrap();
+        let world = reopened(fixture.directory.path().join("worlds/world")).await;
         let player = Uuid::from_u128(42);
         let snapshot = world
             .snapshot_domain(&[], &[zerqon_world::PlayerKey::new(player)], &[])
@@ -1129,7 +1143,7 @@ mod command_tests {
         fixture.shutdown().await.unwrap();
         let path = fixture.directory.path().join("worlds/world");
         drop(fixture.state);
-        let world = zerqon_world::WorldStore::open(path).unwrap();
+        let world = reopened(path).await;
         let saved = world.load(0, 0).unwrap().unwrap();
         assert!(
             duplicate_rejected,

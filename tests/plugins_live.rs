@@ -328,7 +328,8 @@ impl Client {
     async fn game_time(&mut self) -> u64 {
         let response = self.response("time query gametime").await;
         response
-            .strip_prefix("gametime: ")
+            .strip_prefix("The game time is ")
+            .and_then(|time| time.strip_suffix(" tick(s)"))
             .unwrap_or_else(|| panic!("unexpected game time response: {response}"))
             .parse()
             .unwrap()

@@ -44,6 +44,30 @@ pub struct NormalPalette {
     pub mountains: i32,
 }
 
+/// What buildings do to the land before they are put on it.
+pub trait Shaping {
+    /// The height of a column instead of its natural one.
+    fn height(&self, x: i64, z: i64, natural: i32) -> i32;
+    /// Whether there must not be a cave.
+    fn solid(&self, x: i64, y: i32, z: i64) -> bool;
+    /// Whether no tree may grow here.
+    fn clear(&self, x: i64, z: i64) -> bool;
+}
+
+struct Wild;
+
+impl Shaping for Wild {
+    fn height(&self, _: i64, _: i64, natural: i32) -> i32 {
+        natural
+    }
+    fn solid(&self, _: i64, _: i32, _: i64) -> bool {
+        false
+    }
+    fn clear(&self, _: i64, _: i64) -> bool {
+        false
+    }
+}
+
 /// Immutable and cheap to copy into bounded worker jobs.
 #[derive(Clone, Copy, Debug)]
 pub struct NormalGenerator {
@@ -119,26 +143,36 @@ impl NormalGenerator {
     }
 
     pub fn generate(&self, chunk_x: i32, chunk_z: i32) -> Chunk {
+        self.generate_shaped(chunk_x, chunk_z, &Wild)
+    }
+
+    pub fn generate_shaped(&self, chunk_x: i32, chunk_z: i32, shaping: &dyn Shaping) -> Chunk {
         let origin_x = i64::from(chunk_x) * 16;
         let origin_z = i64::from(chunk_z) * 16;
         let columns: [Column; 256] = std::array::from_fn(|index| {
-            self.column(
+            let (x, z) = (
                 origin_x + (index % 16) as i64,
                 origin_z + (index / 16) as i64,
-            )
+            );
+            let mut column = self.column(x, z);
+            column.height = shaping.height(x, z, column.height).clamp(MIN_Y + 8, 300);
+            column
         });
         let mut blocks = vec![self.palette.air; WORLD_HEIGHT * 256];
         for (index, column) in columns.iter().copied().enumerate() {
             let x = origin_x + (index % 16) as i64;
             let z = origin_z + (index / 16) as i64;
             for y in MIN_Y..=column.height.max(NORMAL_SEA_LEVEL) {
-                blocks[(y - MIN_Y) as usize * 256 + index] = self.terrain(x, y, z, column);
+                blocks[(y - MIN_Y) as usize * 256 + index] = self.terrain(x, y, z, column, shaping);
             }
         }
         // Global anchors include neighboring cells: crowns do not stop at chunk edges.
         for cell_x in (origin_x - 3).div_euclid(6)..=(origin_x + 18).div_euclid(6) {
             for cell_z in (origin_z - 3).div_euclid(6)..=(origin_z + 18).div_euclid(6) {
-                if let Some(tree) = self.tree(cell_x, cell_z) {
+                if let Some(tree) = self.tree(cell_x, cell_z)
+                    && !shaping.clear(tree.x, tree.z)
+                    && shaping.height(tree.x, tree.z, tree.ground) == tree.ground
+                {
                     self.place_tree(&mut blocks, origin_x, origin_z, tree);
                 }
             }
@@ -284,7 +318,7 @@ impl NormalGenerator {
         })
     }
 
-    fn terrain(&self, x: i64, y: i32, z: i64, column: Column) -> u32 {
+    fn terrain(&self, x: i64, y: i32, z: i64, column: Column, shaping: &dyn Shaping) -> u32 {
         let p = self.palette;
         if y == MIN_Y
             || (y < MIN_Y + 4 && hash(self.seed ^ 10, x, i64::from(y), z) % 4 > (y - MIN_Y) as u64)
@@ -294,7 +328,7 @@ impl NormalGenerator {
         if y > column.height {
             return p.water;
         }
-        if y < column.height - 5 && y > MIN_Y + 4 && self.cave(x, y, z) {
+        if y < column.height - 5 && y > MIN_Y + 4 && self.cave(x, y, z) && !shaping.solid(x, y, z) {
             return if y < -54 { p.lava } else { p.air };
         }
         let depth = column.height - y;
@@ -582,6 +616,36 @@ mod tests {
     }
 
     #[test]
+    fn land_follows_the_buildings_on_it() {
+        struct Yard;
+        impl Shaping for Yard {
+            fn height(&self, x: i64, _: i64, natural: i32) -> i32 {
+                if x < 8 { 90 } else { natural }
+            }
+            fn solid(&self, _: i64, _: i32, _: i64) -> bool {
+                true
+            }
+            fn clear(&self, _: i64, _: i64) -> bool {
+                true
+            }
+        }
+        let p = palette();
+        let generator = NormalGenerator::new(42, p);
+        for (cx, cz) in [(0, 0), (3, -7), (12, 5)] {
+            let chunk = generator.generate_shaped(cx, cz, &Yard);
+            for (dx, dz) in [(0, 0), (5, 9), (15, 15)] {
+                let (x, z) = (i64::from(cx) * 16 + dx, i64::from(cz) * 16 + dz);
+                let top = Yard.height(x, z, generator.surface_height(x, z));
+                let block = |y| chunk.get_block(dx as u8, y, dz as u8).unwrap();
+                assert_ne!(block(top), p.air);
+                assert!((MIN_Y..top).all(|y| block(y) != p.air));
+                let logs = [p.oak_log, p.spruce_log];
+                assert!((top + 1..200).all(|y| !logs.contains(&block(y))));
+            }
+        }
+    }
+
+    #[test]
     fn new_coasts_buffer_snow_from_sand_without_changing_height_or_removing_beaches() {
         let p = palette();
         for seed in [42, 1337, 0, 84] {
@@ -594,7 +658,7 @@ mod tests {
                 for x in -1024..1024 {
                     let c = generator.column(x, z);
                     assert_eq!(c.height, original.surface_height(x, z));
-                    let now = generator.terrain(x, c.height, z, c);
+                    let now = generator.terrain(x, c.height, z, c, &Wild);
                     snow += i32::from(now == p.snow);
                     if c.height < NORMAL_SEA_LEVEL {
                         assert_ne!(now, p.snow, "snow underwater at {seed} {x} {z}");
@@ -631,7 +695,7 @@ mod tests {
                     let column = generator.column(wx, wz);
                     assert_eq!(
                         chunk.get_block(dx, column.height, dz),
-                        Some(generator.terrain(wx, column.height, wz, column))
+                        Some(generator.terrain(wx, column.height, wz, column, &Wild))
                     );
                 }
             }

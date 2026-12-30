@@ -71,9 +71,18 @@ fn decode(mut data: &[u8]) -> Vec<Node> {
                     };
                     assert!(expected.contains(&kind), "{name} {kind}");
                 }
-                1 => assert_eq!(take(&mut data, 5).unwrap(), [1, 0, 0, 0, 0]),
+                1 => {
+                    let limits = take(&mut data, 1).unwrap()[0];
+                    assert_eq!(take(&mut data, 4).unwrap(), 0.0_f32.to_be_bytes());
+                    if name == "integrity" {
+                        assert_eq!(limits, 3);
+                        assert_eq!(take(&mut data, 4).unwrap(), 1.0_f32.to_be_bytes());
+                    } else {
+                        assert_eq!(limits, 1);
+                    }
+                }
                 31 => assert!(take(&mut data, 1).unwrap()[0] < 2),
-                0 | 8..=16 | 21..=27 | 29 | 30 | 32..=41 | 51 | 52 | 58 | 61 => {}
+                0 | 8..=16 | 21..=27 | 29 | 30 | 32..=41 | 49..=52 | 58 | 59 | 61 => {}
                 44..=47 => assert!(
                     get_string(&mut data, 128)
                         .unwrap()
@@ -266,6 +275,28 @@ async fn live_completion_tracks_online_names_and_operator_changes() {
     complete(&mut player, "/scoreboard players set @a k", &["kills"]).await;
     complete(&mut player, "/team join r", &["red"]).await;
     complete(&mut player, "/msg 😀", &[]).await;
+    // Reads the structure files.
+    server
+        .confirmed("place template igloo/top 100 100 100", "Loaded template")
+        .await;
+    complete(
+        &mut player,
+        "/place structure village_p",
+        &["minecraft:village_plains"],
+    )
+    .await;
+    complete(
+        &mut player,
+        "/locate structure #minecraft:vil",
+        &["#minecraft:village"],
+    )
+    .await;
+    complete(
+        &mut player,
+        "/place feature pile_h",
+        &["minecraft:pile_hay"],
+    )
+    .await;
     drop(observer);
     server.player_left("Observer").await;
     complete(&mut player, "/msg obs", &[]).await;

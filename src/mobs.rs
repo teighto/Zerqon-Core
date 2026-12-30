@@ -76,7 +76,7 @@ pub(crate) use eggs::EggTarget;
 pub(crate) use projectiles::shells::{Burst, Tasks, Throw};
 use projectiles::{Arrow, shells::Range};
 pub(crate) use tending::Reply;
-pub(crate) use trading::{ShopNews, Stalls};
+pub(crate) use trading::{ShopNews, Stalls, craft_number};
 
 /// Tells what a hit did to a mob, if it did anything.
 fn tell_hit(
@@ -613,7 +613,7 @@ impl Mobs {
                 && !live.dirty
                 && live.visible.values().all(|visible| visible.ids.is_empty())
         };
-        if no_work && !natural {
+        if no_work && !natural && !self.world.has_newborn() {
             return Ok(());
         }
         // The player registry and LiveMobs locks are both released before
@@ -826,6 +826,24 @@ impl Mobs {
                         persist_mutation(&mut live, &path, before, capacity)?;
                         changes.extend(births);
                     }
+                }
+                if live.engine.len() < capacity {
+                    let mut later = Vec::new();
+                    for newborn in world.take_newborn(16)? {
+                        let [x, _, z] = newborn.at.map(|axis| axis.floor() as i32);
+                        if live.engine.len() >= capacity || !view.loaded_at(x, z) {
+                            later.push(newborn);
+                            continue;
+                        }
+                        let id = ids.next()?;
+                        let habitat = husbandry::habitat(&world, &data, x, z);
+                        if let Some(mut change) = live.house(id, newborn, &view, habitat)? {
+                            live.settle_in(&mut change, &world, &data);
+                            live.engage(&mut change, newborn);
+                            changes.push(change);
+                        }
+                    }
+                    world.keep_newborn(later)?;
                 }
                 // Animals of new land leave some room for all others.
                 if natural && !observers.is_empty() && live.engine.len() < capacity.div_ceil(4) * 3

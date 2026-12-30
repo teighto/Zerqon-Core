@@ -126,8 +126,10 @@ save-all
 Из консоли `setblock`, `fill` и `summon` действуют в обычном мире. Чтобы выбрать другой,
 напиши `execute in minecraft:the_nether run ...`.
 
-Пока нет `advancement`, `fillbiome`, `place`, `raid`, `recipe`, `ride` и `waypoint`.
-Структур в мире ещё нет, поэтому `locate structure` ничего не находит.
+`locate structure` ищет деревни и другие постройки, `place` ставит их куда угодно.
+В плоском мире сами они не появляются. [Какие есть](GAMEPLAY.md#постройки).
+
+Пока нет `compute`, `debug`, `fillbiome`, `jfr`, `perf`, `posteffect`, `ride`, `test` и `waypoint`.
 
 Для `summon` подходят все мобы, которые есть на сервере, а также `tnt`, `lightning_bolt` и `item`.
 Полный список покажет подсказка в игре. NBT пишется после координат:

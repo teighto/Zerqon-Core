@@ -19,7 +19,7 @@ pub use dimensions::{
 };
 pub use file_lock::ExclusiveFileLock;
 pub use metadata::{GenerationPolicy, SpawnPoint, WorldMetadata};
-pub use normal::{NORMAL_SEA_LEVEL, NormalGenerator, NormalPalette, NormalVersion};
+pub use normal::{NORMAL_SEA_LEVEL, NormalGenerator, NormalPalette, NormalVersion, Shaping};
 pub use section::{SECTION_VOLUME, Section};
 pub use storage::WorldStore;
 pub use transaction::{

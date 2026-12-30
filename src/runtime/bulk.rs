@@ -108,7 +108,7 @@ impl World {
         let store = Arc::clone(&self.store);
         let cache = Arc::clone(&self.cache);
         let data = Arc::clone(&self.data);
-        let generator = self.generator;
+        let generator = self.generator.clone();
         let stripes = Arc::clone(&self.stripes);
         let players = self.players.clone();
         let light_queue = Arc::clone(&self.light_queue);
@@ -230,7 +230,7 @@ impl World {
                                 WorldError::MissingImportedChunk { x: key.x, z: key.z }.into()
                             );
                         }
-                        None => generate_chunk(key.x, key.z, &data, generator),
+                        None => generate_chunk(key.x, key.z, &data, &generator),
                     };
                     validate_chunk(&chunk, &data)?;
                     let before = changed.len();
@@ -403,7 +403,7 @@ impl World {
         let store = Arc::clone(&self.store);
         let cache = Arc::clone(&self.cache);
         let data = Arc::clone(&self.data);
-        let generator = self.generator;
+        let generator = self.generator.clone();
         let stripes = Arc::clone(&self.stripes);
         let shutdown = self.shutdown.clone();
         self.execute(move || {
@@ -428,7 +428,7 @@ impl World {
                     None => Arc::new(
                         store
                             .load(key.x, key.z)?
-                            .unwrap_or_else(|| generate_chunk(key.x, key.z, &data, generator)),
+                            .unwrap_or_else(|| generate_chunk(key.x, key.z, &data, &generator)),
                     ),
                 };
                 validate_chunk(&chunk, &data)?;
@@ -563,7 +563,7 @@ mod tests {
             vec![palette.grass, palette.stone]
         );
         drop(world);
-        let store = WorldStore::open(&world_path).unwrap();
+        let store = crate::player_session::command_tests::reopened(world_path).await;
         assert_eq!(
             store.load(-1, -1).unwrap().unwrap().get_block(15, 64, 15),
             Some(palette.grass)

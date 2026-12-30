@@ -10,12 +10,13 @@ use crate::{
     player_inventory::{InventoryHandle, InventoryService},
     players::{EntityIds, Players},
     server::TickStats,
+    structures::{Builder, Newborn},
 };
 use std::{
     collections::HashMap,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -678,7 +679,30 @@ impl State {
             Arc::clone(&entity_ids),
         );
         players.set_difficulty(properties.difficulty)?;
+        let blocks = if status_only {
+            None
+        } else {
+            Some(Arc::new(
+                startup_work(lifecycle, stop, "load block catalog", || {
+                    Ok(zerqon_blocks::Catalog::embedded()?)
+                })
+                .await?,
+            ))
+        };
+        let shelf = match (&data, &blocks, &items) {
+            (Some(data), Some(blocks), Some(items)) => {
+                Some(Arc::new(crate::structures::Shelf::new(
+                    directory.join(&settings.data_directory),
+                    Arc::clone(blocks),
+                    Arc::clone(data),
+                    Arc::clone(items),
+                )))
+            }
+            _ => None,
+        };
         let world = if let Some(data) = &data {
+            let shelf = shelf.clone();
+            let structures = properties.generate_structures;
             let path = settings.world_path(directory, &properties.level_name);
             let normal = properties.level_type == crate::config::LevelType::Normal;
             let configured = properties.level_seed;
@@ -703,17 +727,25 @@ impl State {
                     let prepared = crate::world_generation::prepare(&path, normal, configured)?;
                     let seed = prepared.seed;
                     tracing::info!(level = %level_name, generator = level_type, version = ?prepared.normal_version, seed = seed as i64, "Opening world");
-                    let generator = match (palette, prepared.normal_version) {
-                        (None, None) => Generator::Flat,
+                    let store = WorldStore::open(&path)?;
+                    let land = match (palette, prepared.normal_version) {
+                        (None, None) => None,
                         (Some(palette), Some(version)) => {
-                            Generator::Normal(NormalGenerator::with_version(seed, palette, version))
+                            Some(NormalGenerator::with_version(seed, palette, version))
                         }
                         _ => return Err("world generator and biome palette disagree".into()),
                     };
-                    World::new(
+                    let spawn = land.map(|land| normal_spawn(land, &data));
+                    let builder = Builder::on(shelf, store.uuid()?, seed, spawn);
+                    let natural = builder.clone().filter(|_| structures);
+                    let generator = match land {
+                        Some(land) => Generator::Normal(land, natural),
+                        None => Generator::Flat,
+                    };
+                    let world = World::new(
                         seed,
                         Dimension::Overworld,
-                        WorldStore::open(&path)?,
+                        store,
                         &settings,
                         data,
                         gameplay,
@@ -721,22 +753,16 @@ impl State {
                         shutdown,
                         world_lifecycle,
                         generator,
-                    )
+                    )?;
+                    if let Some(builder) = builder {
+                        let _ = world.architect.set(builder);
+                    }
+                    Ok(world)
                 })
                 .await?,
             ))
         } else {
             None
-        };
-        let blocks = if status_only {
-            None
-        } else {
-            Some(Arc::new(
-                startup_work(lifecycle, stop, "load block catalog", || {
-                    Ok(zerqon_blocks::Catalog::embedded()?)
-                })
-                .await?,
-            ))
         };
         let inventories = if let Some(catalog) = &items {
             let crafting = crafting.as_ref().ok_or("crafting data unavailable")?;
@@ -837,17 +863,15 @@ impl State {
                     Dimension::Nether => properties.allow_nether,
                     _ => settings.allow_end,
                 };
-                let generator = match dimension {
-                    Dimension::Nether => data.nether.map(|palette| {
-                        Generator::Nether(NetherGenerator::new(overworld.seed, palette))
-                    }),
-                    _ => data
-                        .end
-                        .map(|palette| Generator::End(EndGenerator::new(overworld.seed, palette))),
+                let known = match dimension {
+                    Dimension::Nether => data.nether.is_some(),
+                    _ => data.end.is_some(),
                 };
-                let Some(generator) = generator.filter(|_| enabled) else {
+                if !known || !enabled {
                     continue;
-                };
+                }
+                let shelf = shelf.clone();
+                let structures = properties.generate_structures;
                 let path = settings.world_path(
                     directory,
                     &format!("{}{}", properties.level_name, dimension.folder_suffix()),
@@ -863,10 +887,22 @@ impl State {
                 let world_lifecycle = lifecycle.clone();
                 let realm_world = Arc::new(
                     startup_work(lifecycle, stop, "open dimension", move || {
-                        World::new(
+                        let store = base.open_dimension(dimension, &path)?;
+                        let builder = Builder::on(shelf, store.uuid()?, seed, None);
+                        let natural = builder.clone().filter(|_| structures);
+                        let generator = match (dimension, world_data.nether, world_data.end) {
+                            (Dimension::Nether, Some(palette), _) => {
+                                Generator::Nether(NetherGenerator::new(seed, palette), natural)
+                            }
+                            (_, _, Some(palette)) => {
+                                Generator::End(EndGenerator::new(seed, palette), natural)
+                            }
+                            _ => return Err("the dimension has no palette".into()),
+                        };
+                        let world = World::new(
                             seed,
                             dimension,
-                            base.open_dimension(dimension, &path)?,
+                            store,
                             &world_settings,
                             world_data,
                             world_gameplay,
@@ -874,7 +910,11 @@ impl State {
                             world_shutdown,
                             world_lifecycle,
                             generator,
-                        )
+                        )?;
+                        if let Some(builder) = builder {
+                            let _ = world.architect.set(builder);
+                        }
+                        Ok(world)
                     })
                     .await?,
                 );
@@ -1678,6 +1718,8 @@ pub struct World {
     beacons: beacons::Beacons,
     pub(crate) dimension: Dimension,
     generator: Generator,
+    /// Builds structures for commands, in any kind of world.
+    architect: OnceLock<Arc<Builder>>,
     generated_spawn: [i32; 3],
     pub(crate) players: crate::players::WorldPlayers,
     shutdown: watch::Sender<bool>,
@@ -1778,7 +1820,7 @@ impl World {
         self.store.generation_policy() == GenerationPolicy::ExistingOnly
     }
     fn generate(&self, x: i32, z: i32) -> Chunk {
-        generate_chunk(x, z, &self.data, self.generator)
+        generate_chunk(x, z, &self.data, &self.generator)
     }
     pub fn missing_imported_chunk(error: &(dyn std::error::Error + 'static)) -> bool {
         matches!(
@@ -1894,6 +1936,47 @@ impl World {
         Ok(chunks)
     }
 
+    /// Structures that a command wants, if the official files are there.
+    pub(crate) fn architect(&self) -> Option<&Arc<Builder>> {
+        self.architect.get()
+    }
+
+    /// Whether new chunks get structures.
+    pub(crate) fn has_structures(&self) -> bool {
+        self.generator.builder().is_some()
+    }
+
+    pub(crate) fn land(&self) -> Land<'_> {
+        self.generator.land(&self.data)
+    }
+
+    /// The inhabitants of new structures. Those without room come later.
+    pub(crate) fn take_newborn(&self, most: usize) -> Result<Vec<Newborn>> {
+        let mut list = self
+            .new_chunks
+            .born
+            .lock()
+            .map_err(|_| "chunk list lock poisoned")?;
+        let count = list.len().min(most);
+        Ok(list.drain(..count).collect())
+    }
+
+    pub(crate) fn has_newborn(&self) -> bool {
+        self.new_chunks
+            .born
+            .lock()
+            .is_ok_and(|list| !list.is_empty())
+    }
+
+    pub(crate) fn keep_newborn(&self, newborn: Vec<Newborn>) -> Result<()> {
+        self.new_chunks
+            .born
+            .lock()
+            .map_err(|_| "chunk list lock poisoned")?
+            .extend(newborn);
+        Ok(())
+    }
+
     /// Chunks that wait for their first animals.
     pub(crate) fn take_new_chunks(&self, most: usize) -> Result<Vec<(i32, i32)>> {
         let mut list = self
@@ -1911,7 +1994,7 @@ impl World {
         let store = Arc::clone(&self.store);
         let cache = Arc::clone(&self.cache);
         let data = Arc::clone(&self.data);
-        let generator = self.generator;
+        let generator = self.generator.clone();
         let stripes = Arc::clone(&self.stripes);
         let new_chunks = Arc::clone(&self.new_chunks);
         self.execute(move || {
@@ -1923,7 +2006,7 @@ impl World {
             if let Some(chunk) = cached {
                 return Ok(chunk);
             }
-            let chunk = load_or_generate(&store, x, z, &data, generator, &new_chunks)?;
+            let chunk = load_or_generate(&store, x, z, &data, &generator, &new_chunks)?;
             let chunk = Arc::new(chunk);
             validate_chunk(&chunk, &data)?;
             redstone.loaded(&chunk, &data);
@@ -1990,14 +2073,16 @@ impl World {
             new_chunks: Arc::new(NewChunks {
                 seed,
                 list: Mutex::default(),
+                born: Mutex::default(),
             }),
             hearths: hearths::Hearths::default(),
             beacons: beacons::Beacons::default(),
             daylight,
             border: Mutex::new(border::Border::open(path)?),
             dimension,
-            generator,
             generated_spawn: generator.spawn(&data),
+            generator,
+            architect: OnceLock::new(),
             players,
             shutdown,
             failed,
@@ -2092,7 +2177,7 @@ impl World {
                     let data = Arc::clone(&world.data);
                     let stripes = Arc::clone(&world.stripes);
                     let failed = Arc::clone(&world.failed);
-                    let generator = world.generator;
+                    let generator = world.generator.clone();
                     let dimension = world.dimension;
                     let redstone = Arc::clone(&world.redstone);
                     let new_chunks = Arc::clone(&world.new_chunks);
@@ -2113,7 +2198,7 @@ impl World {
                             chunk
                         } else {
                             let chunk =
-                                load_or_generate(&store, x, z, &data, generator, &new_chunks)?;
+                                load_or_generate(&store, x, z, &data, &generator, &new_chunks)?;
                             let chunk = Arc::new(chunk);
                             validate_chunk(&chunk, &data)?;
                             redstone.loaded(&chunk, &data);
@@ -2133,7 +2218,7 @@ impl World {
                             if (nx, nz) == (x, z) {
                                 Ok(Some(Arc::clone(&chunk)))
                             } else {
-                                light_neighbor(&store, &cache, nx, nz, &data, generator)
+                                light_neighbor(&store, &cache, nx, nz, &data, &generator)
                             }
                         })?;
                         let light = crate::lighting::compute(&neighbors, dimension);
@@ -2201,7 +2286,7 @@ impl World {
         let store = Arc::clone(&self.store);
         let cache = Arc::clone(&self.cache);
         let data = Arc::clone(&self.data);
-        let generator = self.generator;
+        let generator = self.generator.clone();
         let stripes = Arc::clone(&self.stripes);
         let ticket = self.workers.try_submit(move || {
             let _gameplay = gameplay;
@@ -2227,7 +2312,7 @@ impl World {
             } else {
                 store
                     .load(cx, cz)?
-                    .unwrap_or_else(|| generate_chunk(cx, cz, &data, generator))
+                    .unwrap_or_else(|| generate_chunk(cx, cz, &data, &generator))
             };
             validate_chunk(&chunk, &data)?;
             let old = chunk
@@ -2301,37 +2386,124 @@ impl World {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// The land of a dimension and, if the server wants them, its structures.
+#[derive(Clone, Debug)]
 pub(crate) enum Generator {
     Flat,
-    Normal(NormalGenerator),
-    Nether(NetherGenerator),
-    End(EndGenerator),
+    Normal(NormalGenerator, Option<Arc<Builder>>),
+    Nether(NetherGenerator, Option<Arc<Builder>>),
+    End(EndGenerator, Option<Arc<Builder>>),
+}
+
+/// The bare land, as structures ask for it.
+pub(crate) struct Land<'a> {
+    generator: &'a Generator,
+    data: &'a GameData,
+}
+
+impl crate::structures::Terrain for Land<'_> {
+    fn surface(&self, x: i32, z: i32) -> i32 {
+        match self.generator {
+            Generator::Normal(..) => self.floor(x, z).max(zerqon_world::NORMAL_SEA_LEVEL),
+            _ => self.floor(x, z),
+        }
+    }
+    fn floor(&self, x: i32, z: i32) -> i32 {
+        let (x, z) = (i64::from(x), i64::from(z));
+        match self.generator {
+            Generator::Flat => 63,
+            Generator::Normal(generator, _) => generator.surface_height(x, z),
+            // The first free layer is known there.
+            Generator::Nether(generator, _) => generator.floor_at(x, z).map_or(31, |y| y - 1),
+            Generator::End(generator, _) => generator.surface_at(x, z).unwrap_or(0),
+        }
+    }
+    fn biome(&self, x: i32, z: i32) -> &str {
+        let biome = self.generator.biome(x, z, self.data);
+        self.data.biome_name(biome).unwrap_or_default()
+    }
+    fn biomes(&self) -> Vec<&str> {
+        let tag = match self.generator {
+            Generator::Flat => return vec!["minecraft:plains"],
+            Generator::Normal(..) => {
+                let ids = self.data.normal.map(|land| {
+                    [
+                        land.plains,
+                        land.forest,
+                        land.desert,
+                        land.snowy_plains,
+                        land.ocean,
+                        land.river,
+                        land.mountains,
+                    ]
+                });
+                let ids = ids.into_iter().flatten();
+                return ids.filter_map(|id| self.data.biome_name(id)).collect();
+            }
+            Generator::Nether(..) => "minecraft:is_nether",
+            Generator::End(..) => "minecraft:is_end",
+        };
+        let biomes = self.data.biome_tag(tag).into_iter().flatten();
+        biomes.map(String::as_str).collect()
+    }
+    fn heights(&self) -> [i32; 2] {
+        match self.generator {
+            Generator::Flat | Generator::Normal(..) => [zerqon_world::MIN_Y, 319],
+            Generator::Nether(..) => [0, zerqon_world::NETHER_CEILING],
+            Generator::End(..) => [0, 255],
+        }
+    }
 }
 
 impl Generator {
-    fn generate(self, x: i32, z: i32, data: &GameData) -> Chunk {
-        match self {
-            Self::Flat => Chunk::flat(x, z, data.flat),
-            Self::Normal(generator) => generator.generate(x, z),
-            Self::Nether(generator) => generator.generate(x, z),
-            Self::End(generator) => generator.generate(x, z),
+    pub(crate) fn land<'a>(&'a self, data: &'a GameData) -> Land<'a> {
+        Land {
+            generator: self,
+            data,
         }
     }
-    fn biome(self, x: i32, z: i32, data: &GameData) -> i32 {
+    pub(crate) fn builder(&self) -> Option<&Arc<Builder>> {
+        match self {
+            Self::Flat => None,
+            Self::Normal(_, builder) | Self::Nether(_, builder) | Self::End(_, builder) => {
+                builder.as_ref()
+            }
+        }
+    }
+    /// A new chunk with its structures, and the mobs that live in them.
+    pub(crate) fn generate(&self, x: i32, z: i32, data: &GameData) -> (Chunk, Vec<Newborn>) {
+        let land = self.land(data);
+        let builder = self.builder();
+        let sites = builder.map(|builder| builder.near(x, z, &land));
+        let sites = sites.unwrap_or_default();
+        let chunk = match self {
+            Self::Flat => Chunk::flat(x, z, data.flat),
+            Self::Normal(generator, Some(builder)) if !sites.is_empty() => {
+                generator.generate_shaped(x, z, &builder.shape(&sites))
+            }
+            Self::Normal(generator, _) => generator.generate(x, z),
+            Self::Nether(generator, _) => generator.generate(x, z),
+            Self::End(generator, _) => generator.generate(x, z),
+        };
+        match builder {
+            Some(builder) if !sites.is_empty() => builder.raise(chunk, &sites),
+            _ => (chunk, Vec::new()),
+        }
+    }
+    fn biome(&self, x: i32, z: i32, data: &GameData) -> i32 {
         let (x, z) = (i64::from(x), i64::from(z));
         match self {
             Self::Flat => data.plains_biome,
-            Self::Normal(generator) => generator.biome_at(x, z),
-            Self::Nether(generator) => generator.biome_at(x, z),
-            Self::End(generator) => generator.biome_at(x, z),
+            Self::Normal(generator, _) => generator.biome_at(x, z),
+            Self::Nether(generator, _) => generator.biome_at(x, z),
+            Self::End(generator, _) => generator.biome_at(x, z),
         }
     }
-    fn persistent(self) -> bool {
+    fn persistent(&self) -> bool {
         !matches!(self, Self::Flat)
     }
     fn encode(
-        self,
+        &self,
         chunk: &Chunk,
         data: &GameData,
         dimension: Dimension,
@@ -2345,21 +2517,21 @@ impl Generator {
         };
         match self {
             Self::Flat => crate::packets::chunk_in(chunk, data, dimension, None, layers()),
-            Self::Normal(generator) => crate::packets::chunk_in(
+            Self::Normal(generator, _) => crate::packets::chunk_in(
                 chunk,
                 data,
                 dimension,
                 Some(&|x, z| generator.biome_at(x, z)),
                 layers(),
             ),
-            Self::Nether(generator) => crate::packets::chunk_in(
+            Self::Nether(generator, _) => crate::packets::chunk_in(
                 chunk,
                 data,
                 dimension,
                 Some(&|x, z| generator.biome_at(x, z)),
                 layers(),
             ),
-            Self::End(generator) => crate::packets::chunk_in(
+            Self::End(generator, _) => crate::packets::chunk_in(
                 chunk,
                 data,
                 dimension,
@@ -2368,18 +2540,18 @@ impl Generator {
             ),
         }
     }
-    fn spawn(self, data: &GameData) -> [i32; 3] {
+    fn spawn(&self, data: &GameData) -> [i32; 3] {
         match self {
             Self::Flat => [0, 64, 0],
-            Self::Normal(generator) => normal_spawn(generator, data),
-            Self::Nether(generator) => [0, generator.floor_at(0, 0).unwrap_or(64), 0],
-            Self::End(_) => zerqon_world::END_SPAWN,
+            Self::Normal(generator, _) => normal_spawn(*generator, data),
+            Self::Nether(generator, _) => [0, generator.floor_at(0, 0).unwrap_or(64), 0],
+            Self::End(..) => zerqon_world::END_SPAWN,
         }
     }
 }
 
-fn generate_chunk(x: i32, z: i32, data: &GameData, generator: Generator) -> Chunk {
-    generator.generate(x, z, data)
+fn generate_chunk(x: i32, z: i32, data: &GameData, generator: &Generator) -> Chunk {
+    generator.generate(x, z, data).0
 }
 
 fn light_neighbor(
@@ -2388,7 +2560,7 @@ fn light_neighbor(
     x: i32,
     z: i32,
     data: &GameData,
-    generator: Generator,
+    generator: &Generator,
 ) -> std::result::Result<Option<Arc<Chunk>>, zerqon_world::WorldError> {
     use zerqon_world::WorldError;
     if let Some(chunk) = cache
@@ -2416,17 +2588,17 @@ fn load_or_generate(
     x: i32,
     z: i32,
     data: &GameData,
-    generator: Generator,
+    generator: &Generator,
     new_chunks: &NewChunks,
 ) -> std::result::Result<Chunk, zerqon_world::WorldError> {
     if let Some(chunk) = store.load(x, z)? {
         return Ok(chunk);
     }
-    let chunk = generate_chunk(x, z, data, generator);
+    let (chunk, born) = generator.generate(x, z, data);
     validate_chunk(&chunk, data)?;
     let herd = begins_with_animals(new_chunks.seed, x, z, data, generator);
     // Without a record of it the same chunk would get its animals again.
-    if generator.persistent() || herd {
+    if generator.persistent() || herd || !born.is_empty() {
         store.save(&chunk)?;
     }
     if herd {
@@ -2437,6 +2609,14 @@ fn load_or_generate(
             list.push((x, z));
         }
     }
+    if !born.is_empty() {
+        let list = new_chunks.born.lock();
+        let mut list =
+            list.map_err(|_| zerqon_world::WorldError::Corrupt("chunk list poisoned"))?;
+        if list.len() < 4096 {
+            list.extend(born);
+        }
+    }
     Ok(chunk)
 }
 
@@ -2444,10 +2624,12 @@ fn load_or_generate(
 struct NewChunks {
     seed: u64,
     list: Mutex<Vec<(i32, i32)>>,
+    /// The inhabitants of new structures.
+    born: Mutex<Vec<Newborn>>,
 }
 
 /// The same chunk always has the same luck, however often it is made.
-fn begins_with_animals(seed: u64, x: i32, z: i32, data: &GameData, generator: Generator) -> bool {
+fn begins_with_animals(seed: u64, x: i32, z: i32, data: &GameData, generator: &Generator) -> bool {
     let biome = generator.biome(x * 16 + 8, z * 16 + 8, data);
     let Some(name) = data.biome_name(biome) else {
         return false;

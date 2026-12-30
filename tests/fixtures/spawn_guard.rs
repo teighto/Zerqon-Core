@@ -25,14 +25,6 @@ async fn answer(client: &mut Client, sequence: i32, block: [i32; 3]) -> (Option<
     (state, told)
 }
 
-/// Waits until the client saw everything that the console did before.
-async fn settled(client: &mut Client) {
-    client.command("tps").await;
-    timeout(Duration::from_secs(8), client.chat_containing("TPS"))
-        .await
-        .expect("no answer to a command");
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires official26.3 generated data"]
 async fn only_operators_build_at_the_spawn() {
@@ -52,8 +44,7 @@ async fn scenario() {
     std::fs::write(&path, text.replace("spawn-protection=0", "")).unwrap();
     let mut server = Server::start_in_mode(directory.path(), "creative");
     let mut guest = Client::join(&server.address, "Guest").await;
-    server.command("give Guest stone 9");
-    settled(&mut guest).await;
+    server.confirmed("give Guest stone 9", "Gave 9").await;
 
     // Without operators nothing is protected.
     guest.send(66, &place_body([2, 63, 2], 1)).await;
@@ -75,8 +66,7 @@ async fn scenario() {
 
     // Buckets find their target themselves.
     server.command("clear Guest");
-    server.command("give Guest water_bucket");
-    settled(&mut guest).await;
+    server.confirmed("give Guest water_bucket", "Gave 1").await;
     let mut pour = vec![0];
     put_varint(4, &mut pour);
     for angle in [0.0_f32, 60.0] {

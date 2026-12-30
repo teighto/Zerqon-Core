@@ -87,7 +87,7 @@ impl Site {
     }
 
     async fn expect(&mut self, at: Pos, block: &str, property: Option<(&str, &str)>) {
-        self.within(6000, at, block, property).await;
+        self.within(20_000, at, block, property).await;
     }
 
     async fn finish(mut self) {
@@ -247,8 +247,8 @@ async fn hoppers_keep_their_speed_among_many_others_and_obey_redstone() {
     assert_eq!(slots, 63);
     site.client.menu_click(54, 0, 1).await;
     site.client.close_menu().await;
-    // Eight items need 3.2 seconds, plus one stage through the hopper.
-    tokio::time::sleep(Duration::from_millis(5000)).await;
+    // Eight items need 64 ticks, plus one stage through the hopper.
+    site.server.live_through(100).await;
     site.click([2, 63, 3]).await;
     assert_eq!(site.client.snapshot.slots[0], stone(8));
     site.client.close_menu().await;

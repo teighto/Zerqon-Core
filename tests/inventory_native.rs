@@ -156,6 +156,44 @@ impl Server {
         .await
         .unwrap_or_else(|_| panic!("No console confirmation for {command}"));
     }
+    /// The number of ticks that the world has lived.
+    async fn game_time(&mut self) -> u64 {
+        self.command("time query gametime");
+        timeout(Duration::from_secs(8), async {
+            loop {
+                while let Ok(line) = self.lines.try_recv() {
+                    if let Some((_, time)) = line.split_once("The game time is ") {
+                        let digits: String =
+                            time.chars().take_while(char::is_ascii_digit).collect();
+                        return digits.parse().unwrap();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no game time")
+    }
+    /// Waits in ticks, because a busy computer does fewer of them in a second.
+    async fn live_through(&mut self, ticks: u64) {
+        let (began, start) = (std::time::Instant::now(), self.game_time().await);
+        while self.game_time().await < start + ticks {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "the world stands still"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            use std::io::Write;
+            let each = began.elapsed().as_millis() / u128::from(ticks);
+            // Past the capture of the test harness.
+            let _ = writeln!(
+                std::io::stdout(),
+                "\n::notice title=Tick::{ticks} ticks took {each} ms each"
+            );
+        }
+    }
     async fn stop(&mut self) {
         self.command("stop");
         let status = timeout(Duration::from_secs(10), async {
@@ -1969,6 +2007,13 @@ async fn native_tnt_falls_damages_entities_and_allows_survival_respawn() {
                 if id != 124 {
                     continue;
                 }
+                // A slow server shows its own TPS in red as well.
+                if body
+                    .windows(expected.len())
+                    .any(|part| part == expected.as_bytes())
+                {
+                    return;
+                }
                 assert!(
                     !["§c".as_bytes(), b"you do not have permission".as_slice()]
                         .iter()
@@ -1976,12 +2021,6 @@ async fn native_tnt_falls_damages_entities_and_allows_survival_respawn() {
                     "command {text:?} failed: {}",
                     String::from_utf8_lossy(&body)
                 );
-                if body
-                    .windows(expected.len())
-                    .any(|part| part == expected.as_bytes())
-                {
-                    return;
-                }
             }
         })
         .await
@@ -4315,6 +4354,8 @@ mod falls;
 
 #[path = "fixtures/chunks.rs"]
 mod chunks;
+#[path = "fixtures/structures.rs"]
+mod structures;
 
 #[path = "fixtures/spawn_guard.rs"]
 mod spawn_guard;

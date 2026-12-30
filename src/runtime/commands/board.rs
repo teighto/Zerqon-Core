@@ -944,6 +944,7 @@ impl State {
         if let Some(inventories) = &self.inventories {
             known.recipes = inventories.crafting().book.names().cloned().collect();
         }
+        self.known_structures(&mut known);
         known
     }
 

@@ -77,6 +77,7 @@ mod setup;
 mod shutdown_signals;
 mod snbt;
 mod spark;
+mod structures;
 #[cfg(test)]
 mod test_support;
 mod tnt;

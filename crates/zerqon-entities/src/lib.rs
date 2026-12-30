@@ -582,6 +582,17 @@ impl EntityWorld {
     pub fn take_rewards(&mut self) -> Vec<([f64; 3], u32)> {
         std::mem::take(&mut self.rewards)
     }
+    /// Turns a new mob and makes it a child.
+    pub fn orient(&mut self, id: i32, yaw: f32, baby: bool) -> Option<Mob> {
+        let mob = self.entities.get_mut(&id)?;
+        mob.yaw = yaw;
+        if baby && mob.kind.grows() {
+            mob.age = -24_000;
+        } else if baby && mob.kind.has_small_form() {
+            mob.age = -1;
+        }
+        Some(mob.clone())
+    }
     pub fn extra_mut(&mut self, id: i32) -> Option<&mut Extra> {
         Some(&mut self.entities.get_mut(&id)?.extra)
     }
