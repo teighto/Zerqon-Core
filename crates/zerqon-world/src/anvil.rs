@@ -169,6 +169,7 @@ pub fn import_world_blocks_cancellable(
         world_id: Some(world_metadata.world_id),
         applied: vec![
             "chunk.block_states".into(),
+            "chunk.biomes".into(),
             "world_metadata.identity".into(),
             "world_metadata.spawn".into(),
             "generation_policy.existing_only".into(),
@@ -181,7 +182,7 @@ pub fn import_world_blocks_cancellable(
             "source_game_rules_and_clocks_execution".into(),
             "source_generator_execution".into(),
             "non_overworld_chunks".into(),
-            "biomes_and_lighting".into(),
+            "lighting".into(),
             "block_entity_behavior_and_inventories".into(),
             "scheduled_ticks".into(),
             "vanilla_entities_and_playerdata".into(),
@@ -492,6 +493,7 @@ impl RegionReader {
             z: raw.z_pos,
             sections: std::array::from_fn(|_| Section::uniform(air)),
             block_entities: Default::default(),
+            painted: None,
         };
         let mut metadata = ChunkMetadata {
             block_entities: raw.block_entities.len(),
@@ -514,7 +516,11 @@ impl RegionReader {
             if !seen.insert(section.y) {
                 return Err(invalid("duplicate section Y"));
             }
-            metadata.biome_sections += usize::from(section.biomes.is_some());
+            if let Some(biomes) = &section.biomes
+                && !paint(&mut chunk, i32::from(section.y) * 16, biomes)
+            {
+                metadata.biome_sections += 1;
+            }
             metadata.light_sections +=
                 usize::from(section.block_light.is_some() || section.sky_light.is_some());
             let Some(states) = section.block_states else {
@@ -566,6 +572,54 @@ impl RegionReader {
         }
         Ok(Some(ImportedChunk { chunk, metadata }))
     }
+}
+
+/// Takes over the biomes of a section. The answer is false when they are damaged.
+fn paint(chunk: &mut Chunk, bottom: i32, biomes: &fastnbt::Value) -> bool {
+    use fastnbt::Value;
+    let Value::Compound(biomes) = biomes else {
+        return false;
+    };
+    let Some(Value::List(palette)) = biomes.get("palette") else {
+        return false;
+    };
+    let names: Option<Vec<&str>> = palette
+        .iter()
+        .map(|name| match name {
+            Value::String(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let Some(names) = names.filter(|names| (1..=64).contains(&names.len())) else {
+        return false;
+    };
+    let bits = (usize::BITS - (names.len() - 1).leading_zeros()) as usize;
+    let words: &[i64] = match biomes.get("data") {
+        Some(Value::LongArray(words)) => words,
+        _ => &[],
+    };
+    let per_word = 64_usize.checked_div(bits).unwrap_or(64);
+    if bits > 0 && words.len() != 64_usize.div_ceil(per_word) {
+        return false;
+    }
+    let mut cells = Vec::with_capacity(64);
+    for index in 0..64_usize {
+        let kind = match bits {
+            0 => 0,
+            _ => {
+                (words[index / per_word] as u64 >> (index % per_word * bits)) as usize
+                    & ((1 << bits) - 1)
+            }
+        };
+        let Some(&name) = names.get(kind) else {
+            return false;
+        };
+        let [x, z] = [index % 4, index / 4 % 4].map(|cell| cell as u8 * 4);
+        let y = bottom + (index / 16) as i32 * 4;
+        cells.push((x, y, z, name));
+    }
+    let mut cells = cells.into_iter();
+    cells.all(|(x, y, z, name)| chunk.paint(x, y, z, name).is_ok())
 }
 
 fn invalid(message: impl Into<String>) -> ImportError {

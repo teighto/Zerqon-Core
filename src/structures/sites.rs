@@ -19,7 +19,12 @@ pub(crate) trait Terrain {
     fn surface(&self, x: i32, z: i32) -> i32;
     /// The highest solid block.
     fn floor(&self, x: i32, z: i32) -> i32;
+    /// The biome of the surface.
     fn biome(&self, x: i32, z: i32) -> &str;
+    /// The biome of a block, which may lie in a cave.
+    fn biome_in(&self, at: [i32; 3]) -> &str {
+        self.biome(at[0], at[2])
+    }
     /// Every biome that the land may have.
     fn biomes(&self) -> Vec<&str>;
     /// The lowest and the highest layer.
@@ -230,6 +235,15 @@ impl Site {
         })
     }
 
+    /// Whether one of its rooms lies between these corners.
+    pub(super) fn takes(&self, min: Point, max: Point) -> bool {
+        self.pieces.iter().any(|piece| {
+            (0..3).all(|axis| {
+                piece.bounds.min[axis] <= max[axis] && piece.bounds.max[axis] >= min[axis]
+            })
+        })
+    }
+
     fn of(name: &str, pieces: Vec<Piece>, seed: u64) -> Option<Self> {
         let bounds = pieces.iter().map(|piece| piece.bounds);
         let bounds = bounds.reduce(|all, piece| all.join(&piece))?;
@@ -370,7 +384,13 @@ impl Library {
                 continue;
             };
             let middle = chunk.map(|axis| axis * 16 + 8);
-            if !self.lives(structure, terrain.biome(middle[0], middle[1]), data) {
+            // Those that lie deep ask for the biome down there.
+            let biome = match name.trim_start_matches("minecraft:") {
+                "ancient_city" => terrain.biome_in([middle[0], -27, middle[1]]),
+                "trial_chambers" => terrain.biome_in([middle[0], -30, middle[1]]),
+                _ => terrain.biome(middle[0], middle[1]),
+            };
+            if !self.lives(structure, biome, data) {
                 continue;
             }
             let own = mixed(seed, chunk, set.placement.salt as u32 as u64);

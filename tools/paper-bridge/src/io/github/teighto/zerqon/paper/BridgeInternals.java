@@ -20,7 +20,7 @@ public final class BridgeInternals implements io.papermc.paper.InternalAPIBridge
     @Override public net.kyori.adventure.text.Component resolveWithContext(net.kyori.adventure.text.Component arg0, org.bukkit.command.CommandSender arg1, org.bukkit.entity.Entity arg2, boolean arg3) { return arg0; }
     @Override public net.kyori.adventure.text.flattener.ComponentFlattener componentFlattener() { return net.kyori.adventure.text.flattener.ComponentFlattener.basic(); }
     @Override public org.bukkit.attribute.Attributable getDefaultEntityAttributes(org.bukkit.NamespacedKey arg0) { throw new UnsupportedOperationException("Zerqon Paper API is not implemented: InternalAPIBridge.getDefaultEntityAttributes"); }
-    @Override public org.bukkit.block.Biome constructLegacyCustomBiome() { throw new UnsupportedOperationException("Zerqon Paper API is not implemented: InternalAPIBridge.constructLegacyCustomBiome"); }
+    @Override public org.bukkit.block.Biome constructLegacyCustomBiome() { return (org.bukkit.block.Biome) Stubs.create(org.bukkit.craftbukkit.CraftRegistryItem.class, java.util.List.of(org.bukkit.block.Biome.class), org.bukkit.NamespacedKey.minecraft("custom"), -1); }
     @Override public org.bukkit.damage.DamageEffect getDamageEffect(java.lang.String arg0) { return Stubs.create(DamageEffect.class, arg0); }
     @Override public org.bukkit.damage.DamageSource.Builder createDamageSourceBuilder(org.bukkit.damage.DamageType arg0) { return new Damage(arg0); }
     @Override public org.bukkit.enchantments.EnchantmentOffer[] rollEnchantmentOffers(org.bukkit.inventory.ItemStack arg0, int arg1, int arg2, int arg3) { throw new UnsupportedOperationException("Zerqon Paper API is not implemented: InternalAPIBridge.rollEnchantmentOffers"); }

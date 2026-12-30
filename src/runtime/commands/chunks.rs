@@ -250,9 +250,16 @@ impl State {
                 let found = world
                     .execute(move || {
                         Ok(rings(BIOME_REACH / BIOME_STEP).find_map(|(x, z)| {
-                            let at = [from[0] + x * BIOME_STEP, from[1], from[2] + z * BIOME_STEP];
-                            let biome = search.biome_at(at[0], at[2]);
-                            fits.contains(&biome).then_some((at, biome))
+                            let [x, z] = [from[0] + x * BIOME_STEP, from[2] + z * BIOME_STEP];
+                            // First at the height of the player, then above and below.
+                            let layers = (0..12).flat_map(|step| [step * 32, step * -32]);
+                            let heights = layers
+                                .map(|way| from[1].clamp(-60, 300) + way)
+                                .filter(|y| (-64..320).contains(y));
+                            heights.map(|y| [x, y, z]).find_map(|at| {
+                                let biome = search.biome_in(at);
+                                fits.contains(&biome).then_some((at, biome))
+                            })
                         }))
                     })
                     .await?;

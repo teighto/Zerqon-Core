@@ -30,6 +30,8 @@ pub enum Tree {
     RedPoplar,
     OrangePoplar,
     YellowPoplar,
+    /// Grows over lush caves.
+    Azalea,
     RedMushroom,
     BrownMushroom,
 }
@@ -46,6 +48,8 @@ pub enum Part {
     Log(Axis),
     /// With the distance to the nearest log.
     Leaves(u8),
+    /// Leaves with flowers, where a tree has them.
+    Bloom(u8),
     /// Hangs on the block at this side.
     Vine(Direction),
     /// Grows on the block at this side, with its age.
@@ -63,7 +67,7 @@ pub type Shape = Vec<([i32; 3], Part)>;
 
 impl Part {
     /// How many different parts there are.
-    pub const COUNT: usize = 93;
+    pub const COUNT: usize = 99;
 
     /// The number of this part among all of them.
     pub fn index(self) -> usize {
@@ -81,6 +85,7 @@ impl Part {
                 let bits = faces.iter().enumerate();
                 29 + bits.map(|(bit, &on)| usize::from(on) << bit).sum::<usize>()
             }
+            Self::Bloom(far) => 93 + usize::from(far.clamp(1, FAR) - 1),
         }
     }
 
@@ -99,11 +104,12 @@ impl Part {
             .chain(cocoa)
             .chain(rest)
             .chain(caps)
+            .chain((1..=FAR).map(Self::Bloom))
     }
 }
 
 impl Tree {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Oak,
         Self::FancyOak,
         Self::SwampOak,
@@ -125,6 +131,7 @@ impl Tree {
         Self::RedPoplar,
         Self::OrangePoplar,
         Self::YellowPoplar,
+        Self::Azalea,
         Self::RedMushroom,
         Self::BrownMushroom,
     ];
@@ -146,6 +153,7 @@ impl Tree {
             Self::Cherry => "minecraft:cherry_sapling",
             Self::Mangrove => "minecraft:mangrove_propagule",
             Self::RedPoplar | Self::OrangePoplar | Self::YellowPoplar => "minecraft:poplar_sapling",
+            Self::Azalea => "minecraft:azalea",
             Self::RedMushroom => "minecraft:red_mushroom",
             Self::BrownMushroom => "minecraft:brown_mushroom",
         }
@@ -171,6 +179,7 @@ impl Tree {
             Self::RedPoplar => ("minecraft:poplar_log", "minecraft:red_poplar_leaves"),
             Self::OrangePoplar => ("minecraft:poplar_log", "minecraft:orange_poplar_leaves"),
             Self::YellowPoplar => ("minecraft:poplar_log", "minecraft:yellow_poplar_leaves"),
+            Self::Azalea => ("minecraft:oak_log", "minecraft:azalea_leaves"),
             _ => ("minecraft:oak_log", "minecraft:oak_leaves"),
         };
         match part {
@@ -182,7 +191,11 @@ impl Tree {
                 };
                 (log, vec![("axis", axis)])
             }
-            Part::Leaves(far) => {
+            Part::Leaves(far) | Part::Bloom(far) => {
+                let leaves = match (self, part) {
+                    (Self::Azalea, Part::Bloom(_)) => "minecraft:flowering_azalea_leaves",
+                    _ => leaves,
+                };
                 const NUMBERS: [&str; FAR as usize] = ["1", "2", "3", "4", "5", "6"];
                 let far = NUMBERS[usize::from(far.clamp(1, FAR) - 1)];
                 (leaves, vec![("distance", far)])
@@ -235,7 +248,18 @@ impl Tree {
             extra: BTreeMap::new(),
         };
         plan.grow(self);
-        plan.finish()
+        let mut blooms = Dice(plan.dice.next());
+        let mut shape = plan.finish();
+        if self == Self::Azalea {
+            for (_, part) in &mut shape {
+                if let Part::Leaves(far) = *part
+                    && blooms.below(4) == 0
+                {
+                    *part = Part::Bloom(far);
+                }
+            }
+        }
+        shape
     }
 }
 
@@ -471,6 +495,7 @@ impl Plan {
                 self.moss();
             }
             Tree::Cherry => self.cherry(),
+            Tree::Azalea => self.azalea(),
             Tree::Mangrove => self.mangrove(),
             Tree::RedPoplar | Tree::OrangePoplar | Tree::YellowPoplar => self.poplar(),
             Tree::RedMushroom => self.mushroom(true),
@@ -670,6 +695,41 @@ impl Plan {
                 }
                 self.row([x, top - 1, z], 2, false, &mut { corner });
                 self.row([x, top, z], 1, false, &mut |_, _, _, _| false);
+            }
+        }
+    }
+
+    fn azalea(&mut self) {
+        let height = 4 + self.dice.below(3);
+        let lean = self.dice.side();
+        let mut at = [0, 0, 0];
+        let mut crowns = Vec::new();
+        for y in 0..height {
+            at[1] = y;
+            if y + 1 == height && self.dice.below(2) == 0 {
+                at = beside(at, lean, 1);
+            }
+            self.log(at, Axis::Y);
+            if y >= 3 {
+                crowns.push(at);
+            }
+        }
+        for _ in 0..1 + self.dice.below(2) {
+            at = beside(at, lean, 1);
+            self.log(at, Axis::Y);
+            crowns.push(at);
+        }
+        for crown in crowns {
+            for _ in 0..50 {
+                let mut spread = |limit: i32| self.dice.below(limit) - self.dice.below(limit);
+                let leaf = [
+                    crown[0] + spread(3),
+                    crown[1] + spread(2),
+                    crown[2] + spread(3),
+                ];
+                if leaf[1] > 0 {
+                    self.leaves.insert(leaf, u8::MAX);
+                }
             }
         }
     }
@@ -1054,12 +1114,12 @@ mod tests {
                     );
                     assert!((-5..=40).contains(&y), "{tree:?} {seed} at {y}");
                     // A leaf has a log or a leaf nearer to one beside it.
-                    if let Part::Leaves(far) = *part {
+                    if let Part::Leaves(far) | Part::Bloom(far) = *part {
                         assert!((1..=FAR).contains(&far));
                         let near = Direction::ALL.iter().any(|&face| {
                             match parts.get(&beside([x, y, z], face, 1)) {
                                 Some(Part::Log(_) | Part::Stem) => far == 1,
-                                Some(Part::Leaves(other)) => other + 1 == far,
+                                Some(Part::Leaves(other) | Part::Bloom(other)) => other + 1 == far,
                                 _ => false,
                             }
                         });

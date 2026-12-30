@@ -76,6 +76,8 @@ enum Parser {
     Player,
     Players,
     Resource(&'static str),
+    /// One entry of a registry that clients know.
+    Element(&'static str),
     /// The same or a tag.
     Tagged(&'static str),
     /// A structure and, if asked for, a tag of them.
@@ -291,6 +293,10 @@ impl<'a> Node<'a> {
             }
             Plain(id) => put_varint(id, out),
             Resource(registry) => {
+                out.push(46);
+                put_string(registry, out);
+            }
+            Element(registry) => {
                 out.push(46);
                 put_string(registry, out);
             }
@@ -681,6 +687,15 @@ fn command(name: &str, level: u8) -> Node<'_> {
             node.required([arg("from", BlockPosition).required([
                 arg("to", BlockPosition).required([arg("block", BlockState).optional(after)])
             ])])
+        }
+        "fillbiome" => {
+            const BIOMES: &str = "minecraft:worldgen/biome";
+            let filter = arg("filter", Tagged(BIOMES));
+            let biome =
+                arg("biome", Element(BIOMES)).optional([literal("replace").required([filter])]);
+            node.required([
+                arg("from", BlockPosition).required([arg("to", BlockPosition).required([biome])])
+            ])
         }
         "clone" => {
             let modes = || ["force", "move", "normal", "strict"].map(literal);

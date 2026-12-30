@@ -613,12 +613,18 @@ impl ItemDrops {
             let known = trial.probe(ground, way, scratch)?;
             let left: [f64; 3] = std::array::from_fn(|axis| to[axis] - trial.position[axis]);
             let reached = left[0].powi(2) + left[2].powi(2) <= 0.0625 && left[1].abs() <= 0.5;
-            // A boat that is stuck in a block may only wriggle out of it.
+            let target = vehicle.bounds_at(to);
+            // A boat that is stuck in a block may only wriggle out of it, a
+            // little further with each step.
             known
                 && if free {
-                    reached && ground.free(vehicle.bounds_at(to), scratch)
+                    reached && ground.free(target, scratch)
                 } else {
-                    far <= 1.0
+                    far <= 0.25
+                        && ground.overlap(old, scratch).is_some_and(|before| {
+                            let after = ground.overlap(target, scratch);
+                            after.is_some_and(|after| far == 0.0 || after < before)
+                        })
                 }
         };
         if allowed {
@@ -1289,8 +1295,9 @@ impl DropLease {
             .collect()
     }
 
-    /// The write that puts this cargo into a hold.
-    pub(crate) fn load_hold(&self, key: DropKey, slots: &[Slot]) -> Result<DropWrite> {
+    /// The write that puts this cargo into a hold. Until the commit its weight
+    /// counts for everything else that this lease adds.
+    pub(crate) fn load_hold(&mut self, key: DropKey, slots: &[Slot]) -> Result<DropWrite> {
         let (vehicle, _) = self.vehicle(key).ok_or("This vehicle is gone")?;
         let mut vehicle = vehicle.clone();
         vehicle.slots = slots.to_vec();
@@ -1298,9 +1305,15 @@ impl DropLease {
         let old = self.live.fleet.berths.get(&key).map_or(0, |it| it.cost);
         let new = write.replacement.as_ref().map_or(0, cost);
         // Cargo counts like lying items. Taking something out is always possible.
-        if new > old && self.live.bytes.saturating_add(new - old) > self.service.memory {
+        let more = new.saturating_sub(old);
+        let before = self.growing.remove(&key);
+        if more > 0 && self.heavy(more) {
+            if let Some(before) = before {
+                self.growing.insert(key, before);
+            }
             return Err(ItemsFull.into());
         }
+        self.growing.insert(key, more);
         Ok(write)
     }
 
@@ -1332,6 +1345,7 @@ impl DropLease {
         let vehicle = berth.vehicle.clone();
         let write = self.write_vehicle(key, &vehicle)?;
         self.live.settle(&write);
+        self.growing.remove(&key);
         Ok(())
     }
 

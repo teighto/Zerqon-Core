@@ -129,7 +129,7 @@ async fn a_normal_world_has_villages_where_the_search_says() {
         &[
             (
                 "locate structure village_snowy",
-                "The nearest minecraft:village_snowy is at [336, ~, 80]",
+                "The nearest minecraft:village_snowy is at [-944, ~, 272]",
             ),
             (
                 "locate structure #village",
@@ -160,7 +160,7 @@ async fn a_normal_world_has_villages_where_the_search_says() {
                 "Could not find a structure of type \"minecraft:end_city\" nearby",
             ),
             (
-                "forceload add 288 16 383 95",
+                "forceload add -992 224 -897 303",
                 "chunks in minecraft:overworld",
             ),
         ],
@@ -168,7 +168,7 @@ async fn a_normal_world_has_villages_where_the_search_says() {
     .await;
     until(
         &mut server,
-        "execute positioned 336 130 80 if entity @e[type=villager,distance=..120]",
+        "execute positioned -944 100 272 if entity @e[type=villager,distance=..120]",
         "Test passed",
     )
     .await;

@@ -862,3 +862,77 @@ async fn blocks_change_by_themselves_as_in_the_original() {
     server.player_left("One").await;
     server.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn biomes_can_be_painted_and_stay() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = Server::start_in_mode(directory.path(), "creative");
+    let mut painter = Client::join(&server.address, "Painter").await;
+    all(
+        &mut server,
+        &[
+            ("execute if biome 5 64 5 plains", "Test passed"),
+            (
+                "fillbiome 0 60 0 17 70 9 minecraft:nowhere",
+                "Can't find element 'minecraft:nowhere' of type 'minecraft:worldgen/biome'",
+            ),
+            (
+                "fillbiome 0 -64 0 200 200 200 desert",
+                "Too many blocks in the specified volume (maximum 32768",
+            ),
+            // Five by three by three cells, in two chunks.
+            (
+                "fillbiome 17 70 9 0 60 0 desert",
+                "45 biome entry/entries set between 0, 60, 0 and 16, 68, 8",
+            ),
+        ],
+    )
+    .await;
+    // The client learns only the biomes of the changed chunks.
+    wait_for(&mut painter, 13, &[]).await;
+    let kept = [
+        ("execute if biome 5 64 5 desert", "Test passed"),
+        ("execute if biome 19 71 11 desert", "Test passed"),
+        ("execute if biome 20 64 5 plains", "Test passed"),
+        ("execute if biome 5 72 5 plains", "Test passed"),
+        (
+            "execute if biome 5 64 5 #minecraft:is_forest",
+            "Test failed",
+        ),
+    ];
+    all(&mut server, &kept).await;
+    all(
+        &mut server,
+        &[
+            (
+                "fillbiome 0 60 0 17 70 9 desert",
+                "No biome entries were changed",
+            ),
+            (
+                "fillbiome 0 60 0 3 90 3 jungle replace #minecraft:is_jungle",
+                "No biome entries were changed",
+            ),
+            (
+                "fillbiome 0 60 0 3 90 3 jungle replace desert",
+                "3 biome entry/entries set",
+            ),
+            ("execute if biome 1 61 1 jungle", "Test passed"),
+            ("execute if biome 1 80 1 plains", "Test passed"),
+        ],
+    )
+    .await;
+    drop(painter);
+    server.player_left("Painter").await;
+    server.stop().await;
+    let mut server = Server::start_in_mode(directory.path(), "creative");
+    let painter = Client::join(&server.address, "Painter").await;
+    all(&mut server, &kept).await;
+    all(
+        &mut server,
+        &[("execute if biome 1 61 1 jungle", "Test passed")],
+    )
+    .await;
+    drop(painter);
+    server.stop().await;
+}

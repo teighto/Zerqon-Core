@@ -53,11 +53,17 @@ fn normal_palette_and_chunk_biomes_use_prepared_registry_ids() {
         zerqon_world::NormalVersion::V2,
     ] {
         let generator = zerqon_world::NormalGenerator::with_version(0, palette, version);
-        check_chunk_biomes(&data, generator);
+        check_chunk_biomes(&data, zerqon_world::Overworld::Simple(generator));
     }
+    let palette = data
+        .land
+        .clone()
+        .expect("official data has every block and biome of the land");
+    let land = zerqon_world::LandGenerator::new(0, palette);
+    check_chunk_biomes(&data, zerqon_world::Overworld::Land(land));
 }
 
-fn check_chunk_biomes(data: &game_data::GameData, generator: zerqon_world::NormalGenerator) {
+fn check_chunk_biomes(data: &game_data::GameData, generator: zerqon_world::Overworld) {
     let (x, z) = (-32..=32)
         .flat_map(|x| (-32..=32).map(move |z| (x, z)))
         .find(|&(x, z)| {
@@ -75,7 +81,7 @@ fn check_chunk_biomes(data: &game_data::GameData, generator: zerqon_world::Norma
         &chunk,
         data,
         zerqon_world::Dimension::Overworld,
-        Some(&|x, z| generator.biome_at(x, z)),
+        Some(&|x, z| generator.layers(x, z)),
         None,
     )
     .unwrap();
@@ -90,7 +96,7 @@ fn check_chunk_biomes(data: &game_data::GameData, generator: zerqon_world::Norma
     }
     let length = get_varint(&mut body).unwrap() as usize;
     let mut sections = take(&mut body, length).unwrap();
-    for _ in 0..24 {
+    for section in 0..24 {
         take(&mut sections, 4).unwrap();
         let block_bits = take(&mut sections, 1).unwrap()[0] as usize;
         if block_bits == 0 {
@@ -104,23 +110,37 @@ fn check_chunk_biomes(data: &game_data::GameData, generator: zerqon_world::Norma
             take(&mut sections, 4096_usize.div_ceil(64 / block_bits) * 8).unwrap();
         }
         let bits = take(&mut sections, 1).unwrap()[0] as usize;
-        assert!((1..=3).contains(&bits));
-        let size = get_varint(&mut sections).unwrap();
+        // Above three bits there is no list, the cells hold the numbers themselves.
+        let direct = bits > 3;
+        assert!(!direct || bits == usize::from(data.biome_bits()));
+        let size = match bits {
+            0 => 1,
+            _ if direct => 0,
+            _ => get_varint(&mut sections).unwrap(),
+        };
         let biomes: Vec<_> = (0..size)
             .map(|_| get_varint(&mut sections).unwrap())
             .collect();
-        let per_word = 64 / bits;
-        let words = take(&mut sections, 64_usize.div_ceil(per_word) * 8).unwrap();
+        let words = match bits {
+            0 => &[][..],
+            _ => take(&mut sections, 64_usize.div_ceil(64 / bits) * 8).unwrap(),
+        };
         for index in 0..64 {
-            let word = u64::from_be_bytes(words[index / per_word * 8..][..8].try_into().unwrap());
-            let palette_index = (word >> (index % per_word * bits)) & ((1 << bits) - 1);
-            assert_eq!(
-                biomes[palette_index as usize],
-                generator.biome_at(
-                    i64::from(x) * 16 + (index % 4) as i64 * 4,
-                    i64::from(z) * 16 + (index / 4 % 4) as i64 * 4,
-                )
+            let entry = 64_usize.checked_div(bits).map_or(0, |per_word| {
+                let word = words[index / per_word * 8..][..8].try_into().unwrap();
+                (u64::from_be_bytes(word) >> (index % per_word * bits)) & ((1 << bits) - 1)
+            });
+            let biome = if direct {
+                entry as i32
+            } else {
+                biomes[entry as usize]
+            };
+            let layers = generator.layers(
+                i64::from(x) * 16 + (index % 4) as i64 * 4,
+                i64::from(z) * 16 + (index / 4 % 4) as i64 * 4,
             );
+            let y = -64 + section * 16 + (index / 16) as i32 * 4;
+            assert_eq!(biome, layers.at(y + 2));
         }
     }
     assert!(sections.is_empty());

@@ -493,11 +493,11 @@ impl State {
                 i32::from(chunks.iter().any(|chunk| (chunk.x, chunk.z) == at))
             }
             "biome" => {
-                let [x, _, z] = block_place(frame, &test[..3])?;
+                let at = block_place(frame, &test[..3])?;
                 let tag = test[3].starts_with('#');
                 let wanted = super::select::namespaced(test[3].trim_start_matches('#'));
                 let data = self.data.as_ref().ok_or("Biomes are unavailable")?;
-                let biome = data.biome_name(world.biome_at(x, z)).unwrap_or_default();
+                let biome = data.biome_name(world.biome_in(at)).unwrap_or_default();
                 i32::from(data.is_biome(biome, &wanted, tag))
             }
             _ => {

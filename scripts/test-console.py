@@ -20,7 +20,7 @@ wire = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wire)
 BUILTINS = set('help version list tps tpsbar plugins worldborder time spark weather difficulty gamemode defaultgamemode '
                'clear gamerule spawnpoint setworldspawn give item givebook xp experience effect enchant damage title '
-               'tellraw playsound stopsound attribute dialog fetchprofile advancement recipe forceload locate place rotate ride swing loot particle spectate summon setblock fill msg tell w me say '
+               'tellraw playsound stopsound attribute dialog fetchprofile advancement recipe forceload locate place rotate ride swing loot particle spectate summon setblock fill fillbiome msg tell w me say '
                'tp teleport kill execute clone spreadplayers scoreboard team tag trigger teammsg tm bossbar data '
                'function return schedule datapack reload random stopwatch transfer setidletimeout tick seed kick ban '
                'ban-ip pardon pardon-ip banlist whitelist op deop save-all save-off save-on stop'.split())

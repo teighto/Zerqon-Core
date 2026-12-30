@@ -203,6 +203,7 @@ impl State {
             "pale_oak" | "pale_oak_creaking" => Tree::PaleOak,
             "mangrove" | "tall_mangrove" => Tree::Mangrove,
             "cherry" => Tree::Cherry,
+            "azalea" => Tree::Azalea,
             other => return Err(format!("The server cannot grow {other} yet").into()),
         };
         const REACH: i32 = Tree::REACH;

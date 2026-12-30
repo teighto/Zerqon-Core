@@ -52,6 +52,8 @@ struct Pending {
     items: BTreeMap<Uuid, PluginChange>,
     /// By world and block, so that a filled chest is stored once.
     containers: BTreeMap<(String, [i32; 3]), BTreeMap<usize, zerqon_inventory::Slot>>,
+    /// By world and cell of four blocks. Plugins set the biome of each block.
+    biomes: BTreeMap<String, BTreeMap<[i32; 3], Arc<str>>>,
 }
 
 impl State {
@@ -71,7 +73,28 @@ impl State {
             .ok_or("Player is not connected")?)
     }
 
+    /// Sets what plugins have painted, one chunk after another.
+    async fn paper_paint(
+        &self,
+        dimension: &str,
+        cells: BTreeMap<[i32; 3], Arc<str>>,
+    ) -> Result<()> {
+        let world = self.paper_world(&json!({ "dimension": dimension }))?;
+        for ((x, z), places) in crate::runtime::biomes::by_chunk(cells.keys().copied()) {
+            let own = places.into_iter().map(|at| (at, Arc::clone(&cells[&at])));
+            world
+                .paint(zerqon_world::ChunkKey { x, z }, own.collect())
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn paper_flush(&self, pending: &mut Pending) {
+        for (dimension, cells) in std::mem::take(&mut pending.biomes) {
+            if let Err(error) = self.paper_paint(&dimension, cells).await {
+                tracing::warn!(%error, "Biomes from a plugin were not stored");
+            }
+        }
         for ((dimension, position), slots) in std::mem::take(&mut pending.containers) {
             let place = json!({ "dimension": dimension });
             let result = match self.paper_world(&place) {
@@ -138,6 +161,20 @@ impl State {
     fn paper_packet(&self, kind: &str, action: &Value, pending: &mut Pending) -> Result<bool> {
         let mut packets: Vec<Bytes> = Vec::new();
         match kind {
+            "set_biome" => {
+                let world = self.paper_world(action)?;
+                let at = position(action)?;
+                let name = text(action, "biome")?;
+                let data = self.data.as_ref().ok_or("Biomes are unavailable")?;
+                data.biome_number(name).ok_or("Unknown biome")?;
+                // Bukkit ignores places above and below the world.
+                if world.dimension.contains_y(at[1]) {
+                    let cells = pending.biomes.entry(text(action, "dimension")?.to_owned());
+                    let cell = at.map(|axis| axis.div_euclid(4) * 4);
+                    cells.or_default().insert(cell, name.into());
+                }
+                return Ok(true);
+            }
             "send_component" => packets
                 .push(rich_text::system_chat(&action["text"], action["overlay"] == true)?.into()),
             "title" => {

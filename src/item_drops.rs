@@ -70,6 +70,8 @@ pub(crate) struct DropLease {
     live: OwnedMutexGuard<Live>,
     staged: Vec<(DropKey, Item)>,
     launched: Vec<(DropKey, fleet::Berth)>,
+    /// How much more memory the cargo of these vehicles is going to take.
+    growing: BTreeMap<DropKey, usize>,
 }
 
 impl ItemDrops {
@@ -104,7 +106,7 @@ impl ItemDrops {
                     cursor=Some(snapshot.key());
                     if let Some(data)=snapshot.data() {
                         let cost=data.len().saturating_mul(2).saturating_add(4096);
-                        if live.items.len()+live.fleet.len()>=maximum||live.bytes.saturating_add(cost)>memory {return Err("Saved item entities exceed configured count or memory limits; raise item limits without deleting the world".into());}
+                        if live.items.len()+live.fleet.len()>=maximum||live.bytes.saturating_add(cost)>memory.saturating_add(memory/8) {return Err("Saved item entities exceed configured count or memory limits; raise item limits without deleting the world".into());}
                         let stored=zerqon_world::DropData{chunk:snapshot.chunk().ok_or("Live item has no chunk index")?,data:Arc::clone(data)};
                         if crate::vehicles::is_vehicle(&stored.data) {
                             let vehicle=crate::vehicles::Vehicle::decode(&stored,world_id,snapshot.key(),&items)?;
@@ -216,6 +218,7 @@ impl ItemDrops {
             live: Arc::clone(&self.live).lock_owned().await,
             staged: Vec::new(),
             launched: Vec::new(),
+            growing: BTreeMap::new(),
         })
     }
     pub async fn tick(self: &Arc<Self>, tick: u64) -> Result<Vec<(Uuid, i32, DropKey)>> {
@@ -759,10 +762,16 @@ impl DropLease {
     /// Whether something of this size finds no room any more.
     fn full(&self, cost: usize) -> bool {
         let held = self.live.items.len() + self.live.fleet.len();
+        held + self.staged.len() + self.launched.len() >= self.service.maximum || self.heavy(cost)
+    }
+
+    /// Whether this much more is too much, with all that waits for the commit.
+    fn heavy(&self, cost: usize) -> bool {
         let items = self.staged.iter().map(|(_, item)| item.cost);
         let vehicles = self.launched.iter().map(|(_, berth)| berth.cost);
-        held + self.staged.len() + self.launched.len() >= self.service.maximum
-            || self.live.bytes + items.chain(vehicles).sum::<usize>() + cost > self.service.memory
+        let cargo = self.growing.values().copied();
+        let waiting: usize = items.chain(vehicles).chain(cargo).sum();
+        self.live.bytes + waiting + cost > self.service.memory
     }
     pub fn stage(&mut self, key: DropKey, record: DropRecord) -> Result<DropWrite> {
         if self.live.items.contains_key(&key) || self.staged.iter().any(|(k, _)| *k == key) {

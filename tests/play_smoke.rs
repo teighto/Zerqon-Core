@@ -48,11 +48,11 @@ async fn normal_world_chunks_survive_server_restart() {
     let marker = world.join("normal-generator.json");
     let binding = std::fs::read(&marker).unwrap();
     let metadata: serde_json::Value = serde_json::from_slice(&binding).unwrap();
-    assert_eq!(metadata["version"], 2);
+    assert_eq!(metadata["version"], 3);
     assert_eq!(metadata["seed"], 42);
     assert_eq!(
         std::fs::read(world.join("IMPORT_INCOMPLETE")).unwrap(),
-        zerqon_world::NORMAL_GENERATION_GUARD_V2
+        zerqon_world::NORMAL_GENERATION_GUARD_V3
     );
     play_session(None, "zerqon", true, Some(directory.path())).await;
     assert_eq!(std::fs::read(&marker).unwrap(), binding);

@@ -653,6 +653,10 @@ fn imports_independent_python_fixture_with_all_three_compressions() {
         }
         assert_eq!(imported.metadata.block_entities, 1);
         assert_eq!(imported.metadata.block_ticks, 1);
-        assert_eq!(imported.metadata.biome_sections, 3);
+        // All of its biomes come along.
+        assert_eq!(imported.metadata.biome_sections, 0);
+        let painted = imported.chunk.painted().unwrap();
+        let mut heights = (-64..320).step_by(16);
+        assert!(heights.any(|y| painted.get(9, y, 3) == Some("minecraft:plains")));
     }
 }

@@ -8,7 +8,9 @@ impl Catalog {
             || sapling(key)
             || matches!(
                 key,
-                "minecraft:sugar_cane"
+                "minecraft:azalea"
+                    | "minecraft:flowering_azalea"
+                    | "minecraft:sugar_cane"
                     | "minecraft:cactus"
                     | "minecraft:sweet_berry_bush"
                     | "minecraft:nether_wart"
@@ -151,6 +153,14 @@ pub(super) fn grow<V: BlockView>(
     }
     if !Catalog::growing_plant(key) || !supported(reads, at, key)? {
         return Ok(());
+    }
+    if key.ends_with("azalea") {
+        // Only bone meal makes a tree of it, and not each time.
+        return if fertilized && roll % 100 < 45 {
+            crown(reads, at, Tree::Azalea, roll)
+        } else {
+            Ok(())
+        };
     }
     if sapling(key) {
         if state.property("stage") == Some("0") {
@@ -440,6 +450,45 @@ mod tests {
                 assert!(counts.contains_key("minecraft:dirt"));
             }
         }
+    }
+
+    #[test]
+    fn bone_meal_makes_an_azalea_a_tree_now_and_then() {
+        let catalog = Catalog::embedded().unwrap();
+        let id = |key: &str| catalog.resolve(key, &BTreeMap::new()).unwrap();
+        let (moss, azalea) = (id("minecraft:moss_block"), id("minecraft:azalea"));
+        let view = |at: Position| {
+            Some(match (at.x, at.y, at.z) {
+                (_, 63, _) => moss,
+                (0, 64, 0) => azalea,
+                _ => catalog.air(),
+            })
+        };
+        let bounds = Bounds {
+            min: Position::new(-100, -64, -100),
+            max: Position::new(100, 319, 100),
+        };
+        let at = Position::new(0, 64, 0);
+        let mut trees = 0;
+        for roll in 0..200 {
+            let plan = catalog.plan_bone_meal(&view, bounds, at, roll).unwrap();
+            let keys: Vec<_> = plan
+                .changes()
+                .iter()
+                .map(|change| catalog.state(change.replacement).unwrap().key())
+                .collect();
+            if keys.is_empty() {
+                continue;
+            }
+            trees += 1;
+            for part in ["oak_log", "azalea_leaves", "flowering_azalea_leaves"] {
+                assert!(keys.iter().any(|key| key.ends_with(part)), "{roll}: {part}");
+            }
+            // Without bone meal it stays as it is.
+            let plan = catalog.plan_plant_growth(&view, bounds, at, roll).unwrap();
+            assert!(plan.changes().is_empty());
+        }
+        assert!((60..120).contains(&trees), "{trees} trees");
     }
 
     #[test]

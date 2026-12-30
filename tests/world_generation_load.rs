@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zerqon_world::{
-    Chunk, ChunkKey, ChunkWorkers, Dimension, EndGenerator, NetherGenerator, NormalGenerator,
+    Chunk, ChunkKey, ChunkWorkers, Dimension, EndGenerator, LandGenerator, NetherGenerator,
     WorldStore,
 };
 
@@ -64,11 +64,12 @@ fn rate(count: usize, elapsed: Duration) -> f64 {
 }
 
 fn run_area(root: &Path, data: &GameData, dimension: Dimension, side: i32) -> Result<()> {
-    let normal = NormalGenerator::new(SEED, data.normal.ok_or("missing normal palette")?);
+    let land = data.land.clone().ok_or("missing land palette")?;
+    let land = LandGenerator::new(SEED, land);
     let nether = NetherGenerator::new(SEED, data.nether.ok_or("missing nether palette")?);
     let end = EndGenerator::new(SEED, data.end.ok_or("missing end palette")?);
     let generate = move |key: ChunkKey| match dimension {
-        Dimension::Overworld => normal.generate(key.x, key.z),
+        Dimension::Overworld => land.generate(key.x, key.z),
         Dimension::Nether => nether.generate(key.x, key.z),
         Dimension::End => end.generate(key.x, key.z),
     };
@@ -90,7 +91,10 @@ fn run_area(root: &Path, data: &GameData, dimension: Dimension, side: i32) -> Re
         let start = Instant::now();
         let tickets = batch
             .iter()
-            .map(|&key| workers.try_submit(move || Ok(generate(key))))
+            .map(|&key| {
+                let generate = generate.clone();
+                workers.try_submit(move || Ok(generate(key)))
+            })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let chunks = tickets
             .into_iter()

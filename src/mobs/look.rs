@@ -379,8 +379,8 @@ impl LiveMobs {
         let EntityChange::Spawned(mob) = change else {
             return;
         };
-        let [x, _, z] = mob.position.map(|axis| axis.floor() as i32);
-        let Some(biome) = data.biome_name(world.biome_at(x, z)) else {
+        let at = mob.position.map(|axis| axis.floor() as i32);
+        let Some(biome) = data.biome_name(world.biome_in(at)) else {
             return;
         };
         // Those that changed their shape keep their clothes.

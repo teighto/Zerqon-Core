@@ -657,7 +657,7 @@ impl State {
                         }
                     },
                     biome: &|at| {
-                        let biome = data.biome_name(world.biome_at(at[0], at[2]));
+                        let biome = data.biome_name(world.biome_in(at));
                         biome.map(str::to_owned)
                     },
                     structures: &|at| world.structures_at(at),

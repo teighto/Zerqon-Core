@@ -219,9 +219,7 @@ impl State {
         let smelt = book.as_ref().map(|book| &book.cooking);
         let biome = |at: [i32; 3]| {
             let world = self.world_in(frame.dimension)?;
-            self.data
-                .as_deref()?
-                .biome_name(world.biome_at(at[0], at[2]))
+            self.data.as_deref()?.biome_name(world.biome_in(at))
         };
         let tool = |words: &[&str]| -> Result<Slot> {
             match words {

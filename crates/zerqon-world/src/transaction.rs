@@ -26,6 +26,8 @@ pub const NORMAL_GENERATION_GUARD: &[u8] =
     b"ZERQON_STORAGE_V3_NORMAL_1\nThis world requires native normal generation version 1. Older Zerqon versions must not open it.\n";
 pub const NORMAL_GENERATION_GUARD_V2: &[u8] =
     b"ZERQON_STORAGE_V3_NORMAL_2\nThis world requires native normal generation version 2. Older Zerqon versions must not open it.\n";
+pub const NORMAL_GENERATION_GUARD_V3: &[u8] =
+    b"ZERQON_STORAGE_V3_NORMAL_3\nThis world requires native normal generation version 3. Older Zerqon versions must not open it.\n";
 const CHUNKS: TableDefinition<u64, &[u8]> = TableDefinition::new("chunks");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const RECEIPTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("receipts");
@@ -80,7 +82,12 @@ const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 
 fn normal_guard(bytes: &[u8]) -> bool {
-    bytes == NORMAL_GENERATION_GUARD || bytes == NORMAL_GENERATION_GUARD_V2
+    [
+        NORMAL_GENERATION_GUARD,
+        NORMAL_GENERATION_GUARD_V2,
+        NORMAL_GENERATION_GUARD_V3,
+    ]
+    .contains(&bytes)
 }
 
 pub(crate) fn is_storage_guard(bytes: &[u8]) -> bool {

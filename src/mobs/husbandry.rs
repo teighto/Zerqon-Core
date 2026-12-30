@@ -3,6 +3,14 @@ use zerqon_entities::{AnimalAction, SpawnHabitat};
 
 pub(super) fn habitat(world: &World, data: &GameData, x: i32, z: i32) -> SpawnHabitat {
     let biome = world.biome_at(x, z);
+    let name = data.biome_name(biome).unwrap_or_default();
+    let has = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
+    if has(&["snowy_plains", "snowy_taiga", "ice_spikes", "frozen_river"]) {
+        return SpawnHabitat::Snow;
+    }
+    if has(&["_peaks", "snowy_slopes", "grove"]) && !name.contains("cherry") {
+        return SpawnHabitat::Mountains;
+    }
     if let Some(p) = data.normal {
         if biome == p.desert {
             return SpawnHabitat::Desert;

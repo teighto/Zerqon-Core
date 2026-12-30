@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+zerqon-blocks = { path = "../zerqon-blocks" }
 crc32fast = "1"
 thiserror.workspace = true
 tempfile = "3"

@@ -129,6 +129,21 @@ impl Ground {
             })
     }
 
+    /// How much of a body is inside of blocks.
+    pub(crate) fn overlap(&self, bounds: Aabb, shapes: &mut Vec<Aabb>) -> Option<f64> {
+        self.collect(bounds, [0.0; 3], shapes).then(|| {
+            let inside = |shape: &Aabb| {
+                (0..3)
+                    .map(|axis| {
+                        let end = bounds.max[axis].min(shape.max[axis]);
+                        (end - bounds.min[axis].max(shape.min[axis])).max(0.0)
+                    })
+                    .product::<f64>()
+            };
+            shapes.iter().map(inside).sum()
+        })
+    }
+
     /// The first thing that a look meets: a block, or the surface of a liquid.
     pub(crate) fn look(
         &self,

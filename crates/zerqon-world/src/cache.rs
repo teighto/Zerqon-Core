@@ -64,6 +64,11 @@ impl ChunkCache {
         self.entries.len() - kept.count()
     }
 
+    /// The chunk without a claim that somebody needs it.
+    pub fn peek(&self, x: i32, z: i32) -> Option<Arc<Chunk>> {
+        Some(Arc::clone(&self.entries.get(&(x, z))?.chunk))
+    }
+
     pub fn get(&mut self, x: i32, z: i32) -> Option<Arc<Chunk>> {
         let stamp = self.next_stamp();
         let entry = self.entries.get_mut(&(x, z))?;

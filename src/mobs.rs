@@ -922,7 +922,7 @@ impl Mobs {
                     let table = |category, x, y, z| {
                         let building = view.building(&world, [x, y, z]);
                         let own = building.and_then(|name| spawns::inside(name, category));
-                        own.or_else(|| spawns::of(data.biome_name(world.biome_at(x, z))?))
+                        own.or_else(|| spawns::of(data.biome_name(world.biome_in([x, y, z]))?))
                     };
                     let identity = || Some((ids.next().ok()?, Uuid::new_v4()));
                     let mut born = live.engine.spawn_naturally(

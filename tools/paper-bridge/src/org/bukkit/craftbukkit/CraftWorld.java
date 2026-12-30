@@ -110,7 +110,7 @@ public abstract class CraftWorld implements World {
     @Override public void playEffect(Location at, org.bukkit.Effect effect, int data, int radius) { near(at, radius, player -> player.playEffect(at, effect, data)); }
     @Override public <T> void playEffect(Location at, org.bukkit.Effect effect, T data) { playEffect(at, effect, data, 64); }
     @Override public <T> void playEffect(Location at, org.bukkit.Effect effect, T data, int radius) { near(at, radius, player -> player.playEffect(at, effect, data)); }
-    @Override public void setBiome(int x, int y, int z, org.bukkit.block.Biome biome) { server.bridge().outbox().send("set_biome", "dimension", dimension(), "x", x, "y", y, "z", z, "biome", biome.getKey().toString()); }
+    @Override public void setBiome(int x, int y, int z, org.bukkit.block.Biome biome) { if (biome == Biome.CUSTOM) throw new IllegalArgumentException("Cannot set the biome to CUSTOM"); server.bridge().outbox().send("set_biome", "dimension", dimension(), "x", x, "y", y, "z", z, "biome", biome.getKey().toString()); }
     @Override public void setBiome(int x, int z, org.bukkit.block.Biome biome) { for (int y = getMinHeight(); y < getMaxHeight(); y += 4) setBiome(x, y, z, biome); }
     @Override public boolean generateTree(Location at, org.bukkit.TreeType type) {
         server.bridge().outbox().send("generate_tree", "dimension", dimension(), "x", at.getBlockX(), "y", at.getBlockY(), "z", at.getBlockZ(), "tree", type.name().toLowerCase(Locale.ROOT));

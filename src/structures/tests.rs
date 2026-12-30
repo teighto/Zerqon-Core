@@ -2,7 +2,7 @@ use super::*;
 use crate::runtime::Generator;
 use std::collections::BTreeMap;
 use zerqon_blocks::StateId;
-use zerqon_world::{NetherGenerator, NormalGenerator, NormalVersion};
+use zerqon_world::{LandGenerator, NetherGenerator, NormalGenerator, NormalVersion, Overworld};
 
 const SEED: u64 = 12345;
 
@@ -21,7 +21,14 @@ fn builder(shelf: &Arc<Shelf>) -> Option<Arc<Builder>> {
 fn overworld(shelf: &Arc<Shelf>) -> Generator {
     let palette = shelf.data.normal.unwrap();
     let land = NormalGenerator::with_version(SEED, palette, NormalVersion::V2);
-    Generator::Normal(land, builder(shelf))
+    Generator::Normal(Overworld::Simple(land), builder(shelf))
+}
+
+/// The land of new worlds.
+fn wide(shelf: &Arc<Shelf>) -> Generator {
+    let palette = shelf.data.land.clone().unwrap();
+    let land = LandGenerator::new(SEED, palette);
+    Generator::Normal(Overworld::Land(land), builder(shelf))
 }
 
 fn nether(shelf: &Arc<Shelf>) -> Generator {
@@ -61,7 +68,6 @@ fn cells(bounds: &Bounds) -> impl Iterator<Item = Point> + use<> {
 #[ignore = "requires prepared official Minecraft 26.3 data"]
 fn every_kind_is_built_where_the_search_finds_it() {
     let shelf = shelf();
-    let library = shelf.library().unwrap();
     // The kinds, whether they have containers and whether somebody lives there.
     let kinds = [
         ("abandoned_camp_forest", true, false),
@@ -85,39 +91,110 @@ fn every_kind_is_built_where_the_search_finds_it() {
         ("ruined_portal_nether", true, false),
     ];
     let (upper, lower) = (overworld(&shelf), nether(&shelf));
-    for (name, stores, lived_in) in kinds {
-        let land = if name.contains("nether") || name == "fortress" {
+    for kind in kinds {
+        let land = if kind.0.contains("nether") || kind.0 == "fortress" {
             &lower
         } else {
             &upper
         };
-        let site = nearest(land, &shelf, name).unwrap_or_else(|| panic!("no {name}"));
-        let (chunks, born) = built(land, &shelf, &site);
-        // Errors would only be reported while a real world grows.
-        let copies = chunks.values().cloned();
-        let mut canvas = land.builder().unwrap().canvas(copies).unwrap();
-        canvas
-            .raise(&site)
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert!(!canvas.touched.is_empty(), "{name}");
-        assert_eq!(born > 0, lived_in, "{name}: {born}");
-        let mut records = 0;
-        for at in site.pieces.iter().flat_map(|piece| cells(&piece.bounds)) {
-            let Some(state) = block(&chunks, at) else {
-                continue;
-            };
-            let key = library.blocks.state(state).unwrap().key();
-            assert!(
-                !key.starts_with("minecraft:structure_"),
-                "{name}: {key} at {at:?}"
-            );
-            assert_ne!(key, "minecraft:jigsaw", "{name} at {at:?}");
-            let chunk = &chunks[&(at[0].div_euclid(16), at[2].div_euclid(16))];
-            let [x, z] = [at[0], at[2]].map(|axis| axis.rem_euclid(16) as u8);
-            records += usize::from(chunk.block_entity(x, at[1], z).is_some());
-        }
-        assert!(records > 0 || !stores, "{name} has no container");
+        inspect(land, &shelf, (kind.0, kind.1, Some(kind.2)));
     }
+}
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn new_worlds_have_villages_and_camps() {
+    let camps = |name: &str| name.starts_with("village") || name.starts_with("abandoned");
+    assert!(inspect_new_land(camps) > 20);
+}
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn new_worlds_have_ruins() {
+    let ruins = |name: &str| name.contains("ruin") || name.starts_with("shipwreck");
+    assert!(inspect_new_land(ruins) > 8);
+}
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn new_worlds_have_all_other_buildings() {
+    let others = |name: &str| {
+        let seen = ["village", "abandoned", "shipwreck"];
+        !name.contains("ruin") && !seen.iter().any(|start| name.starts_with(start))
+    };
+    assert!(inspect_new_land(others) > 7);
+}
+
+/// Every chosen kind that the land of new worlds has a biome for.
+fn inspect_new_land(chosen: impl Fn(&str) -> bool) -> usize {
+    let shelf = shelf();
+    let land = wide(&shelf);
+    let library = shelf.library().unwrap();
+    let elsewhere = ["bastion_remnant", "fortress", "nether_fossil"];
+    let mut kinds = 0;
+    for name in library.names().filter(|name| library.known(name)) {
+        if !chosen(name) || name.contains("nether") || elsewhere.contains(&name) {
+            continue;
+        }
+        kinds += 1;
+        if name == "buried_treasure" {
+            // It lies below its box, see `treasures_lie_below_the_ground`.
+            assert!(nearest(&land, &shelf, name).is_some());
+            continue;
+        }
+        let village = name.starts_with("village");
+        let lived_in = village || ["pillager_outpost", "swamp_hut"].contains(&name);
+        // Not every igloo has a cellar, nor every ruin drowned ones.
+        let maybe = name == "igloo" || name.starts_with("ocean_ruin");
+        let stores = !village && !name.starts_with("mineshaft") && name != "swamp_hut";
+        inspect(&land, &shelf, (name, stores, (!maybe).then_some(lived_in)));
+    }
+    kinds
+}
+
+/// Builds the nearest one of a kind and looks at everything in it.
+fn inspect(
+    land: &Generator,
+    shelf: &Arc<Shelf>,
+    (name, stores, lived_in): (&str, bool, Option<bool>),
+) {
+    let library = shelf.library().unwrap();
+    let site = nearest(land, shelf, name).unwrap_or_else(|| panic!("no {name}"));
+    let (chunks, born) = built(land, shelf, &site);
+    // Errors would only be reported while a real world grows.
+    let copies = chunks.values().cloned();
+    let mut canvas = land.builder().unwrap().canvas(copies).unwrap();
+    canvas
+        .raise(&site)
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    let changes = canvas.touched.len();
+    assert!(
+        lived_in.is_none_or(|lived_in| lived_in == (born > 0)),
+        "{name}: {born}"
+    );
+    let mut records = 0;
+    let boxes = site.pieces.iter().map(|piece| {
+        // The cellars of temples lie below their boxes.
+        let mut bounds = piece.bounds;
+        bounds.min[1] -= if stores { 4 } else { 0 };
+        bounds
+    });
+    for at in boxes.flat_map(|bounds| cells(&bounds)) {
+        let Some(state) = block(&chunks, at) else {
+            continue;
+        };
+        let key = library.blocks.state(state).unwrap().key();
+        assert!(
+            !key.starts_with("minecraft:structure_"),
+            "{name}: {key} at {at:?}"
+        );
+        assert_ne!(key, "minecraft:jigsaw", "{name} at {at:?}");
+        let chunk = &chunks[&(at[0].div_euclid(16), at[2].div_euclid(16))];
+        let [x, z] = [at[0], at[2]].map(|axis| axis.rem_euclid(16) as u8);
+        records += usize::from(chunk.block_entity(x, at[1], z).is_some());
+    }
+    assert!(records > 0 || !stores, "{name} has no container");
+    assert!(changes > 0, "{name}");
 }
 
 #[test]
@@ -234,6 +311,65 @@ fn chests_hold_the_loot_of_their_table() {
         }
     }
     assert!(full > 0);
+}
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn dungeons_have_a_spawner_and_chests() {
+    let shelf = shelf();
+    let land = wide(&shelf);
+    let Generator::Normal(generator, _) = &land else {
+        unreachable!()
+    };
+    let taken = |chunks: &[[i32; 2]], room: &Dungeon| {
+        let sites = land.builder().unwrap();
+        let near = |at: &[i32; 2]| sites.near(at[0], at[1], &land.land(&shelf.data));
+        let mut sites = chunks.iter().flat_map(near);
+        sites.any(|site| site.takes(room.min, room.max))
+    };
+    let mut seen = std::collections::HashSet::new();
+    let (mut rooms, mut chests) = (0, 0);
+    for index in 0..900 {
+        let at = [index % 30 - 15, index / 30 - 15];
+        for room in generator.dungeons(at[0], at[1]) {
+            let bounds = Bounds {
+                min: room.min,
+                max: room.max,
+            };
+            let [x, z] =
+                [0, 2].map(|axis| room.min[axis].div_euclid(16)..=room.max[axis].div_euclid(16));
+            let touched: Vec<_> = x.flat_map(|x| z.clone().map(move |z| [x, z])).collect();
+            // Other buildings come first.
+            if !seen.insert(room.min) || taken(&touched, &room) {
+                continue;
+            }
+            let chunks: BTreeMap<_, _> = touched
+                .into_iter()
+                .map(|[x, z]| ((x, z), land.generate(x, z, &shelf.data).0))
+                .collect();
+            let mut spawners = 0;
+            for at in cells(&bounds) {
+                let state = shelf.blocks.state(block(&chunks, at).unwrap()).unwrap();
+                let chunk = &chunks[&(at[0].div_euclid(16), at[2].div_euclid(16))];
+                let [x, z] = [at[0], at[2]].map(|axis| axis.rem_euclid(16) as u8);
+                match state.key() {
+                    "minecraft:spawner" => {
+                        assert!(chunk.block_entity(x, at[1], z).is_some());
+                        spawners += 1;
+                    }
+                    "minecraft:chest" => {
+                        assert!(chunk.block_entity(x, at[1], z).is_some());
+                        chests += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(spawners, 1, "{room:?}");
+            rooms += 1;
+        }
+    }
+    assert!(rooms > 5, "{rooms} rooms");
+    assert!(chests > rooms, "{chests} chests in {rooms} rooms");
 }
 
 /// Every block of a structure with its name and what it remembers.

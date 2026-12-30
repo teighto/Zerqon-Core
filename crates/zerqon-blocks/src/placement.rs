@@ -740,6 +740,13 @@ impl Catalog {
         Ok(reads.finish())
     }
 
+    /// Whether a block has what it needs around it to stay where it is.
+    pub fn stands(&self, view: &impl BlockView, at: Position) -> Result<bool, BuildError> {
+        let mut reads = Reads::new(self, view, Bounds::default());
+        let state = reads.get(at)?.id();
+        vanilla::survives(&mut reads, at, state)
+    }
+
     /// Everything that an explosion changes besides fire: the broken blocks
     /// themselves and the neighbours that lose their support or their shape.
     pub fn plan_blast(

@@ -757,6 +757,7 @@ fn finish(chunk_x: i32, chunk_z: i32, blocks: &[u32], air: u32) -> Chunk {
         z: chunk_z,
         sections,
         block_entities: Default::default(),
+        painted: None,
     }
 }
 

@@ -457,7 +457,7 @@ impl Fishing {
             let world = state
                 .world_in(hook.dimension)
                 .ok_or("fishing world unavailable")?;
-            let [x, _, z] = hook.position.map(|v| v.floor() as i32);
+            let at = hook.position.map(|v| v.floor() as i32);
             let luck = crate::loot::level(items, hook.rod.stack(), "minecraft:luck_of_the_sea")?;
             let cause = crate::loot::Cause {
                 items,
@@ -470,7 +470,7 @@ impl Fishing {
                     biome: state
                         .data
                         .as_deref()
-                        .and_then(|data| data.biome_name(world.biome_at(x, z))),
+                        .and_then(|data| data.biome_name(world.biome_in(at))),
                     open_water,
                     luck: f64::from(luck),
                     ..Default::default()

@@ -73,7 +73,7 @@ impl State {
             "world_state" => self.paper_world_state(query),
             "biome" => {
                 let world = self.paper_world(query)?;
-                let biome = world.biome_at(integer(query, "x")?, integer(query, "z")?);
+                let biome = world.biome_in(position(query)?);
                 let name = self.data.as_ref().and_then(|data| data.biome_name(biome));
                 Ok(json!({ "biome": name.unwrap_or("minecraft:plains") }))
             }

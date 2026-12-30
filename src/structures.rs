@@ -1,6 +1,7 @@
 //! Villages, ruins and other buildings of a new world. The buildings come from
 //! the files of the official server, which every installation has.
 mod draw;
+mod dungeon;
 mod halls;
 mod jigsaw;
 mod library;
@@ -28,7 +29,7 @@ use std::{
 use template::{Bounds, Point};
 use uuid::Uuid;
 use zerqon_inventory::ItemCatalog;
-use zerqon_world::{Chunk, Shaping};
+use zerqon_world::{Chunk, Dungeon, Shaping};
 
 /// The most chunks between the beginning of a village and its last house.
 const REACH: i32 = 8;
@@ -351,12 +352,27 @@ impl Builder {
     }
 
     /// Builds what belongs into one new chunk.
-    pub(crate) fn raise(&self, chunk: Chunk, sites: &[Arc<Site>]) -> (Chunk, Arrivals) {
+    pub(crate) fn raise(
+        &self,
+        chunk: Chunk,
+        sites: &[Arc<Site>],
+        rooms: &[Dungeon],
+    ) -> (Chunk, Arrivals) {
         let key = (chunk.x, chunk.z);
         let bare = chunk.clone();
         let Some(mut canvas) = self.canvas([chunk]) else {
             return (bare, Arrivals::default());
         };
+        for room in rooms {
+            // Other buildings come first.
+            if sites.iter().any(|site| site.takes(room.min, room.max)) {
+                continue;
+            }
+            if let Err(error) = canvas.dungeon(room) {
+                tracing::warn!(chunk = ?key, %error, "Could not build a dungeon");
+                return (bare, Arrivals::default());
+            }
+        }
         for site in sites {
             if let Err(error) = canvas.raise(site) {
                 tracing::warn!(structure = site.name, chunk = ?key, %error, "Could not build a structure");

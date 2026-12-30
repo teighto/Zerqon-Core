@@ -595,6 +595,8 @@ impl World {
                     } else {
                         Vec::new()
                     };
+                    let cart = hold.first().copied();
+                    let before = cart.map(|name| transfer.containers[&name].slots.clone());
                     if facing_container || !hold.is_empty() {
                         let targets = if facing_container {
                             transfer.open(front)?
@@ -603,6 +605,19 @@ impl World {
                         };
                         if !transfer.insert(&targets, shot.face, &one)? {
                             continue; // full: the item stays
+                        }
+                        if let Some((name, before)) = cart.zip(before) {
+                            let key = transfer.vehicle(name).ok_or("unknown vehicle")?;
+                            let hold = transfer.containers.get_mut(&name).expect("open hold");
+                            match lease.load_hold(key, &hold.slots) {
+                                Ok(_) => {}
+                                // No memory for more items: this one stays too.
+                                Err(error) if error.is::<crate::item_drops::ItemsFull>() => {
+                                    hold.slots = before;
+                                    continue;
+                                }
+                                Err(error) => return Err(error),
+                            }
                         }
                     } else {
                         out = Some(one);
@@ -619,6 +634,10 @@ impl World {
             if let Some(stack) = out {
                 match lease.stage(key, ejected(key, stack, shot.pos, shot.face)) {
                     Ok(write) => writes.push(write),
+                    // The world has already changed, so the item is spent.
+                    Err(error) if matches!(shot.take, Take::Use(_)) => {
+                        tracing::debug!(%error, "No room for what a dispenser gives back");
+                    }
                     Err(error) => {
                         tracing::debug!(%error, "Dispenser waits for room for its item");
                         continue;
@@ -635,11 +654,8 @@ impl World {
         }
         let loaded = transfer.loaded();
         for (key, slots) in &loaded {
-            match lease.load_hold(*key, slots) {
-                Ok(write) => writes.push(write),
-                Err(error) if error.is::<crate::item_drops::ItemsFull>() => return Ok(Vec::new()),
-                Err(error) => return Err(error),
-            }
+            // Checked above, item by item.
+            writes.push(lease.load_hold(*key, slots)?);
         }
         self.store_containers(transfer, &reads, &writes, |revision| {
             for (key, slots) in loaded {

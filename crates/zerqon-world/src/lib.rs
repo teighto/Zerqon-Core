@@ -3,8 +3,10 @@ mod cache;
 mod chunk;
 mod dimensions;
 mod file_lock;
+mod land;
 pub mod metadata;
 mod normal;
+mod painted;
 mod section;
 mod source_data;
 mod storage;
@@ -18,15 +20,17 @@ pub use dimensions::{
     NetherGenerator, NetherPalette,
 };
 pub use file_lock::ExclusiveFileLock;
+pub use land::{Dungeon, LandBiome, LandGenerator, LandPalette, Layers, Material, Overworld};
 pub use metadata::{GenerationPolicy, SpawnPoint, WorldMetadata};
 pub use normal::{NORMAL_SEA_LEVEL, NormalGenerator, NormalPalette, NormalVersion, Shaping};
+pub use painted::PaintedBiomes;
 pub use section::{SECTION_VOLUME, Section};
 pub use storage::WorldStore;
 pub use transaction::{
     ChunkKey, ChunkSnapshot, ChunkWrite, CommitError, CommitReceipt, CommittedChunk, CommittedDrop,
     CommittedPlayer, DomainReceipt, DomainSnapshot, DropData, DropKey, DropSnapshot, DropWrite,
     MAX_DOMAIN_READS, MAX_DOMAIN_WRITES, MAX_PLAYER_RECORD_BYTES, NORMAL_GENERATION_GUARD,
-    NORMAL_GENERATION_GUARD_V2, PlayerKey, PlayerSnapshot, PlayerWrite,
+    NORMAL_GENERATION_GUARD_V2, NORMAL_GENERATION_GUARD_V3, PlayerKey, PlayerSnapshot, PlayerWrite,
 };
 pub use workers::{ChunkTicket, ChunkWorkers};
 

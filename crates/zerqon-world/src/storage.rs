@@ -424,18 +424,21 @@ impl Chunk {
                 payload.extend_from_slice(&word.to_le_bytes());
             }
         }
-        let version = if self.block_entities.is_empty() {
-            FORMAT_VERSION
-        } else {
-            2
+        let version = match (&self.painted, self.block_entities.is_empty()) {
+            (Some(_), _) => 3,
+            (None, false) => 2,
+            (None, true) => FORMAT_VERSION,
         };
-        if version == 2 {
+        if version >= 2 {
             payload.extend_from_slice(&(self.block_entities.len() as u16).to_le_bytes());
             for (&key, data) in &self.block_entities {
                 payload.extend_from_slice(&key.to_le_bytes());
                 payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
                 payload.extend_from_slice(data);
             }
+        }
+        if let Some(painted) = &self.painted {
+            painted.write(&mut payload);
         }
         let mut encoded = Vec::with_capacity(HEADER_LENGTH + payload.len());
         encoded.extend_from_slice(MAGIC);
@@ -460,7 +463,7 @@ impl Chunk {
             return Err(WorldError::Corrupt("invalid chunk signature"));
         }
         let version = u16::from_le_bytes(header.array()?);
-        if !matches!(version, 1 | 2) {
+        if !matches!(version, 1..=3) {
             return Err(WorldError::Corrupt("unsupported chunk version"));
         }
         let x = i32::from_le_bytes(header.array()?);
@@ -498,7 +501,7 @@ impl Chunk {
             *section = Section::from_palette(palette, bits, words)?;
         }
         let mut block_entities = std::collections::BTreeMap::new();
-        if version == 2 {
+        if version >= 2 {
             let count = u16::from_le_bytes(header.array()?) as usize;
             if count > 1024 {
                 return Err(WorldError::Corrupt("too many block entities"));
@@ -533,6 +536,19 @@ impl Chunk {
                 }
             }
         }
+        let painted = if version == 3 {
+            let read = |long: usize| {
+                let from = header.position;
+                let bytes = data.get(from..from + long);
+                header.position += long;
+                bytes
+                    .map(<[u8]>::to_vec)
+                    .ok_or(WorldError::Corrupt("truncated biomes"))
+            };
+            Some(std::sync::Arc::new(crate::PaintedBiomes::read(read)?))
+        } else {
+            None
+        };
         if header.position != data.len() {
             return Err(WorldError::Corrupt("trailing chunk data"));
         }
@@ -542,6 +558,7 @@ impl Chunk {
             z,
             sections,
             block_entities,
+            painted,
         })
     }
 }

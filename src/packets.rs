@@ -2,7 +2,7 @@ use crate::{game_data::GameData, game_mode::GameMode};
 use std::collections::HashMap;
 use uuid::Uuid;
 use zerqon_protocol::codec::{put_string, put_varint};
-use zerqon_world::{Chunk, Dimension, SECTION_VOLUME, Section};
+use zerqon_world::{Chunk, Dimension, Layers, SECTION_VOLUME, Section};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PacketError {
@@ -174,50 +174,14 @@ pub struct LightLayers<'a> {
     pub block: &'a [[u8; 2048]],
 }
 
-pub fn chunk_in(
+pub fn chunk_in<'a>(
     chunk: &Chunk,
     data: &GameData,
     dimension: Dimension,
-    biomes: Option<&dyn Fn(i64, i64) -> i32>,
+    biomes: Option<&dyn Fn(i64, i64) -> Layers<'a>>,
     light: Option<LightLayers<'_>>,
 ) -> Result<Vec<u8>, PacketError> {
-    let mut biome_data = Vec::new();
-    if let Some(biome_at) = biomes {
-        let mut palette = Vec::new();
-        let indices: [u32; 16] = std::array::from_fn(|index| {
-            let biome = biome_at(
-                i64::from(chunk.x) * 16 + (index % 4) as i64 * 4,
-                i64::from(chunk.z) * 16 + (index / 4) as i64 * 4,
-            );
-            if let Some(index) = palette.iter().position(|id| *id == biome) {
-                index as u32
-            } else {
-                palette.push(biome);
-                (palette.len() - 1) as u32
-            }
-        });
-        if palette.len() == 1 {
-            biome_data.push(0);
-            put_varint(palette[0], &mut biome_data);
-        } else {
-            // The seven native biome kinds fit the protocol's 1..=3 bit palette.
-            let bits = (usize::BITS - (palette.len() - 1).leading_zeros()) as u8;
-            biome_data.push(bits);
-            put_varint(palette.len() as i32, &mut biome_data);
-            for biome in palette {
-                put_varint(biome, &mut biome_data);
-            }
-            // PalettedContainer order is X, then Z, then Y (4*4*4 quart cells).
-            pack_values(
-                (0..64).map(|index| indices[index % 16]),
-                bits,
-                &mut biome_data,
-            );
-        }
-    } else {
-        biome_data.push(0);
-        put_varint(data.plains_biome, &mut biome_data);
-    }
+    let biomes = Biomes::of(chunk, data, biomes);
     let mut section_data = Vec::with_capacity(8192);
     let mut heights = [0_u32; 256];
     let first = dimension.first_section();
@@ -258,7 +222,7 @@ pub fn chunk_in(
         section_data.extend_from_slice(&non_air.to_be_bytes());
         section_data.extend_from_slice(&fluids.to_be_bytes());
         encode_section(section, data.block_bits, &mut section_data);
-        section_data.extend_from_slice(&biome_data);
+        biomes.encode(first + section_index, data, &mut section_data);
     }
     let mut out = vec![46];
     out.extend_from_slice(&chunk.x.to_be_bytes());
@@ -290,6 +254,105 @@ pub fn chunk_in(
         None => encode_unlit(count, &mut out),
     }
     Ok(out)
+}
+
+/// The biomes of a chunk that the client already has.
+pub fn chunk_biomes<'a>(
+    chunk: &Chunk,
+    data: &GameData,
+    dimension: Dimension,
+    biomes: Option<&dyn Fn(i64, i64) -> Layers<'a>>,
+) -> Vec<u8> {
+    let biomes = Biomes::of(chunk, data, biomes);
+    let first = dimension.first_section();
+    let mut sections = Vec::new();
+    for section in first..first + dimension.section_count() {
+        biomes.encode(section, data, &mut sections);
+    }
+    let mut out = vec![13, 1];
+    // The place is one number here, with z in its upper half.
+    out.extend_from_slice(&chunk.z.to_be_bytes());
+    out.extend_from_slice(&chunk.x.to_be_bytes());
+    put_varint(sections.len() as i32, &mut out);
+    out.extend_from_slice(&sections);
+    out
+}
+
+/// The biomes of a chunk in cells of four blocks.
+struct Biomes<'a> {
+    columns: Option<Vec<Layers<'a>>>,
+    /// Those that somebody has set.
+    painted: Option<Vec<Option<i32>>>,
+}
+
+impl<'a> Biomes<'a> {
+    fn of(chunk: &Chunk, data: &GameData, layers: Option<&dyn Fn(i64, i64) -> Layers<'a>>) -> Self {
+        let columns = layers.map(|layers| {
+            let column = |index: i64| {
+                layers(
+                    i64::from(chunk.x) * 16 + index % 4 * 4,
+                    i64::from(chunk.z) * 16 + index / 4 * 4,
+                )
+            };
+            (0..16).map(column).collect()
+        });
+        let painted = chunk.painted();
+        Self {
+            columns,
+            painted: painted.map(|cells| cells.numbers(|name| data.biome_number(name))),
+        }
+    }
+
+    /// Writes one section: x, then z, then y. Sections count from the lowest one of
+    /// the overworld.
+    fn encode(&self, section: usize, data: &GameData, out: &mut Vec<u8>) {
+        let bottom = zerqon_world::MIN_Y + section as i32 * 16;
+        let mut palette = Vec::new();
+        let mut indices = [0_u32; 64];
+        let natural = |index: usize| match &self.columns {
+            Some(columns) => columns[index % 16].at(bottom + (index / 16) as i32 * 4 + 2),
+            None => data.plains_biome,
+        };
+        for (index, own) in indices.iter_mut().enumerate() {
+            let painted = self.painted.as_ref();
+            let painted = painted.and_then(|cells| cells[section * 64 + index]);
+            let biome = painted.unwrap_or_else(|| natural(index));
+            let known = palette.iter().position(|id| *id == biome);
+            *own = known.unwrap_or(palette.len()) as u32;
+            if known.is_none() {
+                palette.push(biome);
+            }
+        }
+        encode_palette(&palette, indices, data, out);
+    }
+}
+
+fn encode_palette(palette: &[i32], indices: [u32; 64], data: &GameData, out: &mut Vec<u8>) {
+    if let [only] = *palette {
+        out.push(0);
+        put_varint(only, out);
+        return;
+    }
+    let bits = (usize::BITS - (palette.len() - 1).leading_zeros()) as u8;
+    // Longer lists than those of three bits are not sent. The numbers of the
+    // registry stand in the cells instead.
+    let direct = bits > 3;
+    let bits = if direct { data.biome_bits() } else { bits };
+    out.push(bits);
+    if !direct {
+        put_varint(palette.len() as i32, out);
+        for &biome in palette {
+            put_varint(biome, out);
+        }
+    }
+    let cell = |entry: u32| {
+        if direct {
+            palette[entry as usize] as u32
+        } else {
+            entry
+        }
+    };
+    pack_values(indices.into_iter().map(cell), bits, out);
 }
 
 fn split_light(

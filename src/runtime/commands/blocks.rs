@@ -15,7 +15,7 @@ type Pos = [i32; 3];
 /// The most blocks that one command changes, as in vanilla.
 /// The game rule cannot ask for more than the server can do in one go.
 const LIMIT: i32 = 1_048_576;
-const NOT_LOADED: &str = "That position is not in the world";
+pub(super) const NOT_LOADED: &str = "That position is not in the world";
 
 /// `stone`, `chest[facing=north]` or `#minecraft:logs`.
 pub(super) struct BlockTest {

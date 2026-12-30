@@ -7,6 +7,8 @@ pub const NORMAL_SEA_LEVEL: i32 = 62;
 pub enum NormalVersion {
     V1,
     V2,
+    /// Land with all biomes, see `LandGenerator`.
+    V3,
 }
 
 /// Registry IDs resolved by the application; generation never assumes numeric IDs.
@@ -54,7 +56,7 @@ pub trait Shaping {
     fn clear(&self, x: i64, z: i64) -> bool;
 }
 
-struct Wild;
+pub(crate) struct Wild;
 
 impl Shaping for Wild {
     fn height(&self, _: i64, _: i64, natural: i32) -> i32 {
@@ -121,6 +123,20 @@ impl NormalGenerator {
             palette,
             version,
         }
+    }
+
+    /// Every biome that this land may have.
+    pub fn biomes(&self) -> [i32; 7] {
+        let p = self.palette;
+        [
+            p.plains,
+            p.forest,
+            p.desert,
+            p.snowy_plains,
+            p.ocean,
+            p.river,
+            p.mountains,
+        ]
     }
 
     /// Nominal solid surface, excluding water and vegetation.
@@ -207,6 +223,7 @@ impl NormalGenerator {
             z: chunk_z,
             sections,
             block_entities: Default::default(),
+            painted: None,
         }
     }
 
@@ -240,7 +257,7 @@ impl NormalGenerator {
         // transition and vary the snow line independently of the chunk grid.
         let (temperature, moisture, snow_line) = match self.version {
             NormalVersion::V1 => (temperature, moisture, 142),
-            NormalVersion::V2 => {
+            NormalVersion::V2 | NormalVersion::V3 => {
                 let edge = self.noise2(x, z, 43.0, 15) + 0.4 * self.noise2(x, z, 11.0, 16);
                 (
                     temperature + edge * 0.08,
@@ -251,7 +268,7 @@ impl NormalGenerator {
         };
         let sea_floor = match self.version {
             NormalVersion::V1 => NORMAL_SEA_LEVEL - 1,
-            NormalVersion::V2 => NORMAL_SEA_LEVEL,
+            NormalVersion::V2 | NormalVersion::V3 => NORMAL_SEA_LEVEL,
         };
         let biome = if river && height <= NORMAL_SEA_LEVEL + 1 {
             Biome::River
@@ -270,7 +287,7 @@ impl NormalGenerator {
         };
         let shore = match self.version {
             NormalVersion::V1 => None,
-            NormalVersion::V2 => self.shore(x, z, height, temperature),
+            NormalVersion::V2 | NormalVersion::V3 => self.shore(x, z, height, temperature),
         };
         Column {
             height,

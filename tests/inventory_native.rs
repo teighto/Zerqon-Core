@@ -1893,11 +1893,15 @@ async fn native_survival_policy_blocks_forged_privileges_and_unfinished_digs_but
         let chunks = world
             .snapshot_domain(&[ChunkKey::new(0, 0)], &[], &[])
             .unwrap();
-        assert_eq!(
-            chunks.chunks[0].revision(),
-            0,
-            "denied world edit committed a chunk"
-        );
+        // A new chunk is stored if it begins with animals, but it is still flat.
+        if let Some(chunk) = chunks.chunks[0].chunk() {
+            let column = |x: u8, z: u8| (-64..320).map(move |y| chunk.get_block(x, y, z));
+            for index in 0..=255_u8 {
+                let same = column(index % 16, index / 16).eq(column(15, 15));
+                assert!(same, "denied world edit committed a chunk");
+            }
+            assert_eq!(chunk.block_entities().count(), 0);
+        }
         assert!(chunks.chunks[0].chunk().is_none());
     })
     .await

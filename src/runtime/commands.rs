@@ -13,6 +13,7 @@ use zerqon_plugin_api::{Event, SenderKind};
 use zerqon_world::Dimension;
 
 mod attribute;
+mod biomes;
 mod blocks;
 pub(in crate::runtime) use blocks::parts;
 mod board;
@@ -178,6 +179,11 @@ pub const BUILTINS: &[Builtin] = &[
         "fill",
         2,
         "/fill <from> <to> <block> [destroy|hollow|keep|outline|strict|replace [filter] [mode]]",
+    ),
+    builtin(
+        "fillbiome",
+        2,
+        "/fillbiome <from> <to> <biome> [replace <filter>]",
     ),
     builtin("msg", 0, "/msg <player> <message>"),
     builtin("tell", 0, "/tell <player> <message>"),
@@ -607,6 +613,7 @@ impl State {
             "summon" => self.summon_command(source, command, &args).await,
             "setblock" => self.setblock_command(source, command, &args).await,
             "fill" => self.fill_command(source, command, &args).await,
+            "fillbiome" => self.fillbiome_command(source, command, &args).await,
             "msg" | "tell" | "w" => self.message_command(source, &args).await,
             "me" => self.say_command(source, &args, true),
             "say" => self.say_command(source, &args, false),

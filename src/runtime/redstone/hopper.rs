@@ -209,6 +209,11 @@ impl<'a> Transfer<'a> {
         self.holds.get(&pos).copied().into_iter().collect()
     }
 
+    /// The vehicle behind the place that `hold` gave.
+    pub(super) fn vehicle(&self, name: Pos) -> Option<DropKey> {
+        self.vehicles.get(&name).copied()
+    }
+
     /// Takes the changed vehicles out again, before the blocks are stored.
     pub(super) fn loaded(&mut self) -> Vec<(DropKey, Vec<Slot>)> {
         let vehicles = std::mem::take(&mut self.vehicles);

@@ -20,6 +20,7 @@ pub struct Chunk {
     pub z: i32,
     pub(crate) sections: [Section; SECTION_COUNT],
     pub(crate) block_entities: BTreeMap<u32, Arc<[u8]>>,
+    pub(crate) painted: Option<Arc<crate::PaintedBiomes>>,
 }
 
 impl Chunk {
@@ -48,6 +49,7 @@ impl Chunk {
             z,
             sections,
             block_entities: BTreeMap::new(),
+            painted: None,
         }
     }
     pub fn sections(&self) -> &[Section; SECTION_COUNT] {
@@ -68,6 +70,10 @@ impl Chunk {
                 .values()
                 .map(|data| data.len() + 96)
                 .sum::<usize>()
+            + self
+                .painted
+                .as_ref()
+                .map_or(0, |biomes| biomes.heap_bytes())
     }
     pub fn block_entity(&self, x: u8, y: i32, z: u8) -> Option<&[u8]> {
         let key = entity_key(x, y, z)?;

@@ -58,6 +58,7 @@ public final class PaperReadModelTest {
             check(changes.contains("hello") && changes.contains("minecraft:gold_block") == blocks && changes.contains("9.5"), "changes are sent: " + changes);
 
             bridge.begin();
+            constants();
             attributes(player);
             changes = bridge.drain().toString();
             check(changes.contains("update_attribute") && changes.contains("add_transient") && changes.contains("test:more"), "attributes are sent: " + changes);
@@ -102,6 +103,20 @@ public final class PaperReadModelTest {
     private static List<String> names(List<JsonObject> actions, String kind) {
         return actions.stream().filter(action -> action.get("action").getAsString().equals(kind)).map(action -> action.get("name").getAsString()).toList();
     }
+    /** Constants of the API ask the server for things while their class loads. */
+    @SuppressWarnings({"deprecation", "removal"})
+    private static void constants() throws ReflectiveOperationException {
+        for (var field : io.papermc.paper.registry.RegistryKey.class.getFields()) {
+            if (!(field.getGenericType() instanceof java.lang.reflect.ParameterizedType generic)) continue;
+            var element = generic.getActualTypeArguments()[0];
+            if (element instanceof java.lang.reflect.ParameterizedType raw) element = raw.getRawType();
+            Class.forName(((Class<?>) element).getName(), true, PaperReadModelTest.class.getClassLoader());
+        }
+        check(org.bukkit.block.Biome.PLAINS.getKey().getKey().equals("plains"), "biome constant");
+        check(org.bukkit.block.Biome.CUSTOM.name().equals("CUSTOM"), "custom biome constant");
+        check(!java.util.List.of(org.bukkit.block.Biome.values()).contains(org.bukkit.block.Biome.CUSTOM), "custom biome is in no registry");
+    }
+
     @SuppressWarnings("deprecation")
     private static void attributes(Player player) {
         var health = java.util.Objects.requireNonNull(player.getAttribute(Attribute.MAX_HEALTH));

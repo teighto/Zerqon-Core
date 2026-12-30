@@ -7,7 +7,7 @@ use std::{
 use serde::Deserialize;
 use zerqon_protocol::codec::{put_string, put_varint};
 
-use zerqon_world::{EndPalette, FlatPalette, NetherPalette, NormalPalette};
+use zerqon_world::{EndPalette, FlatPalette, LandPalette, NetherPalette, NormalPalette};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DataError {
@@ -79,6 +79,8 @@ impl BlockResolver {
 pub struct GameData {
     pub flat: FlatPalette,
     pub normal: Option<NormalPalette>,
+    /// Everything that the land of new worlds is made of.
+    pub land: Option<std::sync::Arc<LandPalette>>,
     pub nether: Option<NetherPalette>,
     pub end: Option<EndPalette>,
     pub plains_biome: i32,
@@ -216,9 +218,20 @@ impl GameData {
         self.biomes.iter().map(String::as_str)
     }
 
+    /// How many bits hold the number of any biome.
+    pub fn biome_bits(&self) -> u8 {
+        let last = self.biomes.len().saturating_sub(1).max(1);
+        (usize::BITS - last.leading_zeros()) as u8
+    }
+
     pub fn biome_name(&self, id: i32) -> Option<&str> {
         let name = self.biomes.get(usize::try_from(id).ok()?)?;
         Some(name)
+    }
+
+    pub fn biome_number(&self, name: &str) -> Option<i32> {
+        let number = self.biomes.iter().position(|biome| biome == name)?;
+        i32::try_from(number).ok()
     }
 
     pub fn default_block_state(&self, name: &str) -> Option<u32> {
@@ -458,6 +471,7 @@ impl GameData {
             None
         };
         let normal = normal_palette(&blocks, &registry_data.registries, flat)?;
+        let land = land_palette(&blocks, &registry_data.registries).ok();
         let (nether, end) = dimension_palettes(&blocks, &registry_data.registries, flat);
         let block_defaults = blocks
             .keys()
@@ -482,6 +496,7 @@ impl GameData {
             container_types,
             flat,
             normal,
+            land: land.map(std::sync::Arc::new),
             nether,
             end,
             plains_biome,
@@ -663,6 +678,32 @@ fn normal_palette(
         river: biome("minecraft:river")?,
         mountains: biome("minecraft:jagged_peaks")?,
     }))
+}
+
+fn land_palette(
+    blocks: &BTreeMap<String, Block>,
+    registries: &[Registry],
+) -> Result<LandPalette, DataError> {
+    let state = |name: &str, wanted: &[(&str, &str)]| {
+        let missing = || invalid(format!("missing {name} with {wanted:?}"));
+        let block = blocks.get(name).ok_or_else(missing)?;
+        let usual = block.states.iter().find(|state| state.default);
+        let usual = usual.ok_or_else(missing)?;
+        let fits = |candidate: &&State| {
+            usual.properties.iter().all(|(key, value)| {
+                let own = wanted.iter().find(|(name, _)| name == key);
+                let value = own.map_or(value.as_str(), |(_, value)| value);
+                candidate.properties.get(key).is_some_and(|it| it == value)
+            })
+        };
+        let known = wanted
+            .iter()
+            .all(|(name, _)| usual.properties.contains_key(*name));
+        let found = block.states.iter().find(fits).filter(|_| known);
+        found.map(|state| state.id).ok_or_else(missing)
+    };
+    let biome = |name: &str| registry_id(registries, "minecraft:worldgen/biome", name);
+    LandPalette::resolve(state, biome)
 }
 
 fn dimension_palettes(

@@ -6,7 +6,8 @@ use std::{
     path::Path,
 };
 use zerqon_world::{
-    NORMAL_GENERATION_GUARD, NORMAL_GENERATION_GUARD_V2, NormalVersion, WorldStore,
+    NORMAL_GENERATION_GUARD, NORMAL_GENERATION_GUARD_V2, NORMAL_GENERATION_GUARD_V3, NormalVersion,
+    WorldStore,
 };
 
 const BINDING: &str = "normal-generator.json";
@@ -42,7 +43,11 @@ pub fn prepare(path: &Path, normal: bool, configured: Option<u64>) -> Result<Pre
             if binding.is_some()
                 || matches!(
                     guard.as_deref(),
-                    Some(NORMAL_GENERATION_GUARD | NORMAL_GENERATION_GUARD_V2)
+                    Some(
+                        NORMAL_GENERATION_GUARD
+                            | NORMAL_GENERATION_GUARD_V2
+                            | NORMAL_GENERATION_GUARD_V3
+                    )
                 )
             {
                 return Err("this world requires level-type=normal".into());
@@ -64,6 +69,7 @@ pub fn prepare(path: &Path, normal: bool, configured: Option<u64>) -> Result<Pre
         let version = match (binding.version, guard.as_deref()) {
             (1, Some(NORMAL_GENERATION_GUARD)) => NormalVersion::V1,
             (2, Some(NORMAL_GENERATION_GUARD_V2)) => NormalVersion::V2,
+            (3, Some(NORMAL_GENERATION_GUARD_V3)) => NormalVersion::V3,
             _ => {
                 return Err("normal world generator version and downgrade guard must match".into());
             }
@@ -96,13 +102,13 @@ pub fn prepare(path: &Path, normal: bool, configured: Option<u64>) -> Result<Pre
         .tempdir_in(parent)?;
     let store = WorldStore::open(stage.path())?;
     let binding = Binding {
-        version: 2,
+        version: 3,
         minecraft: "26.3".into(),
         protocol: 777,
         seed,
     };
     write_synced(&stage.path().join(BINDING), &serde_json::to_vec(&binding)?)?;
-    write_synced(&stage.path().join(GUARD), NORMAL_GENERATION_GUARD_V2)?;
+    write_synced(&stage.path().join(GUARD), NORMAL_GENERATION_GUARD_V3)?;
     drop(store);
     #[cfg(unix)]
     File::open(stage.path())?.sync_all()?;
@@ -111,7 +117,7 @@ pub fn prepare(path: &Path, normal: bool, configured: Option<u64>) -> Result<Pre
     File::open(parent)?.sync_all()?;
     Ok(PreparedWorld {
         seed,
-        normal_version: Some(NormalVersion::V2),
+        normal_version: Some(NormalVersion::V3),
     })
 }
 
@@ -157,7 +163,7 @@ mod tests {
         let path = root.path().join("world");
         let pinned = PreparedWorld {
             seed: 73,
-            normal_version: Some(NormalVersion::V2),
+            normal_version: Some(NormalVersion::V3),
         };
         assert_eq!(prepare(&path, true, Some(73)).unwrap(), pinned);
         let store = WorldStore::open(&path).unwrap();
@@ -170,7 +176,7 @@ mod tests {
         assert!(prepare(&path, false, Some(73)).is_err());
         assert_eq!(
             fs::read(path.join(GUARD)).unwrap(),
-            NORMAL_GENERATION_GUARD_V2
+            NORMAL_GENERATION_GUARD_V3
         );
         fs::remove_file(path.join("chunks.redb")).unwrap();
         assert!(WorldStore::open(&path).is_err());
@@ -185,7 +191,7 @@ mod tests {
         fs::write(path.join(GUARD), NORMAL_GENERATION_GUARD).unwrap();
         assert!(prepare(&path, true, None).is_err());
         assert_eq!(fs::read(path.join(BINDING)).unwrap(), binding);
-        for version in [1, 3] {
+        for version in [1, 2, 4] {
             let invalid = Binding {
                 version,
                 minecraft: "26.3".into(),
@@ -193,12 +199,35 @@ mod tests {
                 seed: 12,
             };
             fs::write(path.join(BINDING), serde_json::to_vec(&invalid).unwrap()).unwrap();
-            fs::write(path.join(GUARD), NORMAL_GENERATION_GUARD_V2).unwrap();
+            fs::write(path.join(GUARD), NORMAL_GENERATION_GUARD_V3).unwrap();
             assert!(prepare(&path, true, None).is_err());
         }
         fs::remove_file(path.join(BINDING)).unwrap();
         assert!(prepare(&path, false, None).is_err());
         assert!(prepare(&path, true, None).is_err());
+    }
+
+    #[test]
+    fn older_worlds_keep_their_generator() {
+        let root = tempfile::tempdir().unwrap();
+        for (number, guard, version) in [
+            (1, NORMAL_GENERATION_GUARD, NormalVersion::V1),
+            (2, NORMAL_GENERATION_GUARD_V2, NormalVersion::V2),
+        ] {
+            let path = root.path().join(number.to_string());
+            prepare(&path, true, Some(5)).unwrap();
+            let binding = Binding {
+                version: number,
+                minecraft: "26.3".into(),
+                protocol: 777,
+                seed: 5,
+            };
+            fs::write(path.join(BINDING), serde_json::to_vec(&binding).unwrap()).unwrap();
+            fs::write(path.join(GUARD), guard).unwrap();
+            let prepared = prepare(&path, true, None).unwrap();
+            assert_eq!(prepared.normal_version, Some(version));
+            WorldStore::open(&path).unwrap();
+        }
     }
 
     #[test]
