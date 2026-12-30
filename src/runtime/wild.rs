@@ -102,8 +102,16 @@ impl State {
                 continue;
             };
             let mode = hit.shooter.and_then(|uuid| self.players.game_mode_of(uuid));
-            if mode.is_some_and(|mode| !mode.builds()) {
-                continue;
+            if let Some(shooter) = hit.shooter {
+                // Nobody knows what a shooter who has left may do.
+                if !mode.is_some_and(|mode| mode.builds()) {
+                    continue;
+                }
+                if let Some(exhibit) = drops.exhibit(hit.id).await
+                    && self.guards(shooter, dimension, &exhibit.bounds)?
+                {
+                    continue;
+                }
             }
             let creative = mode == Some(crate::game_mode::GameMode::Creative);
             let blow = crate::item_drops::Blow::Shot { creative };

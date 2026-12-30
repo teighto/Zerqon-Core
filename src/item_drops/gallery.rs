@@ -494,6 +494,7 @@ impl ItemDrops {
         change(&mut prop, &words)?;
         // A look that clients cannot read must never be stored.
         prop.appear(id, key.uuid, &self.guide())?;
+        lease.furnish_prop(key, &prop)?;
         lease.change_prop(key, Some(prop), Vec::new())?;
         Ok(true)
     }
@@ -539,12 +540,21 @@ impl DropLease {
         Some((&piece.prop, piece.revision))
     }
 
-    pub(crate) fn write_prop(&self, key: DropKey, prop: &Prop) -> Result<DropWrite> {
+    fn write_prop(&self, key: DropKey, prop: &Prop) -> Result<DropWrite> {
         let service = &self.service;
         Ok(DropWrite {
             key,
             replacement: Some(prop.encode(service.world_id, key, &service.catalog)?),
         })
+    }
+
+    /// The write that puts something into a frame or onto a stand. Until the
+    /// commit its weight counts for everything else that this lease adds.
+    pub(crate) fn furnish_prop(&mut self, key: DropKey, prop: &Prop) -> Result<DropWrite> {
+        let write = self.write_prop(key, prop)?;
+        let old = self.live.gallery.pieces.get(&key).map_or(0, |it| it.cost);
+        self.grow(key, old, &write)?;
+        Ok(write)
     }
 
     pub(crate) fn stage_prop(&mut self, key: DropKey, prop: Prop) -> Result<DropWrite> {
@@ -580,6 +590,7 @@ impl DropLease {
     /// After the commit of `write_prop`: tells everybody how it looks now.
     pub(crate) fn publish_prop(&mut self, key: DropKey, prop: Prop, revision: u64) -> Result<()> {
         let service = Arc::clone(&self.service);
+        self.growing.remove(&key);
         let cost = self.write_prop(key, &prop)?.replacement;
         let cost = cost.as_ref().map_or(0, fleet::cost);
         let live = &mut *self.live;

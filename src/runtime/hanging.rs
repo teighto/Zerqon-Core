@@ -118,7 +118,8 @@ impl State {
         }
         let builds = mode.builds() || exhibit.prop.body == Body::Crystal;
         let strike = self.players.begin_mob_attack(uuid, session, None, world)?;
-        if !builds || strike.amount <= 0.0 {
+        let guarded = self.guards(uuid, dimension, &exhibit.bounds)?;
+        if !builds || guarded || strike.amount <= 0.0 {
             return Ok(Some(false));
         }
         let creative = mode == crate::game_mode::GameMode::Creative;
@@ -247,6 +248,12 @@ impl State {
             if !fits || drops.crowded(&prop).await {
                 return Ok(false);
             }
+        }
+        let data = self.data.as_ref().ok_or("Data unavailable")?;
+        if self.guards(uuid, dimension, &whole(clicked))?
+            || self.guards(uuid, dimension, &prop.bounds(data))?
+        {
+            return Ok(false);
         }
         let cell = prop.position.map(|axis| axis.floor() as i32);
         let action = mixed::ItemAction::Exhibit {

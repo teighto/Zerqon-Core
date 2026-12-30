@@ -481,7 +481,7 @@ impl ItemEdit {
                     };
                     next.inventory.set_slot(catalog, index as i16, left)?;
                 }
-                writes.push(drops.write_prop(*key, &prop)?);
+                writes.push(drops.furnish_prop(*key, &prop)?);
                 furnished = Some((*key, prop));
             }
             ItemAction::Stoke { vehicle: key, hand } => {

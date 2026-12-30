@@ -69,6 +69,23 @@ impl State {
         }
     }
 
+    /// Whether the player may not touch what stands or hangs in this box.
+    pub(super) fn guards(
+        &self,
+        uuid: Uuid,
+        dimension: Dimension,
+        room: &zerqon_blocks::Aabb,
+    ) -> Result<bool> {
+        let world = self.world_in(dimension).ok_or("World unavailable")?;
+        let forbidden = self.forbidden(uuid, world);
+        let [low, high] = [room.min.map(|v| v + 1e-7), room.max.map(|v| v - 1e-7)]
+            .map(|corner| corner.map(|axis| axis.floor() as i32));
+        Ok(
+            (low[0]..=high[0])
+                .any(|x| (low[2]..=high[2]).any(|z| forbidden.covers([x, low[1], z]))),
+        )
+    }
+
     /// Whether the spawn protects this block from the player, who is told so.
     pub(crate) fn spawn_protects(
         &self,

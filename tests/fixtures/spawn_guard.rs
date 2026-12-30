@@ -64,6 +64,27 @@ async fn scenario() {
         .confirmed("execute if block 3 64 2 air run say free", "free")
         .await;
 
+    // What hangs there stays, for a blow and for an arrow as well.
+    server
+        .confirmed(
+            "summon item_frame 3 64 3 {Facing:1b,Fixed:1b}",
+            "Summoned new Item Frame",
+        )
+        .await;
+    let frame = super::vehicles::entity_types()("item_frame");
+    let frame = super::vehicles::appears(&mut guest, frame).await;
+    let mut target = Vec::new();
+    put_varint(frame, &mut target);
+    guest.send(1, &target).await;
+    guest.ordered_snapshot().await;
+    server.live_through(5).await;
+    server
+        .confirmed(
+            "execute if entity @e[type=item_frame] run say hangs",
+            "hangs",
+        )
+        .await;
+
     // Buckets find their target themselves.
     server.command("clear Guest");
     server.confirmed("give Guest water_bucket", "Gave 1").await;
@@ -90,6 +111,13 @@ async fn scenario() {
     server
         .confirmed("execute if block 0 64 1 water run say wet", "wet")
         .await;
+    guest.send(1, &target).await;
+    super::commands::until(
+        &mut server,
+        "execute unless entity @e[type=item_frame] run say fell",
+        "fell",
+    )
+    .await;
 
     drop((guest, owner));
     server.stop().await;

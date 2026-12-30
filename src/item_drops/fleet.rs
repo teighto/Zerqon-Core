@@ -1308,8 +1308,14 @@ impl DropLease {
         vehicle.slots = slots.to_vec();
         let write = self.write_vehicle(key, &vehicle)?;
         let old = self.live.fleet.berths.get(&key).map_or(0, |it| it.cost);
+        self.grow(key, old, &write)?;
+        Ok(write)
+    }
+
+    /// Something that holds items gets heavier. Its cargo counts like lying
+    /// items, and taking something out is always possible.
+    pub(super) fn grow(&mut self, key: DropKey, old: usize, write: &DropWrite) -> Result<()> {
         let new = write.replacement.as_ref().map_or(0, cost);
-        // Cargo counts like lying items. Taking something out is always possible.
         let more = new.saturating_sub(old);
         let before = self.growing.remove(&key);
         if more > 0 && self.heavy(more) {
@@ -1319,7 +1325,7 @@ impl DropLease {
             return Err(ItemsFull.into());
         }
         self.growing.insert(key, more);
-        Ok(write)
+        Ok(())
     }
 
     pub(crate) fn write_vehicle(&self, key: DropKey, vehicle: &Vehicle) -> Result<DropWrite> {
