@@ -104,4 +104,4 @@ python3 scripts/test-proxy-protocol.py --exe ./zerqon --data beta/.cache/vanilla
 В отчёте об ошибке укажи ОС, SHA‑256 сборки, версию клиента, способ входа, число
 игроков и шаги для повтора. Удали из журнала IP, имена аккаунтов и секреты.
 
-[Известные ошибки](../BUG_TRACKER.md) · [Механики](../IMPLEMENTATION_STATUS.md) · [Нагрузка](../PERFORMANCE.md)
+[Что работает и чего нет](STATUS.md) · [Нагрузка](PERFORMANCE.md)

@@ -41,8 +41,7 @@ class PackageTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         self.notices = self.root / "target/notices.txt"
         self.common = [
-            "AUDIT.md", "BUG_TRACKER.md", "CHANGELOG.md", "COMPATIBILITY.md",
-            "IMPLEMENTATION_STATUS.md", "PERFORMANCE.md", "ROADMAP.md", "TEST_REPORT.md",
+            "CHANGELOG.md", "docs/STATUS.md", "docs/PERFORMANCE.md",
             "docs/PLUGIN_PROBES.md", "docs/benchmarks/entity-navigation.md", "docs/benchmarks/player-load.md",
             "docs/benchmarks/crowd-final.json",
             "docs/benchmarks/spread-initial.json", "docs/benchmarks/spread-initial-verification.json",

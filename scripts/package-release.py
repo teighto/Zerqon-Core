@@ -70,8 +70,7 @@ def allowlist(version, platform, paper_files):
     if platform == "windows-x86_64":
         files["START.cmd"] = "scripts/start-server.cmd"
     for path in (
-        "AUDIT.md", "BUG_TRACKER.md", "CHANGELOG.md", "COMPATIBILITY.md",
-        "IMPLEMENTATION_STATUS.md", "PERFORMANCE.md", "ROADMAP.md", "TEST_REPORT.md",
+        "CHANGELOG.md", "docs/STATUS.md", "docs/PERFORMANCE.md",
         "docs/PLUGIN_PROBES.md", "docs/benchmarks/entity-navigation.md", "docs/benchmarks/player-load.md",
         "docs/benchmarks/crowd-final.json",
         "docs/benchmarks/spread-initial.json", "docs/benchmarks/spread-initial-verification.json",

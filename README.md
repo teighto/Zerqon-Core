@@ -23,4 +23,4 @@
 
 Ryzen 9 9900X · 32 ГБ · Windows · [Условия теста](docs/benchmarks/public-beta.md) · [Данные](docs/benchmarks/public-beta.json)
 
-[Что работает](IMPLEMENTATION_STATUS.md) · [Rust SDK](sdk/rust/README.md) · [Java-плагины](docs/JAVA_COMPATIBILITY.md) · [Что изменилось](CHANGELOG.md) · [GPL-3.0](LICENSE)
+[Что работает](docs/STATUS.md) · [Rust SDK](sdk/rust/README.md) · [Java-плагины](docs/JAVA_COMPATIBILITY.md) · [Что изменилось](CHANGELOG.md) · [GPL-3.0](LICENSE)
