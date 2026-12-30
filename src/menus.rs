@@ -61,6 +61,8 @@ pub struct OpenMenu {
     pub powered: bool,
     /// The effects that a beacon gives.
     pub powers: [Option<u8>; 2],
+    /// The goods of a trader.
+    pub market: Option<Box<zerqon_inventory::Market>>,
 }
 impl OpenMenu {
     /// The blocks that must stay near the player. A station that a plugin opened
@@ -120,6 +122,9 @@ impl OpenMenu {
                 }
                 zerqon_inventory::Workstation::Loom => ("minecraft:loom", "container.loom"),
                 zerqon_inventory::Workstation::Beacon => ("minecraft:beacon", "container.beacon"),
+                zerqon_inventory::Workstation::Merchant => {
+                    ("minecraft:merchant", "merchant.trades")
+                }
             },
             MenuKind::Stonecutter { .. } => ("minecraft:stonecutter", "container.stonecutter"),
             MenuKind::Anvil { .. } => ("minecraft:anvil", "container.repair"),
@@ -181,6 +186,7 @@ impl OpenMenu {
             closed: 0,
             powered: false,
             powers: [None; 2],
+            market: None,
         })
     }
 }

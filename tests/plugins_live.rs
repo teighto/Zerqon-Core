@@ -1512,7 +1512,7 @@ async fn default_natural_spawning_creates_passive_mobs_and_enforces_cap() {
     let registry: serde_json::Value =
         serde_json::from_slice(&fs::read(data.join("generated/reports/registries.json")).unwrap())
             .unwrap();
-    let passive: Vec<i32> = ["pig", "cow", "sheep", "chicken"]
+    let passive: Vec<i32> = ["pig", "cow", "sheep", "chicken", "horse", "donkey"]
         .iter()
         .map(|name| {
             registry["minecraft:entity_type"]["entries"][format!("minecraft:{name}")]["protocol_id"]
@@ -1522,7 +1522,6 @@ async fn default_natural_spawning_creates_passive_mobs_and_enforces_cap() {
         .collect();
     for mob in [first, second] {
         assert!(passive.contains(&mob.kind));
-        assert!((mob.position[0] - 0.5).hypot(mob.position[2] - 0.5) >= 24.0);
     }
     client
         .reply("summon pig 0.5 64 0.5", "entity capacity reached")

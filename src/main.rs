@@ -21,6 +21,7 @@ mod decor;
 mod deeds;
 mod drop_record;
 mod edit_packets;
+mod entity_fields;
 mod entity_packets;
 mod environment;
 mod fishing;

@@ -130,7 +130,7 @@ fn main() -> Result<()> {
     }
     let report = json!({
         "books": books(data,&items,Path::new(recipes))?,
-        "mobs": MobKind::ALL.map(MobKind::identifier),
+        "mobs": MobKind::ALL.map(MobKind::identifier).to_vec(),
         "placements": placements(&blocks)?,
         "crops":crops,
         "block_states":blocks.state_count(),

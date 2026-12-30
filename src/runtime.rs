@@ -80,6 +80,7 @@ mod settle;
 mod startup_tests;
 #[cfg(test)]
 mod uses_tests;
+mod wild;
 
 async fn startup_work<T: Send + 'static>(
     lifecycle: &crate::lifecycle::Lifecycle,
@@ -1672,6 +1673,7 @@ pub struct World {
     border: Mutex<border::Border>,
     forced: Mutex<forced::Forced>,
     cooking_epoch: u64,
+    new_chunks: Arc<NewChunks>,
     hearths: hearths::Hearths,
     beacons: beacons::Beacons,
     pub(crate) dimension: Dimension,
@@ -1754,13 +1756,7 @@ impl World {
         Ok(())
     }
     pub(crate) fn biome_at(&self, x: i32, z: i32) -> i32 {
-        let (x, z) = (i64::from(x), i64::from(z));
-        match self.generator {
-            Generator::Flat => self.data.plains_biome,
-            Generator::Normal(g) => g.biome_at(x, z),
-            Generator::Nether(g) => g.biome_at(x, z),
-            Generator::End(g) => g.biome_at(x, z),
-        }
+        self.generator.biome(x, z, &self.data)
     }
     pub fn spawn(&self) -> SpawnPoint {
         if self.dimension == Dimension::Overworld
@@ -1898,6 +1894,17 @@ impl World {
         Ok(chunks)
     }
 
+    /// Chunks that wait for their first animals.
+    pub(crate) fn take_new_chunks(&self, most: usize) -> Result<Vec<(i32, i32)>> {
+        let mut list = self
+            .new_chunks
+            .list
+            .lock()
+            .map_err(|_| "chunk list lock poisoned")?;
+        let kept = list.len().saturating_sub(most);
+        Ok(list.split_off(kept))
+    }
+
     pub async fn chunk(&self, x: i32, z: i32) -> Result<Arc<Chunk>> {
         self.check_available()?;
         let redstone = Arc::clone(&self.redstone);
@@ -1906,6 +1913,7 @@ impl World {
         let data = Arc::clone(&self.data);
         let generator = self.generator;
         let stripes = Arc::clone(&self.stripes);
+        let new_chunks = Arc::clone(&self.new_chunks);
         self.execute(move || {
             let _guard = stripes[stripe(x, z)]
                 .lock()
@@ -1915,7 +1923,8 @@ impl World {
             if let Some(chunk) = cached {
                 return Ok(chunk);
             }
-            let chunk = Arc::new(load_or_generate(&store, x, z, &data, generator)?);
+            let chunk = load_or_generate(&store, x, z, &data, generator, &new_chunks)?;
+            let chunk = Arc::new(chunk);
             validate_chunk(&chunk, &data)?;
             redstone.loaded(&chunk, &data);
             cache
@@ -1978,6 +1987,10 @@ impl World {
             gravity: Arc::default(),
             redstone: Arc::new(redstone::Queue::open(path, store.uuid()?, dimension)?),
             cooking_epoch: Uuid::new_v4().as_u128() as u64,
+            new_chunks: Arc::new(NewChunks {
+                seed,
+                list: Mutex::default(),
+            }),
             hearths: hearths::Hearths::default(),
             beacons: beacons::Beacons::default(),
             daylight,
@@ -2082,6 +2095,7 @@ impl World {
                     let generator = world.generator;
                     let dimension = world.dimension;
                     let redstone = Arc::clone(&world.redstone);
+                    let new_chunks = Arc::clone(&world.new_chunks);
                     let ticket = world.workers.try_submit(move || {
                         snapshot.mark();
                         let _guard = stripes[stripe(x, z)].lock().map_err(|_| {
@@ -2098,7 +2112,9 @@ impl World {
                         let chunk = if let Some(chunk) = cached {
                             chunk
                         } else {
-                            let chunk = Arc::new(load_or_generate(&store, x, z, &data, generator)?);
+                            let chunk =
+                                load_or_generate(&store, x, z, &data, generator, &new_chunks)?;
+                            let chunk = Arc::new(chunk);
                             validate_chunk(&chunk, &data)?;
                             redstone.loaded(&chunk, &data);
                             cache
@@ -2302,6 +2318,15 @@ impl Generator {
             Self::End(generator) => generator.generate(x, z),
         }
     }
+    fn biome(self, x: i32, z: i32, data: &GameData) -> i32 {
+        let (x, z) = (i64::from(x), i64::from(z));
+        match self {
+            Self::Flat => data.plains_biome,
+            Self::Normal(generator) => generator.biome_at(x, z),
+            Self::Nether(generator) => generator.biome_at(x, z),
+            Self::End(generator) => generator.biome_at(x, z),
+        }
+    }
     fn persistent(self) -> bool {
         !matches!(self, Self::Flat)
     }
@@ -2392,16 +2417,47 @@ fn load_or_generate(
     z: i32,
     data: &GameData,
     generator: Generator,
+    new_chunks: &NewChunks,
 ) -> std::result::Result<Chunk, zerqon_world::WorldError> {
     if let Some(chunk) = store.load(x, z)? {
         return Ok(chunk);
     }
     let chunk = generate_chunk(x, z, data, generator);
     validate_chunk(&chunk, data)?;
-    if generator.persistent() {
+    let herd = begins_with_animals(new_chunks.seed, x, z, data, generator);
+    // Without a record of it the same chunk would get its animals again.
+    if generator.persistent() || herd {
         store.save(&chunk)?;
     }
+    if herd {
+        let list = new_chunks.list.lock();
+        let mut list =
+            list.map_err(|_| zerqon_world::WorldError::Corrupt("chunk list poisoned"))?;
+        if list.len() < 4096 {
+            list.push((x, z));
+        }
+    }
     Ok(chunk)
+}
+
+/// Chunks that nobody has seen before and that begin with animals.
+struct NewChunks {
+    seed: u64,
+    list: Mutex<Vec<(i32, i32)>>,
+}
+
+/// The same chunk always has the same luck, however often it is made.
+fn begins_with_animals(seed: u64, x: i32, z: i32, data: &GameData, generator: Generator) -> bool {
+    let biome = generator.biome(x * 16 + 8, z * 16 + 8, data);
+    let Some(name) = data.biome_name(biome) else {
+        return false;
+    };
+    let mut mix = seed ^ (x as u32 as u64) << 32 ^ z as u32 as u64;
+    for factor in [0xbf58_476d_1ce4_e5b9_u64, 0x94d0_49bb_1331_11eb] {
+        mix = (mix ^ mix >> 31).wrapping_mul(factor);
+    }
+    let luck = (mix >> 11) as f64 / (1_u64 << 53) as f64;
+    luck < crate::mobs::spawns::herds(name)
 }
 
 fn normal_spawn(generator: NormalGenerator, data: &GameData) -> [i32; 3] {

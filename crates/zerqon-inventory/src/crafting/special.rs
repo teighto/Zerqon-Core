@@ -130,6 +130,15 @@ fn mixed(colors: impl IntoIterator<Item = i32>) -> i32 {
     })
 }
 
+impl ItemCatalog {
+    /// A piece of leather in the mean of these colors of dye.
+    pub fn dyed(&self, stack: &ItemStack, dyes: &[u8]) -> Result<ItemStack, ItemError> {
+        let colors = dyes.iter().filter_map(|dye| DYES.get(usize::from(*dye)));
+        let color = mixed(colors.map(|(color, _)| *color));
+        with(self, stack.clone(), ComponentValue::DyedColor(color))
+    }
+}
+
 /// An item of another kind with everything that the first one holds.
 fn turned(stack: &ItemStack, result: ItemId, count: u8) -> Result<ItemStack, ItemError> {
     ItemStack::new(result, count, stack.patch().clone())

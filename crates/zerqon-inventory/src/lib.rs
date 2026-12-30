@@ -8,6 +8,7 @@ mod enchanting;
 mod enchantments;
 mod food;
 mod inventory;
+mod market;
 mod packed;
 mod potions;
 mod rich;
@@ -27,6 +28,7 @@ pub use enchanting::TableOffer;
 pub use enchantments::*;
 pub use food::Food;
 pub use inventory::*;
+pub use market::{Deal, Market};
 pub use packed::{MAX_PACKED, PackedItem, PotDecorations, pack_slots};
 pub use potions::{EFFECT_NAMES, EffectDetails, PotionContents, PotionEffect};
 pub use rich::{

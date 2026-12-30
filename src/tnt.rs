@@ -890,6 +890,7 @@ impl Blast {
         fire: false,
         source: Source::Tnt,
     };
+    #[cfg(test)]
     pub(crate) const CREEPER: Self = Self {
         power: 3.0,
         breaks: true,

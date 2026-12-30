@@ -285,12 +285,6 @@ pub fn entity_event(id: i32, event: u8) -> Vec<u8> {
     packet
 }
 
-pub fn animal_age(id: i32, baby: bool) -> Vec<u8> {
-    let mut packet = vec![101];
-    put_varint(id, &mut packet);
-    packet.extend_from_slice(&[16, 8, u8::from(baby), 255]);
-    packet
-}
 pub fn no_gravity(id: i32, value: bool) -> Vec<u8> {
     let mut packet = vec![101];
     put_varint(id, &mut packet);

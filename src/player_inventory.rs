@@ -28,7 +28,7 @@ use zerqon_inventory::{
 pub const MAX_INVENTORY_SYNC_BYTES: usize = 256 * 1024;
 const CHECKPOINT_PERIOD: u64 = 100;
 const MENU_OPEN: u64 = 1 << 63;
-const _: () = assert!(zerqon_entities::MobKind::ALL.len() <= 63);
+const _: () = assert!(zerqon_entities::MobKind::EATERS.len() <= 63);
 mod admin;
 mod anvil;
 mod fishing;
@@ -567,6 +567,30 @@ impl MixedInventoryLease {
                 record.inventory.advance_state_id();
                 return Ok(Vec::new());
             }
+            52 => {
+                use zerqon_inventory::InventoryError;
+                let mut data = body;
+                let index = zerqon_protocol::codec::get_varint(&mut data)
+                    .map_err(zerqon_inventory::ItemError::from)?;
+                let menu = record.menu.as_mut().ok_or(InventoryError::WrongContainer)?;
+                let layout = menu.layout();
+                let market = menu
+                    .market
+                    .as_deref_mut()
+                    .ok_or(InventoryError::WrongContainer)?;
+                let index = usize::try_from(index)
+                    .ok()
+                    .filter(|_| data.is_empty())
+                    .ok_or(InventoryError::InvalidButton)?;
+                let slots = zerqon_inventory::MenuSlots {
+                    contents: &mut record.table[..2],
+                    view: &mut menu.view,
+                    layout,
+                };
+                record
+                    .inventory
+                    .choose_deal(slots, catalog, policy, market, index)?
+            }
             18 => {
                 let request = decode_click(body, catalog, DecodeLimits::default())?;
                 if let Some(menu) = &mut record.menu {
@@ -615,6 +639,7 @@ impl MixedInventoryLease {
                             policy,
                             &crafting.workstations,
                             selected,
+                            menu.market.as_deref_mut(),
                         )?;
                         if cost > 0 {
                             let half = cost.div_ceil(2);
@@ -1559,7 +1584,7 @@ impl InventoryService {
             };
             let mut mask = session.tick_view.load(Ordering::Acquire) & !MENU_OPEN;
             while mask != 0 {
-                let kind = zerqon_entities::MobKind::ALL[mask.trailing_zeros() as usize];
+                let kind = zerqon_entities::MobKind::EATERS[mask.trailing_zeros() as usize];
                 mask &= mask - 1;
                 result.push((
                     kind,
@@ -2605,6 +2630,43 @@ impl InventoryHandle {
         Ok(held.is_some_and(|stack| self.service.catalog.is_bundle(&stack)))
     }
 
+    #[cfg(test)]
+    fn record_now(&self) -> Result<PlayerRecord, InventoryServiceError> {
+        let current = self.session.inventory.lock().unwrap();
+        let current = current.as_ref();
+        let current = current.ok_or(InventoryServiceError::Unavailable("inventory is loading"))?;
+        Ok(current.0.record.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn window(&self) -> Result<(i32, i32), InventoryServiceError> {
+        let record = self.record_now()?;
+        let menu = record.menu.map_or(0, |menu| menu.id);
+        Ok((menu, i32::from(record.inventory.state_id())))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_market(
+        &self,
+    ) -> Result<Option<Box<zerqon_inventory::Market>>, InventoryServiceError> {
+        let record = self.record_now()?;
+        Ok(record.menu.and_then(|menu| menu.market))
+    }
+
+    /// How many of these a player has, whatever they are called.
+    #[cfg(test)]
+    pub(crate) fn count_of(&self, stack: &ItemStack) -> Result<u32, InventoryServiceError> {
+        let record = self.record_now()?;
+        let slots = record
+            .inventory
+            .slots()
+            .iter()
+            .chain(&record.table)
+            .flatten();
+        let same = slots.filter(|slot| slot.item() == stack.item());
+        Ok(same.map(|slot| u32::from(slot.count())).sum())
+    }
+
     pub fn held_stack(
         &self,
         hand: zerqon_inventory::Hand,
@@ -2622,6 +2684,17 @@ impl InventoryHandle {
             zerqon_inventory::Hand::Main => current.selected_stack().clone(),
             zerqon_inventory::Hand::Off => current.slots()[45].clone(),
         })
+    }
+    /// The name that somebody gave to an item.
+    pub(crate) fn name_on(&self, stack: &ItemStack) -> Option<String> {
+        stack
+            .patch()
+            .added()
+            .values()
+            .find_map(|component| match component {
+                zerqon_inventory::ComponentValue::CustomName(name) => Some(name.clone()),
+                _ => None,
+            })
     }
     /// One item of a kind without anything special.
     pub(crate) fn plain_item(&self, name: &str) -> Result<ItemStack, InventoryServiceError> {
@@ -2944,12 +3017,13 @@ fn record_packets(
             if let crate::menus::MenuKind::Workstation { kind, selected, .. } = menu.kind
                 && kind.has_result()
             {
-                slots[kind.inputs()] = crafting.workstations.preview(
-                    catalog,
-                    kind,
-                    &record.table[..kind.inputs()],
-                    selected,
-                )?;
+                let laid = &record.table[..kind.inputs()];
+                slots[kind.inputs()] = match &menu.market {
+                    Some(market) => market.result(catalog, laid)?,
+                    None => crafting
+                        .workstations
+                        .preview(catalog, kind, laid, selected)?,
+                };
             }
             if let crate::menus::MenuKind::Stonecutter { selected, .. } = menu.kind {
                 slots[1] = crafting
@@ -3015,6 +3089,14 @@ fn record_packets(
                     && contents.as_ref().is_some_and(|slots| slots[3].is_none()),
             )),
             zerqon_inventory::Workstation::Grindstone => None,
+            zerqon_inventory::Workstation::Merchant => {
+                if let Some(market) = &menu.market {
+                    let mut packet = vec![53];
+                    market.encode(menu.id, catalog, &mut packet)?;
+                    batch.push(packet.into());
+                }
+                None
+            }
             zerqon_inventory::Workstation::Beacon => {
                 for (index, effect) in (1..).zip(menu.powers) {
                     let value = effect.map_or(0, |id| i16::from(id) + 1);
@@ -3289,7 +3371,7 @@ fn equipment(
         .flatten()
     {
         let item = &catalog.item(stack.item())?.key;
-        for (index, kind) in zerqon_entities::MobKind::ALL.iter().enumerate() {
+        for (index, kind) in zerqon_entities::MobKind::EATERS.iter().enumerate() {
             if kind.eats(item) {
                 food_mask |= 1u64 << index;
             }
@@ -3765,6 +3847,7 @@ mod tests {
                     closed: 0,
                     powered: false,
                     powers: [None; 2],
+                    market: None,
                 });
                 Ok(())
             })
@@ -3790,18 +3873,25 @@ mod tests {
         };
         assert_eq!(
             targets(),
-            vec![MobKind::Pig, MobKind::Cow, MobKind::Sheep, MobKind::Rabbit]
+            vec![
+                MobKind::Cow,
+                MobKind::Mooshroom,
+                MobKind::Sheep,
+                MobKind::Goat,
+                MobKind::Rabbit,
+                MobKind::Pig,
+            ]
         );
         assert_eq!(service.open_menus().unwrap(), vec![(uuid, player.id())]);
         release_tx.send(()).unwrap();
         task.await.unwrap().unwrap();
-        assert_eq!(targets(), vec![MobKind::Pig, MobKind::Rabbit]);
+        assert_eq!(targets(), vec![MobKind::Rabbit, MobKind::Pig]);
         handle.close_and_drain().await.unwrap();
         assert!(targets().is_empty());
         assert!(service.open_menus().unwrap().is_empty());
         drop(handle);
         let restored = service.open(uuid, player.id()).await.unwrap();
-        assert_eq!(targets(), vec![MobKind::Pig, MobKind::Rabbit]);
+        assert_eq!(targets(), vec![MobKind::Rabbit, MobKind::Pig]);
         restored.close_and_drain().await.unwrap();
     }
 

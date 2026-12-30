@@ -10,6 +10,7 @@ use zerqon_blocks::{Aabb, Position};
 use zerqon_inventory::{ArrowAmmo, ItemStack};
 use zerqon_protocol::codec::put_varint;
 mod fireworks;
+pub(super) mod shells;
 
 pub(super) const MAX_ARROWS: usize = 2048;
 type Point = [f64; 3];
@@ -47,6 +48,7 @@ pub(super) struct Arrow {
     recovery: Option<Recovery>,
     collector: Option<Observer>,
     rocket: Option<fireworks::Flight>,
+    shell: Option<shells::Shell>,
 }
 
 impl Mobs {
@@ -149,6 +151,7 @@ impl Mobs {
                 recovery: recovery.take(),
                 collector: None,
                 rocket,
+                shell: None,
             });
         }
         drop(live);
@@ -290,6 +293,7 @@ impl Arrow {
             recovery: None,
             collector: None,
             rocket: None,
+            shell: None,
         }
     }
 
@@ -325,6 +329,9 @@ impl Arrow {
     fn spawn(&self, data: &GameData) -> Result<Vec<Bytes>> {
         if let Some(flight) = &self.rocket {
             return flight.spawn(self, data);
+        }
+        if let Some(shell) = &self.shell {
+            return self.shell_spawn(shell, data);
         }
         let kind = if matches!(self.ammo, ArrowAmmo::Spectral) {
             "minecraft:spectral_arrow"
@@ -479,6 +486,7 @@ impl Arrow {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
         view: &ChunkView,
@@ -487,8 +495,12 @@ impl Arrow {
         engine: &mut EntityWorld,
         changes: &mut Vec<EntityChange>,
         packets: &mut Packets,
+        tasks: &mut shells::Tasks,
     ) -> Result<bool> {
         self.age = self.age.saturating_add(1);
+        if self.shell.is_some() {
+            return self.shell_step((view, players), hits, engine, changes, packets, tasks);
+        }
         if self.rocket.is_some() {
             return self.firework_step(view, players, hits, engine, changes, packets);
         }
@@ -678,7 +690,15 @@ impl LiveMobs {
                 }
             }
             arrow.viewers = visible;
-            if arrow.step(view, players, hits, &mut self.engine, changes, &mut packets)? {
+            if arrow.step(
+                view,
+                players,
+                hits,
+                &mut self.engine,
+                changes,
+                &mut packets,
+                &mut self.tasks,
+            )? {
                 remaining.push(arrow);
             } else {
                 arrow.announce(entity_packets::remove_entities(&[arrow.id]), &mut packets);

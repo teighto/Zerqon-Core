@@ -416,6 +416,23 @@ pub struct Brain {
     pub look_yaw: f32,
     #[serde(default)]
     pub ambient: i32,
+    /// Another mob that it is after, and until when.
+    #[serde(default)]
+    pub grudge: Option<i32>,
+    #[serde(default)]
+    pub grudge_until: u64,
+    /// Where it flies or swims to.
+    #[serde(default)]
+    pub hover: Option<[f64; 3]>,
+    #[serde(default)]
+    pub hover_until: u64,
+    /// Ticks without air.
+    #[serde(default)]
+    pub breath: u16,
+    #[serde(default)]
+    pub beam: u16,
+    #[serde(default)]
+    pub volley: u8,
     #[serde(default)]
     pub walked: f32,
     #[serde(default)]

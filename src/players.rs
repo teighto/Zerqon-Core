@@ -711,6 +711,7 @@ pub struct Players {
     ids: Arc<EntityIds>,
     difficulty: std::sync::atomic::AtomicU8,
     ticks: AtomicU64,
+    shops: Mutex<Vec<(i32, crate::mobs::ShopNews)>>,
 }
 pub struct PlayerHandle {
     players: Arc<Players>,
@@ -730,6 +731,23 @@ fn player_snapshot(player: &Player) -> PlayerSnapshot {
 }
 
 impl Players {
+    pub(crate) fn tell_shop(&self, trader: i32, news: crate::mobs::ShopNews) {
+        let mut shops = self.shops.lock().unwrap_or_else(|error| error.into_inner());
+        shops.push((trader, news));
+    }
+
+    /// What customers did at the traders that `ours` knows.
+    pub(crate) fn shop_news(
+        &self,
+        ours: impl Fn(i32) -> bool,
+    ) -> Result<Vec<(i32, crate::mobs::ShopNews)>, PlayerError> {
+        let mut shops = self.shops.lock().map_err(|_| PlayerError::Unavailable)?;
+        // Nobody asks for the news of traders that are gone.
+        let extra = shops.len().saturating_sub(4096);
+        shops.drain(..extra);
+        Ok(shops.extract_if(.., |(trader, _)| ours(*trader)).collect())
+    }
+
     fn mutually_visible(&self, mut positions: impl Iterator<Item = (Dimension, Position)>) -> bool {
         let Some((dimension, first)) = positions.next() else {
             return false;
@@ -1486,6 +1504,7 @@ impl Players {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn mob_attack(
         &self,
         id: i32,
@@ -1524,11 +1543,24 @@ impl Players {
         if damage <= 0.0 {
             return Ok(());
         }
-        let damage_type = if ranged {
-            "minecraft:arrow"
-        } else {
-            "minecraft:mob_attack"
+        let (damage_type, deed) = match kind {
+            _ if !ranged => ("mob_attack", "slain by"),
+            Some(MobKind::Blaze | MobKind::Ghast) => ("fireball", "fireballed by"),
+            Some(MobKind::Wither) => ("wither_skull", "shot by a skull from"),
+            Some(MobKind::Drowned) => ("trident", "impaled by"),
+            Some(MobKind::Shulker) => ("mob_projectile", "slain by"),
+            Some(MobKind::Llama | MobKind::TraderLlama) => ("spit", "slain by"),
+            Some(MobKind::Breeze) => ("wind_charge", "slain by"),
+            Some(MobKind::Evoker | MobKind::Guardian | MobKind::ElderGuardian) => {
+                ("indirect_magic", "killed by")
+            }
+            Some(MobKind::Warden) => ("sonic_boom", "obliterated by"),
+            _ => ("arrow", "shot by"),
         };
+        // Neither a shield nor armor stops these.
+        let magic = matches!(damage_type, "indirect_magic" | "sonic_boom");
+        let damage_type = format!("minecraft:{damage_type}");
+        let damage_type = damage_type.as_str();
         if !damage.is_finite() || damage <= 0.0 || origin.iter().any(|v| !v.is_finite()) {
             return Err(PlayerError::Invalid);
         }
@@ -1565,7 +1597,7 @@ impl Players {
             at: origin,
             ..Default::default()
         });
-        if player.block_with_shield(origin, damage, false) {
+        if !magic && player.block_with_shield(origin, damage, false) {
             self.tell_hit(player, None, tally::blow(damage_type, damage, None, by));
             return Ok(());
         }
@@ -1580,7 +1612,14 @@ impl Players {
             0
         };
         let dealt = damage;
-        let damage = wear_armor_with(player, damage, projectile);
+        let damage = if magic {
+            player.reduce_damage(damage)
+        } else {
+            wear_armor_with(player, damage, projectile)
+        };
+        if ranged && matches!(kind, Some(MobKind::Blaze | MobKind::Ghast)) {
+            player.fire_ticks = player.fire_ticks.max(100);
+        }
         let before = player.health;
         player.health = (player.health - damage).max(0.0);
         let taken = Some(before - player.health);
@@ -1607,20 +1646,35 @@ impl Players {
                 Difficulty::Hard => Some((18, 300)),
                 _ => None,
             },
+            (Some(MobKind::Bee), false) => match difficulty {
+                Difficulty::Normal => Some((18, 200)),
+                Difficulty::Hard => Some((18, 360)),
+                _ => None,
+            },
+            (Some(MobKind::Wither), true) => match difficulty {
+                Difficulty::Normal => Some((19, 200)),
+                Difficulty::Hard => Some((19, 800)),
+                _ => None,
+            },
+            (Some(MobKind::Shulker), true) => Some((24, 200)),
             (Some(MobKind::Stray), true) => Some((1, 600)),
             (Some(MobKind::Bogged), true) => Some((18, 100)),
             (Some(MobKind::Parched), true) => Some((17, 600)),
             _ => None,
         };
         if let Some((effect, ticks)) = status {
-            player.add_combat_effect(effect, 0, ticks, &mut packets);
+            let strength = u8::from(kind == Some(MobKind::Wither));
+            player.add_combat_effect(effect, strength, ticks, &mut packets);
         }
         let death = (player.health == 0.0).then(|| {
-            format!(
-                "{} was {} by {killer}",
-                player.identity.name,
-                if ranged { "shot" } else { "slain" }
-            )
+            let name = &player.identity.name;
+            match damage_type {
+                "minecraft:indirect_magic" => format!("{name} was {deed} {killer} using magic"),
+                "minecraft:sonic_boom" => format!(
+                    "{name} was obliterated by a sonically-charged shriek while trying to escape {killer}"
+                ),
+                _ => format!("{name} was {deed} {killer}"),
+            }
         });
         if let Some(message) = &death {
             packets.push(crate::blast_packets::combat_kill(id, message).into());
@@ -2261,6 +2315,7 @@ impl Players {
             ids,
             difficulty: std::sync::atomic::AtomicU8::new(crate::config::Difficulty::Normal.id()),
             ticks: AtomicU64::new(0),
+            shops: Mutex::default(),
         })
     }
     pub fn difficulty(&self) -> crate::config::Difficulty {

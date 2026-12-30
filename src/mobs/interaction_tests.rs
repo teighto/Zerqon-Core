@@ -10,18 +10,18 @@ use std::path::Path;
 use tokio::sync::{mpsc, watch};
 use zerqon_inventory::{ComponentValue, Hand, InventoryPolicy, ItemStack};
 
-struct Fixture {
-    player: PlayerHandle,
-    inventory: InventoryHandle,
+pub(super) struct Fixture {
+    pub(super) player: PlayerHandle,
+    pub(super) inventory: InventoryHandle,
     rx: mpsc::Receiver<PacketBatch>,
-    state: Arc<State>,
+    pub(super) state: Arc<State>,
     _directory: tempfile::TempDir,
 }
 
-const USER: Uuid = Uuid::from_u128(42);
+pub(super) const USER: Uuid = Uuid::from_u128(42);
 
 impl Fixture {
-    async fn new(mode: &str) -> Self {
+    pub(super) async fn new(mode: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         config::initialize(directory.path()).unwrap();
         let settings = Settings {
@@ -91,11 +91,28 @@ impl Fixture {
         }
     }
 
-    fn mobs(&self) -> &Arc<Mobs> {
+    pub(super) fn trade(&self, id: i32) -> zerqon_entities::Trade {
+        let live = self.mobs().live.lock().unwrap();
+        *live.engine.get(id).unwrap().extra.trade.clone().unwrap()
+    }
+
+    pub(super) async fn packet(&self, id: i32, body: Vec<u8>) -> Result<()> {
+        self.state
+            .inventory_packet(USER, self.player.id(), &self.inventory, id, body, true)
+            .await
+    }
+
+    pub(super) fn players_leave(&self, trader: i32, by: Uuid) {
+        self.state
+            .players
+            .tell_shop(trader, ShopNews::Closed { by });
+    }
+
+    pub(super) fn mobs(&self) -> &Arc<Mobs> {
         self.state.mobs.as_ref().unwrap()
     }
 
-    async fn give(&self, name: &str, count: u32, hand: Hand) -> ItemStack {
+    pub(super) async fn give(&self, name: &str, count: u32, hand: Hand) -> ItemStack {
         self.state
             .inventories
             .as_ref()
@@ -121,7 +138,7 @@ impl Fixture {
         stack
     }
 
-    async fn interact(&self, id: i32, hand: Hand) -> Result<bool> {
+    pub(super) async fn interact(&self, id: i32, hand: Hand) -> Result<Reply> {
         self.mobs()
             .interact(USER, self.player.id(), id, hand, &self.inventory)
             .await
@@ -142,7 +159,7 @@ impl Fixture {
         mob.clone()
     }
 
-    fn packets(&mut self) -> Vec<Bytes> {
+    pub(super) fn packets(&mut self) -> Vec<Bytes> {
         let mut packets = Vec::new();
         while let Ok(batch) = self.rx.try_recv() {
             packets.extend(batch.iter().cloned());
@@ -183,10 +200,13 @@ async fn creeper_ignition_charges_once_persists_and_explodes_for_both_hands_and_
         } else {
             Hand::Off
         };
-        assert!(!fixture.interact(id, wrong_hand).await.unwrap());
+        assert_eq!(
+            fixture.interact(id, wrong_hand).await.unwrap(),
+            Reply::Nothing
+        );
         fixture.packets();
-        assert!(fixture.interact(id, hand).await.unwrap());
-        assert!(!fixture.interact(id, hand).await.unwrap());
+        assert_eq!(fixture.interact(id, hand).await.unwrap(), Reply::Done);
+        assert_eq!(fixture.interact(id, hand).await.unwrap(), Reply::Nothing);
         let now = fixture.inventory.held_stack(hand).unwrap().unwrap();
         if mode == "creative" {
             assert_eq!(original, now);
@@ -234,7 +254,10 @@ async fn creeper_ignition_rejects_far_targets_and_rolls_back_on_snapshot_error()
         .summon(MobKind::Creeper, [6.5, 64., 0.5])
         .await
         .unwrap();
-    assert!(!fixture.interact(far, Hand::Off).await.unwrap());
+    assert_eq!(
+        fixture.interact(far, Hand::Off).await.unwrap(),
+        Reply::Nothing
+    );
     let id = fixture
         .mobs()
         .summon(MobKind::Creeper, [2.5, 64., 0.5])
@@ -292,8 +315,8 @@ async fn sulfur_cube_round_trip_keeps_health_in_the_offhand_and_on_disk() {
         .engine
         .damage(mob.id, 2.5)
         .unwrap();
-    assert!(f.interact(mob.id, Hand::Off).await.unwrap());
-    assert!(!f.interact(mob.id, Hand::Off).await.unwrap());
+    assert_eq!(f.interact(mob.id, Hand::Off).await.unwrap(), Reply::Done);
+    assert_eq!(f.interact(mob.id, Hand::Off).await.unwrap(), Reply::Nothing);
     assert!(f.on_disk(mob.id).is_none());
     let capture = f.packets();
     assert_eq!(capture.iter().filter(|p| p[0] == 118).count(), 1);
@@ -355,7 +378,7 @@ async fn sulfur_cube_rolls_back_both_slots_when_saved_capture_fails() {
     assert!(f.inventory.held_stack(Hand::Main).unwrap().is_none());
     assert!(f.mobs().live.lock().unwrap().engine.get(id).is_some());
     std::fs::write(path, bytes).unwrap();
-    assert!(f.interact(id, Hand::Off).await.unwrap());
+    assert_eq!(f.interact(id, Hand::Off).await.unwrap(), Reply::Done);
     assert_eq!(
         f.inventory.held_stack(Hand::Off).unwrap().unwrap().count(),
         1

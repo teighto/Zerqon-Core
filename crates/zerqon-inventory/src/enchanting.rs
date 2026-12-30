@@ -251,6 +251,16 @@ impl ItemCatalog {
         )
     }
 
+    /// What a stack is enchanted with, or what a book keeps.
+    pub fn enchantments_on(&self, stack: &ItemStack) -> Vec<(String, u8)> {
+        [false, true]
+            .into_iter()
+            .filter_map(|book| crate::anvil::levels(self, stack, book))
+            .flatten()
+            .map(|(name, level)| (name.clone(), *level))
+            .collect()
+    }
+
     /// Gives loot one of these enchantments, on any of its levels.
     pub fn enchant_randomly(
         &self,

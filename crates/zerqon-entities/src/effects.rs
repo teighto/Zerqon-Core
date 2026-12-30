@@ -11,21 +11,6 @@ pub struct MobEffect {
 }
 
 impl MobKind {
-    /// Smite hurts these more.
-    pub fn undead(self) -> bool {
-        matches!(
-            self,
-            Self::Zombie
-                | Self::Husk
-                | Self::ZombifiedPiglin
-                | Self::Skeleton
-                | Self::WitherSkeleton
-                | Self::Stray
-                | Self::Parched
-                | Self::Bogged
-        )
-    }
-
     fn accepts_effect(self, id: u8) -> bool {
         match id {
             0 | 1 | 4 | 7 | 10 | 11 | 13 | 17 | 23 | 27 => true,
@@ -54,10 +39,7 @@ impl Mob {
     }
 
     pub(super) fn fire_immune(&self) -> bool {
-        matches!(
-            self.kind,
-            MobKind::WitherSkeleton | MobKind::ZombifiedPiglin
-        ) || self.effect_level(11) > 0.0
+        self.kind.fireproof() || self.effect_level(11) > 0.0
     }
 
     pub(super) fn movement_speed(&self) -> f64 {
@@ -67,15 +49,14 @@ impl Mob {
     }
 
     pub(super) fn melee_damage(&self) -> f32 {
-        (self.kind.attack_damage() + 3.0 * self.effect_level(4) - 4.0 * self.effect_level(17))
-            .max(0.0)
+        (self.bite() + 3.0 * self.effect_level(4) - 4.0 * self.effect_level(17)).max(0.0)
     }
 
     fn heal(&mut self, amount: f32, changes: &mut Vec<EntityChange>) {
         let maximum = if self.kind == MobKind::SulfurCube && self.is_baby() {
             4.0
         } else {
-            self.kind.maximum_health()
+            self.maximum_health()
         };
         let health = (self.health + amount).min(maximum);
         if health > self.health {

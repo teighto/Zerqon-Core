@@ -1560,12 +1560,20 @@ async fn play(
                         .interact(profile.uuid, registration.id(), target, hand, inventory)
                         .await
                     {
-                        Ok(true) => {
+                        Ok(crate::mobs::Reply::Done) => {
                             state
                                 .players
                                 .swing(profile.uuid, registration.id(), hand, false)?
                         }
-                        Ok(false) => {}
+                        Ok(crate::mobs::Reply::Trade(trader)) => {
+                            let session = registration.id();
+                            if let Err(error) =
+                                state.open_trade(profile.uuid, session, trader).await
+                            {
+                                tracing::debug!(%error, "Trade rejected");
+                            }
+                        }
+                        Ok(crate::mobs::Reply::Nothing) => {}
                         Err(error) => tracing::debug!(%error, "Entity interaction rejected"),
                     }
                 }
@@ -1654,7 +1662,7 @@ async fn play(
                 }
             }
             47 | 48 | 51 => state.journal_packet(profile.uuid, id, view)?,
-            17 | 18 | 19 | 20 | 39 | 49 | 53 | 54 | 57 => {
+            17 | 18 | 19 | 20 | 39 | 49 | 52 | 53 | 54 | 57 => {
                 play.inventory_count += 1;
                 if play.inventory_count > 64 {
                     if play.inventory_count == 65 {

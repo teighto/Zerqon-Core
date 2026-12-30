@@ -266,6 +266,10 @@ impl Daylight {
 }
 
 impl World {
+    /// Ticks since the world began, whatever the sun does.
+    pub(crate) fn game_time(&self) -> Result<u64> {
+        Ok(self.day()?.clock.game.max(0) as u64)
+    }
     pub(crate) fn mob_daylight(&self) -> Result<(bool, bool)> {
         let day = self.day()?;
         // A storm permits sleeping, but does not turn daytime into night.

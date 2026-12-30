@@ -68,6 +68,13 @@ pub(super) enum ItemAction {
     OpenStation {
         block: String,
     },
+    /// The goods of a trader, under this title.
+    Trade {
+        market: Box<zerqon_inventory::Market>,
+        title: serde_json::Value,
+    },
+    /// The goods have changed while the window is open.
+    Goods(Box<zerqon_inventory::Market>),
     CloseCurrent,
     /// Empties the inventory of a dead player onto the ground.
     Death,

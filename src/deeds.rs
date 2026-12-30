@@ -71,6 +71,16 @@ pub(crate) enum Deed {
     Bred {
         child: Being,
     },
+    Tamed(Being),
+    /// A zombie villager that a player healed.
+    Cured {
+        zombie: Being,
+        villager: Being,
+    },
+    Traded {
+        item: ItemStack,
+        villager: Being,
+    },
     Interacted {
         item: Option<ItemStack>,
         with: Being,

@@ -185,6 +185,7 @@ impl Mobs {
             killed: vec![],
             recovery: None,
             collector: None,
+            shell: None,
             rocket: Some(flight),
         };
         if !inventory.spend_rocket(hand, stack, source).await? {

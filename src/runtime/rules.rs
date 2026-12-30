@@ -59,6 +59,7 @@ impl Rule {
     pub(crate) const SpreadVines: Self = Self::named("spread_vines");
     pub(crate) const SpawnRadius: Self = Self::named("respawn_radius");
     pub(crate) const SpawnMobs: Self = Self::named("spawn_mobs");
+    pub(crate) const Traders: Self = Self::named("spawn_wandering_traders");
     pub(crate) const SpawnMonsters: Self = Self::named("spawn_monsters");
     pub(crate) const TntExplodes: Self = Self::named("tnt_explodes");
     pub(crate) const TntDecay: Self = Self::named("tnt_explosion_drop_decay");

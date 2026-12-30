@@ -4,45 +4,34 @@ use std::{
     f64::consts::FRAC_1_SQRT_2,
 };
 use uuid::Uuid;
+mod care;
 mod effects;
+mod extra;
 mod husbandry;
+mod kind;
+mod kinds;
+mod spawning;
+mod wild;
+pub use care::Care;
+pub use extra::{Extra, Offer, Trade};
 pub use husbandry::{AnimalAction, WOOL};
 mod navigation;
 pub use effects::MobEffect;
+pub use kind::{Category, MobKind, Motion, Shot, Temper};
 pub use navigation::Brain as NavigationState;
 mod physics;
 pub use physics::{
     Movement, PhysicsError, body_bounds, can_reach_box, clip_motion, clip_shapes, move_mob,
     scaled_bounds,
 };
+pub use spawning::{SpawnEntry, Spawns};
+use wild::{Census, Foe};
+pub use wild::{Gift, Person, Wanted};
 
 pub const TICKS_PER_SECOND: u32 = 20;
 const MAX_ENTITIES: usize = 10_000;
 const ROUTES_PER_TICK: usize = 16;
 const BORDER: f64 = 29_999_984.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MobKind {
-    Pig,
-    Cow,
-    Zombie,
-    Sheep,
-    Chicken,
-    Spider,
-    Creeper,
-    Skeleton,
-    ZombifiedPiglin,
-    Enderman,
-    SulfurCube,
-    Husk,
-    Stray,
-    Bogged,
-    Parched,
-    CaveSpider,
-    WitherSkeleton,
-    Rabbit,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpawnRules {
@@ -82,6 +71,7 @@ pub enum DamageCause {
     Drown,
     Magic,
     Wither,
+    Lava,
 }
 
 impl DamageCause {
@@ -108,275 +98,8 @@ pub enum MobSound {
 }
 
 impl MobKind {
-    pub const ALL: [Self; 18] = [
-        Self::Pig,
-        Self::Cow,
-        Self::Sheep,
-        Self::Chicken,
-        Self::Zombie,
-        Self::Spider,
-        Self::Creeper,
-        Self::Skeleton,
-        Self::ZombifiedPiglin,
-        Self::Enderman,
-        Self::SulfurCube,
-        Self::Husk,
-        Self::Stray,
-        Self::Bogged,
-        Self::Parched,
-        Self::CaveSpider,
-        Self::WitherSkeleton,
-        Self::Rabbit,
-    ];
     const PASSIVE: [Self; 4] = [Self::Pig, Self::Cow, Self::Sheep, Self::Chicken];
     const HOSTILE: [Self; 4] = [Self::Zombie, Self::Spider, Self::Creeper, Self::Skeleton];
-
-    pub fn step_height(self) -> f32 {
-        if self == Self::Enderman { 1.0 } else { 0.6 }
-    }
-    pub fn dimensions(self) -> [f64; 2] {
-        let [width, height] = match self {
-            Self::Pig => [0.9_f32, 0.9],
-            Self::Cow => [0.9, 1.4],
-            Self::Zombie | Self::Husk => [0.6, 1.95],
-            Self::Sheep => [0.9, 1.3],
-            Self::Chicken => [0.4, 0.7],
-            Self::Spider => [1.4, 0.9],
-            Self::Creeper => [0.6, 1.7],
-            Self::Skeleton | Self::Stray | Self::Bogged | Self::Parched => [0.6, 1.99],
-            Self::CaveSpider => [0.7, 0.5],
-            Self::WitherSkeleton => [0.7, 2.4],
-            Self::Rabbit => [0.4, 0.5],
-            Self::ZombifiedPiglin => [0.6, 1.95],
-            Self::Enderman => [0.6, 2.9],
-            // Adult size 2, the base cube is 0.49 blocks on each axis.
-            Self::SulfurCube => [0.98, 0.98],
-        };
-        [f64::from(width), f64::from(height)]
-    }
-    pub fn maximum_health(self) -> f32 {
-        match self {
-            Self::Enderman => 40.0,
-            Self::Zombie
-            | Self::Creeper
-            | Self::Skeleton
-            | Self::ZombifiedPiglin
-            | Self::Husk
-            | Self::WitherSkeleton
-            | Self::Stray => 20.0,
-            Self::Spider | Self::Bogged | Self::Parched => 16.0,
-            Self::CaveSpider => 12.0,
-            Self::Rabbit => 3.0,
-            Self::Pig | Self::Cow => 10.0,
-            Self::Sheep | Self::SulfurCube => 8.0,
-            Self::Chicken => 4.0,
-        }
-    }
-    pub fn identifier(self) -> &'static str {
-        match self {
-            Self::Pig => "minecraft:pig",
-            Self::Cow => "minecraft:cow",
-            Self::Zombie => "minecraft:zombie",
-            Self::Sheep => "minecraft:sheep",
-            Self::Chicken => "minecraft:chicken",
-            Self::Spider => "minecraft:spider",
-            Self::Creeper => "minecraft:creeper",
-            Self::Skeleton => "minecraft:skeleton",
-            Self::ZombifiedPiglin => "minecraft:zombified_piglin",
-            Self::Enderman => "minecraft:enderman",
-            Self::SulfurCube => "minecraft:sulfur_cube",
-            Self::Husk => "minecraft:husk",
-            Self::Stray => "minecraft:stray",
-            Self::Bogged => "minecraft:bogged",
-            Self::Parched => "minecraft:parched",
-            Self::CaveSpider => "minecraft:cave_spider",
-            Self::WitherSkeleton => "minecraft:wither_skeleton",
-            Self::Rabbit => "minecraft:rabbit",
-        }
-    }
-    pub fn from_name(name: &str) -> Option<Self> {
-        let name = name.strip_prefix("minecraft:").unwrap_or(name);
-        Self::ALL
-            .into_iter()
-            .find(|kind| &kind.identifier()["minecraft:".len()..] == name)
-    }
-    pub fn from_spawn_egg(item: &str) -> Option<Self> {
-        Self::from_name(
-            item.strip_prefix("minecraft:")?
-                .strip_suffix("_spawn_egg")?,
-        )
-    }
-    pub fn eats(self, item: &str) -> bool {
-        match self {
-            Self::Cow | Self::Sheep => item == "minecraft:wheat",
-            Self::SulfurCube => item == "minecraft:slime_ball",
-            Self::Rabbit => matches!(
-                item,
-                "minecraft:carrot" | "minecraft:golden_carrot" | "minecraft:dandelion"
-            ),
-            Self::Pig => matches!(
-                item,
-                "minecraft:carrot" | "minecraft:potato" | "minecraft:beetroot"
-            ),
-            Self::Chicken => matches!(
-                item,
-                "minecraft:wheat_seeds"
-                    | "minecraft:melon_seeds"
-                    | "minecraft:pumpkin_seeds"
-                    | "minecraft:beetroot_seeds"
-                    | "minecraft:torchflower_seeds"
-                    | "minecraft:pitcher_pod"
-            ),
-            _ => false,
-        }
-    }
-    pub fn hostile(self) -> bool {
-        // Bucket cubes are passive, but do not belong in the meadow spawn pool.
-        !matches!(self, Self::SulfurCube | Self::Rabbit) && !Self::PASSIVE.contains(&self)
-    }
-    /// Bane of arthropods hurts these more.
-    pub fn arthropod(self) -> bool {
-        matches!(self, Self::Spider | Self::CaveSpider)
-    }
-    /// What is left of a hit after the armor that a kind is born with.
-    fn absorb(self, amount: f32) -> f32 {
-        let armor = match self {
-            Self::Zombie | Self::Husk | Self::ZombifiedPiglin => 2.0_f32,
-            _ => return amount,
-        };
-        amount * (1.0 - (armor - amount / 2.0).clamp(armor * 0.2, 20.0) / 25.0)
-    }
-    pub fn neutral(self) -> bool {
-        matches!(self, Self::ZombifiedPiglin | Self::Enderman)
-    }
-    pub fn burns_in_daylight(self) -> bool {
-        matches!(
-            self,
-            Self::Zombie | Self::Skeleton | Self::Stray | Self::Bogged
-        )
-    }
-    pub fn uses_bow(self) -> bool {
-        matches!(
-            self,
-            Self::Skeleton | Self::Stray | Self::Bogged | Self::Parched
-        )
-    }
-    fn bow_cooldown(self, hard: bool) -> u16 {
-        match (self, hard) {
-            (Self::Bogged | Self::Parched, true) => 50,
-            (Self::Bogged | Self::Parched, false) => 70,
-            (_, true) => 20,
-            (_, false) => 40,
-        }
-    }
-    fn climbs_walls(self) -> bool {
-        matches!(self, Self::Spider | Self::CaveSpider)
-    }
-    pub fn attack_damage(self) -> f32 {
-        match self {
-            Self::Zombie | Self::Husk => 3.0,
-            Self::Spider | Self::CaveSpider => 2.0,
-            Self::WitherSkeleton => 9.0,
-            Self::ZombifiedPiglin => 5.0,
-            Self::Enderman => 7.0,
-            _ => 0.0,
-        }
-    }
-    pub fn walk_speed(self) -> f64 {
-        match self {
-            Self::Zombie | Self::Sheep | Self::ZombifiedPiglin | Self::Husk => 0.23,
-            Self::Spider | Self::CaveSpider | Self::Enderman | Self::Rabbit => 0.3,
-            Self::Cow => 0.2,
-            Self::SulfurCube => 0.4,
-            Self::Pig
-            | Self::Chicken
-            | Self::Creeper
-            | Self::Skeleton
-            | Self::Stray
-            | Self::Bogged
-            | Self::Parched
-            | Self::WitherSkeleton => 0.25,
-        }
-    }
-    pub fn follow_range(self) -> f64 {
-        match self {
-            Self::Zombie | Self::ZombifiedPiglin | Self::Husk => 35.0,
-            Self::Enderman => 64.0,
-            _ => 16.0,
-        }
-    }
-    fn stroll_modifier(self) -> f64 {
-        match self {
-            Self::Creeper | Self::Spider | Self::CaveSpider => 0.8,
-            Self::Rabbit => 0.6,
-            _ => 1.0,
-        }
-    }
-    fn panic_modifier(self) -> f64 {
-        match self {
-            Self::Cow => 2.0,
-            Self::Rabbit => 2.2,
-            Self::Chicken => 1.4,
-            _ => 1.25,
-        }
-    }
-    fn tempt_modifier(self) -> f64 {
-        match self {
-            Self::Cow => 1.25,
-            Self::Pig => 1.2,
-            Self::Sheep => 1.1,
-            _ => 1.0,
-        }
-    }
-    fn look_distance(self) -> f64 {
-        if self.hostile() { 8.0 } else { 6.0 }
-    }
-    pub fn eye_height(self) -> f64 {
-        match self {
-            Self::Skeleton
-            | Self::Stray
-            | Self::Bogged
-            | Self::Parched
-            | Self::Zombie
-            | Self::Husk => 1.74,
-            Self::WitherSkeleton => 2.1,
-            Self::CaveSpider => 0.45,
-            Self::Rabbit => 0.425,
-            Self::Creeper => 1.445,
-            Self::Spider => 0.65,
-            Self::Cow => 1.3,
-            Self::Sheep => 1.235,
-            Self::Pig => 0.765,
-            Self::Chicken => 0.644,
-            Self::ZombifiedPiglin => 1.79,
-            Self::Enderman => 2.55,
-            Self::SulfurCube => 0.35,
-        }
-    }
-    pub fn has_ambient_sound(self) -> bool {
-        !matches!(self, Self::Creeper | Self::SulfurCube)
-    }
-    /// Items dropped on death: the first count is `AnimalDrop::meat`, the second `leather`.
-    pub fn loot(self) -> (&'static str, Option<&'static str>) {
-        match self {
-            Self::Pig => ("minecraft:porkchop", None),
-            Self::Cow => ("minecraft:beef", Some("minecraft:leather")),
-            Self::Sheep => ("minecraft:mutton", Some("minecraft:white_wool")),
-            Self::Chicken => ("minecraft:chicken", Some("minecraft:feather")),
-            Self::Zombie | Self::Husk => ("minecraft:rotten_flesh", None),
-            Self::Spider => ("minecraft:string", None),
-            Self::CaveSpider => ("minecraft:string", Some("minecraft:spider_eye")),
-            Self::WitherSkeleton => ("minecraft:bone", Some("minecraft:coal")),
-            Self::Rabbit => ("minecraft:rabbit", Some("minecraft:rabbit_hide")),
-            Self::Creeper => ("minecraft:gunpowder", None),
-            Self::Skeleton | Self::Stray | Self::Bogged | Self::Parched => {
-                ("minecraft:bone", Some("minecraft:arrow"))
-            }
-            Self::ZombifiedPiglin => ("minecraft:rotten_flesh", Some("minecraft:gold_nugget")),
-            Self::Enderman => ("minecraft:ender_pearl", None),
-            Self::SulfurCube => ("minecraft:air", None),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -438,6 +161,8 @@ pub struct Mob {
     pub sheared: bool,
     #[serde(default, skip_serializing_if = "zero_fire")]
     pub grazing: u8,
+    #[serde(default, skip_serializing_if = "Extra::is_plain")]
+    pub extra: Extra,
 }
 fn zero_fire(ticks: &u8) -> bool {
     *ticks == 0
@@ -448,15 +173,24 @@ impl Mob {
         self.age < 0
     }
     pub fn scale(&self) -> f64 {
-        if self.is_baby() { 0.5 } else { 1.0 }
+        let young = if self.is_baby() {
+            self.kind.young_scale()
+        } else {
+            1.0
+        };
+        young
+            * match self.kind {
+                MobKind::Phantom => 1.0 + 0.15 * f64::from(self.extra.size),
+                kind if kind.sized() => f64::from(self.extra.size.max(1)),
+                _ => 1.0,
+            }
     }
     pub fn dimensions(&self) -> [f64; 2] {
         self.kind.dimensions().map(|value| value * self.scale())
     }
     pub fn can_feed(&self) -> bool {
         self.alive()
-            && !self.kind.hostile()
-            && (self.kind != MobKind::SulfurCube || self.is_baby())
+            && (self.kind.breeds() || self.kind.grows() && self.is_baby())
             && (self.age < 0 || (self.age == 0 && self.love_ticks == 0))
     }
     pub fn alive(&self) -> bool {
@@ -498,6 +232,7 @@ impl Mob {
             coat: 0,
             sheared: false,
             grazing: 0,
+            extra: Extra::default(),
         }
     }
 }
@@ -539,6 +274,8 @@ pub struct Death {
     pub looting: u8,
     pub sheared: bool,
     pub coat: u8,
+    /// Of slimes and magma cubes.
+    pub size: u8,
 }
 
 /// What the next hit is made with, beyond its damage.
@@ -575,6 +312,9 @@ pub trait WorldQuery {
     }
 
     fn water_at(&self, _x: i32, _y: i32, _z: i32) -> bool {
+        false
+    }
+    fn lava_at(&self, _x: i32, _y: i32, _z: i32) -> bool {
         false
     }
     /// The part of the height of a fall that counts on this block, what the
@@ -649,10 +389,35 @@ pub struct MobEdit {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum EntityChange {
     AnimalAction {
         id: i32,
         action: AnimalAction,
+    },
+    /// Something that the client draws has changed.
+    Look {
+        id: i32,
+    },
+    /// An event that the client knows by its number.
+    Status {
+        id: i32,
+        status: u8,
+    },
+    Laid {
+        id: i32,
+    },
+    /// A guardian looks hard at somebody, or no longer.
+    Beam {
+        id: i32,
+        target: i32,
+    },
+    Shoot {
+        shooter: i32,
+        shot: Shot,
+        origin: [f64; 3],
+        target: i32,
+        aim: [f64; 3],
     },
     Graze {
         id: i32,
@@ -799,8 +564,16 @@ pub struct EntityWorld {
     teleports: BTreeMap<i32, Option<[f64; 3]>>,
     weapon: Weapon,
     rewards: Vec<([f64; 3], u32)>,
+    people: Vec<Person>,
+    wanted: Vec<Wanted>,
+    gifts: Vec<Gift>,
+    busy: BTreeMap<i32, [f64; 3]>,
 }
 impl EntityWorld {
+    /// Those that stand still and look at somebody, as traders do.
+    pub fn set_busy(&mut self, busy: BTreeMap<i32, [f64; 3]>) {
+        self.busy = busy;
+    }
     /// Describes the hit that comes next.
     pub fn set_weapon(&mut self, weapon: Weapon) {
         self.weapon = weapon;
@@ -808,6 +581,9 @@ impl EntityWorld {
     /// Experience for deaths and births since the last call.
     pub fn take_rewards(&mut self) -> Vec<([f64; 3], u32)> {
         std::mem::take(&mut self.rewards)
+    }
+    pub fn extra_mut(&mut self, id: i32) -> Option<&mut Extra> {
+        Some(&mut self.entities.get_mut(&id)?.extra)
     }
     pub fn has_rewards(&self) -> bool {
         !self.rewards.is_empty()
@@ -858,6 +634,10 @@ impl EntityWorld {
             teleports: BTreeMap::new(),
             weapon: Weapon::default(),
             rewards: Vec::new(),
+            people: Vec::new(),
+            wanted: Vec::new(),
+            gifts: Vec::new(),
+            busy: BTreeMap::new(),
         })
     }
     pub fn spawn(
@@ -895,6 +675,7 @@ impl EntityWorld {
         let yaw = (random(&mut self.random_state) % 360) as f32 - 180.0;
         let mut mob = Mob::blank(id, uuid, kind, position, yaw);
         mob.choose_coat(habitat, &mut self.random_state);
+        mob.dress(&mut self.random_state);
         mob.velocity[1] = -0.0784;
         self.insert(mob.clone());
         Ok(EntityChange::Spawned(mob))
@@ -970,6 +751,16 @@ impl EntityWorld {
         let mut despawned = Vec::new();
         let mut falls = Vec::new();
         let mut periodic = Vec::new();
+        let mut strikes: Vec<(i32, i32, f32)> = Vec::new();
+        let mut wanted = std::mem::take(&mut self.wanted);
+        let mut gifts = std::mem::take(&mut self.gifts);
+        let census = Census::take(self.entities.values().filter(|mob| mob.alive()));
+        let watchers: Vec<bool> = {
+            static WATCHERS: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
+            WATCHERS
+                .get_or_init(|| MobKind::ALL.map(MobKind::watches).to_vec())
+                .clone()
+        };
         let mut moved_buckets = Vec::new();
         let mut path_budget = ROUTES_PER_TICK;
         let mut teleports: Vec<(i32, Option<[f64; 3]>)> =
@@ -1057,7 +848,12 @@ impl EntityWorld {
                 despawned.push(mob.id);
                 continue;
             }
-            if !dying && !mob.ignited && mob.kind.hostile() {
+            let keeps = mob.kind.stays()
+                || mob.extra.persistent
+                || mob.extra.tame
+                || mob.extra.name.is_some()
+                || mob.from_bucket;
+            if !dying && !mob.ignited && !keeps {
                 let nearest = players
                     .iter()
                     .filter(|player| valid_position(player.position))
@@ -1074,7 +870,8 @@ impl EntityWorld {
             }
             let was_baby = mob.is_baby();
             if mob.age < 0 {
-                mob.age += 1;
+                // Small zombies stay small.
+                mob.age += i32::from(mob.kind.grows());
             } else if mob.age > 0 {
                 mob.age -= 1;
             }
@@ -1101,6 +898,21 @@ impl EntityWorld {
             let changes_before = changes.len();
             let brain = self.brains.entry(mob.id).or_default();
             mob.attack_cooldown = mob.attack_cooldown.saturating_sub(1);
+            if !dying {
+                wild::live(
+                    mob,
+                    brain,
+                    world,
+                    &mut self.random_state,
+                    &mut wild::Living {
+                        periodic: &mut periodic,
+                        wanted: &mut wanted,
+                        gifts: &mut gifts,
+                        gone: &mut despawned,
+                        changes: &mut changes,
+                    },
+                );
+            }
             let width = mob.dimensions()[0];
             let eye = [
                 mob.position[0],
@@ -1138,7 +950,56 @@ impl EntityWorld {
                 brain.anger_target = None;
             }
             let previous_target = brain.target;
-            let target = if mob.kind.hostile() && !dying {
+            let watches = watchers[mob.kind as usize];
+            let looks = self.tick.wrapping_add(mob.id as u64).is_multiple_of(10);
+            if brain.grudge_until <= self.tick {
+                brain.grudge = None;
+            }
+            let tame = mob.extra.tame;
+            let quiet = dying || mob.extra.still || mob.extra.sitting;
+            // Another mob to fight: whoever struck first, then prey in sight.
+            let mut rival = None;
+            if !quiet && !mob.is_baby() && (watches || brain.grudge.is_some()) {
+                let kept = brain
+                    .grudge
+                    .or(previous_target)
+                    .and_then(|id| census.get(id))
+                    .filter(|body| {
+                        body.id != mob.id
+                            && distance_squared(mob.position, body.position) <= 32.0 * 32.0
+                            && (body.owner.is_none() || body.owner != mob.extra.owner)
+                    });
+                rival = kept.copied();
+                if rival.is_none() && looks && watches && !tame {
+                    rival = census
+                        .nearest(mob.position, mob.kind.follow_range(), |body| {
+                            body.id != mob.id
+                                && mob.kind.hunts(body.kind, body.small)
+                                && physics::line_clear(
+                                    eye,
+                                    [
+                                        body.position[0],
+                                        body.position[1] + body.eye,
+                                        body.position[2],
+                                    ],
+                                    world,
+                                )
+                        })
+                        .copied();
+                }
+            }
+            if !dying
+                && looks
+                && watches
+                && let Some(threat) =
+                    census.nearest(mob.position, 8.0, |body| mob.kind.fears(body.kind))
+            {
+                brain.flee_from = threat.position;
+                brain.panic_until = self.tick + 20;
+                mob.wander_ticks = 0;
+            }
+            let fights = mob.kind.temper() != Temper::Timid;
+            let target = if fights && !quiet && !tame {
                 let range = mob.kind.follow_range();
                 let locked = if mob.kind.neutral() {
                     brain.anger_target
@@ -1174,8 +1035,23 @@ impl EntityWorld {
             } else {
                 None
             };
-            brain.target = target.map(|player| player.id);
+            let target = target
+                .map(Foe::player)
+                .into_iter()
+                .chain(rival.as_ref().map(Foe::body))
+                .min_by(|a, b| {
+                    distance_squared(mob.position, a.target.position)
+                        .total_cmp(&distance_squared(mob.position, b.target.position))
+                });
+            brain.target = target.map(|foe| foe.target.id);
             if previous_target != brain.target {
+                if brain.beam > 0 {
+                    brain.beam = 0;
+                    changes.push(EntityChange::Beam {
+                        id: mob.id,
+                        target: 0,
+                    });
+                }
                 brain.see_time = 0;
                 brain.teleport_time = 0;
                 brain.path.clear();
@@ -1197,7 +1073,7 @@ impl EntityWorld {
                     active: aggressive,
                 });
             }
-            let tempter = if mob.kind.hostile() || dying {
+            let tempter = if quiet || target.is_some() {
                 None
             } else {
                 food.iter()
@@ -1250,7 +1126,37 @@ impl EntityWorld {
             let mut goal: Option<([f64; 3], f64, f64)> = None;
             let mut look: Option<([f64; 3], f32, f32)> = None;
             let mut swelling = mob.ignited;
-            if dying || mob.ignited || mob.grazing > 0 {
+            let owner = mob
+                .extra
+                .owner
+                .filter(|_| tame && !quiet)
+                .and_then(|owner| self.people.iter().find(|person| person.uuid == owner))
+                .filter(|person| distance_squared(mob.position, person.position) > 100.0);
+            if let Some(owner) = owner
+                && looks
+                && distance_squared(mob.position, owner.position) > 144.0
+                && let Some(spot) = beside(
+                    owner.position,
+                    mob,
+                    world,
+                    &mut self.random_state,
+                    &mut self.physics,
+                )
+            {
+                mob.position = spot;
+                mob.velocity = [0.0; 3];
+                mob.fall_distance = 0.0;
+                brain.path.clear();
+                brain.goal = None;
+                brain.hover = None;
+            }
+            let mut in_water = world.water_at(
+                mob.position[0].floor() as i32,
+                (mob.position[1] + mob.dimensions()[1] * 0.4).floor() as i32,
+                mob.position[2].floor() as i32,
+            );
+            let afloat = mob.afloat(in_water);
+            if quiet || mob.ignited || mob.grazing > 0 {
             } else if panic {
                 if mob.wander_ticks == 0 || distance_xz(mob.position, mob.wander_target) < 1.0 {
                     let dx = mob.position[0] - brain.flee_from[0];
@@ -1270,16 +1176,70 @@ impl EntityWorld {
                     mob.kind.panic_modifier(),
                     0.0,
                 ));
-            } else if let Some(player) = target {
+            } else if let Some(foe) = target {
+                let player = &foe.target;
                 let distance = distance_squared(mob.position, player.position);
-                let sees = physics::line_clear(eye, player_eye(player), world);
+                let sees = physics::line_clear(eye, foe.eye, world);
                 brain.see_time = if sees {
                     brain.see_time.max(0).saturating_add(1).min(200)
                 } else {
                     brain.see_time.min(0).saturating_sub(1).max(-200)
                 };
-                look = Some((player_eye(player), 30.0, 30.0));
+                look = Some((foe.eye, 30.0, 30.0));
                 match mob.kind {
+                    _ if mob.armed().is_some_and(|(_, reach, _)| {
+                        let close = f64::from(mob.bite()) > 0.0 && distance < 9.0;
+                        !close && sees && distance <= reach * reach
+                    }) =>
+                    {
+                        let (shot, reach, pause) = mob.armed().expect("checked above");
+                        if distance > reach * reach * 0.6 {
+                            goal = Some((player.position, 1.0, 0.0));
+                        }
+                        if shot == Shot::Beam {
+                            if mob.attack_cooldown == 0 {
+                                if brain.beam == 0 {
+                                    changes.push(EntityChange::Beam {
+                                        id: mob.id,
+                                        target: player.id,
+                                    });
+                                }
+                                brain.beam += 1;
+                                goal = None;
+                            }
+                            if brain.beam >= pause {
+                                brain.beam = 0;
+                                mob.attack_cooldown = 60;
+                                changes.push(EntityChange::Beam {
+                                    id: mob.id,
+                                    target: 0,
+                                });
+                                changes.push(EntityChange::Shoot {
+                                    shooter: mob.id,
+                                    shot,
+                                    origin: eye,
+                                    target: player.id,
+                                    aim: foe.eye,
+                                });
+                            }
+                        } else if mob.attack_cooldown == 0 && brain.see_time >= 5 {
+                            // Blazes fire three times in a row, then rest.
+                            brain.volley = (brain.volley + 1) % 3;
+                            mob.attack_cooldown = if mob.kind == MobKind::Blaze && brain.volley != 0
+                            {
+                                6
+                            } else {
+                                pause
+                            };
+                            changes.push(EntityChange::Shoot {
+                                shooter: mob.id,
+                                shot,
+                                origin: eye,
+                                target: player.id,
+                                aim: foe.eye,
+                            });
+                        }
+                    }
                     MobKind::Creeper => {
                         let active = mob.fuse > 0 || distance < 9.0;
                         swelling = active && distance <= 49.0 && sees;
@@ -1353,7 +1313,7 @@ impl EntityWorld {
                         }
                     }
                     _ => {
-                        goal = Some((player.position, 1.0, 1.0));
+                        goal = Some((player.position, mob.kind.charge_modifier(), 1.0));
                         if mob.kind == MobKind::Enderman {
                             if distance > 256.0 {
                                 brain.teleport_time = brain.teleport_time.saturating_add(1);
@@ -1379,19 +1339,26 @@ impl EntityWorld {
                         }
                         if player.attackable
                             && mob.attack_cooldown == 0
-                            && distance <= reach_squared(mob.kind)
+                            && distance <= reach_squared(mob.kind, mob.scale())
                             && sees
+                            && mob.melee_damage() > 0.0
                         {
                             changes.push(EntityChange::Swing { id: mob.id });
-                            changes.push(EntityChange::AttackPlayer {
-                                attacker: mob.id,
-                                player: player.id,
-                                damage: mob.melee_damage(),
-                            });
+                            if foe.mob {
+                                strikes.push((mob.id, player.id, mob.melee_damage()));
+                            } else {
+                                changes.push(EntityChange::AttackPlayer {
+                                    attacker: mob.id,
+                                    player: player.id,
+                                    damage: mob.melee_damage(),
+                                });
+                            }
                             mob.attack_cooldown = 20;
                         }
                     }
                 }
+            } else if let Some(owner) = owner {
+                goal = Some((owner.position, 1.0, 2.0));
             } else if let Some(position) = animal_goal {
                 let stop = if mob.is_baby() { 3.0 } else { 1.5 };
                 goal = Some((position, if mob.is_baby() { 1.1 } else { 1.0 }, stop));
@@ -1399,6 +1366,13 @@ impl EntityWorld {
             } else if let Some(player) = tempter {
                 goal = Some((player.position, mob.kind.tempt_modifier(), 2.5));
                 look = Some((player_eye(player), 30.0, 40.0));
+            } else if afloat {
+                goal = mob
+                    .wander_afloat(brain, world, &mut self.random_state, self.tick)
+                    .map(|spot| (spot, 1.0, 0.0));
+            } else if let Some(face) = self.busy.get(&mob.id) {
+                mob.wander_ticks = 0;
+                look = Some((*face, 30.0, 40.0));
             } else if mob.wander_ticks > 0 {
                 mob.wander_ticks -= 1;
                 let arrived = distance_xz(mob.position, mob.wander_target) < 0.6;
@@ -1414,8 +1388,18 @@ impl EntityWorld {
                     ));
                 }
             } else if random(&mut self.random_state).is_multiple_of(120) {
-                let dx = (random(&mut self.random_state) % 21) as i32 - 10;
-                let dz = (random(&mut self.random_state) % 21) as i32 - 10;
+                let mut dx = (random(&mut self.random_state) % 21) as i32 - 10;
+                let mut dz = (random(&mut self.random_state) % 21) as i32 - 10;
+                // Villagers go back to their workplace again and again.
+                if let Some(site) = mob.extra.trade.as_ref().and_then(|trade| trade.site)
+                    && !random(&mut self.random_state).is_multiple_of(3)
+                {
+                    let way = |axis: usize, step: i32| {
+                        let far = site[axis] - mob.position[axis].floor() as i32;
+                        far.clamp(-12, 12) + step.rem_euclid(3) - 1
+                    };
+                    (dx, dz) = (way(0, dx), way(2, dz));
+                }
                 let x = mob.position[0].floor() as i32 + dx;
                 let z = mob.position[2].floor() as i32 + dz;
                 if let Some(spot) = navigation::standing(
@@ -1502,7 +1486,25 @@ impl EntityWorld {
             }
             let mut waypoint = None;
             let mut modifier = 0.0;
-            if let Some((point, speed, stop)) = goal
+            if afloat {
+                // Straight through the air or the water, without a path.
+                let hover = f64::from(u8::from(target.is_some() && mob.armed().is_some())) * 2.0;
+                let course = wild::Course {
+                    goal: goal
+                        .filter(|(point, _, stop)| {
+                            *stop == 0.0 || distance_squared(mob.position, *point) >= stop * stop
+                        })
+                        .map(|([x, y, z], _, _)| [x, y + hover, z]),
+                    speed: mob.kind.glide()
+                        * goal.map_or(1.0, |(_, speed, _)| speed.min(2.0))
+                        * if target.is_some() { 1.8 } else { 1.0 },
+                };
+                if !dying {
+                    mob.steer(&course);
+                }
+                brain.path.clear();
+                brain.goal = None;
+            } else if let Some((point, speed, stop)) = goal
                 && (stop == 0.0 || distance_squared(mob.position, point) >= stop * stop)
             {
                 let goal_cell = [
@@ -1596,11 +1598,19 @@ impl EntityWorld {
             } else if turn.abs() > 50.0 {
                 mob.yaw = approach(mob.yaw, mob.head_yaw, 10.0);
             }
-            let in_water = world.water_at(
+            let in_lava = world.lava_at(
                 mob.position[0].floor() as i32,
-                (mob.position[1] + mob.dimensions()[1] * 0.4).floor() as i32,
+                (mob.position[1] + 0.1).floor() as i32,
                 mob.position[2].floor() as i32,
             );
+            // Fire and slow going, but striders walk on it.
+            if in_lava {
+                in_water = true;
+                mob.fall_distance = 0.0;
+                if !dying && !mob.fire_immune() && self.tick.is_multiple_of(10) {
+                    periodic.push((mob.id, DamageCause::Lava));
+                }
+            }
             let mut jump_power = 0.42;
             if mob.kind == MobKind::Rabbit && !dying && !in_water && mob.on_ground && forward > 0.0
             {
@@ -1618,10 +1628,20 @@ impl EntityWorld {
                     forward = 0.0;
                 }
             }
-            if mob.kind == MobKind::SulfurCube && !dying && !in_water && mob.on_ground {
+            if matches!(
+                mob.kind,
+                MobKind::SulfurCube | MobKind::Slime | MobKind::MagmaCube
+            ) && !dying
+                && !in_water
+                && mob.on_ground
+            {
                 jump = mob.attack_cooldown == 0;
                 if jump {
-                    mob.attack_cooldown = (10 + random(&mut self.random_state) % 20) as u16;
+                    let rest = 10 + random(&mut self.random_state) % 20;
+                    mob.attack_cooldown = if target.is_some() { rest / 3 } else { rest } as u16;
+                    if mob.kind == MobKind::MagmaCube {
+                        jump_power += 0.1 * f64::from(mob.extra.size);
+                    }
                     changes.push(EntityChange::Sound {
                         id: mob.id,
                         sound: MobSound::Jump,
@@ -1637,7 +1657,21 @@ impl EntityWorld {
             if in_water && mob.kind == MobKind::Enderman && !dying {
                 teleports.push((mob.id, None));
             }
-            if in_water {
+            if mob.kind.motion() == Motion::Swim && !in_water && mob.on_ground && !dying {
+                // Out of the water, it flops about.
+                if random(&mut self.random_state).is_multiple_of(10) {
+                    let angle = (random(&mut self.random_state) % 360) as f64;
+                    let (sin, cos) = angle.to_radians().sin_cos();
+                    mob.velocity = [sin * 0.1, 0.4, cos * 0.1];
+                }
+                forward = 0.0;
+                jump = false;
+            }
+            if mob.kind.motion() == Motion::Still || mob.extra.still {
+                forward = 0.0;
+                jump = false;
+            }
+            if in_water && !afloat {
                 if !dying && !random(&mut self.random_state).is_multiple_of(5) {
                     mob.velocity[1] += 0.04;
                 }
@@ -1680,7 +1714,16 @@ impl EntityWorld {
                             mob.velocity[axis] = 0.0;
                         }
                     }
-                    if in_water {
+                    if afloat {
+                        mob.fall_distance = 0.0;
+                        if dying {
+                            mob.velocity[1] = (mob.velocity[1] - 0.04) * 0.9;
+                        } else if hit[0] || hit[2] {
+                            // Over or around the obstacle.
+                            brain.hover = None;
+                            mob.velocity[1] += 0.1;
+                        }
+                    } else if in_water {
                         mob.velocity[0] *= 0.8;
                         mob.velocity[2] *= 0.8;
                         mob.velocity[1] = mob.velocity[1] * 0.8 - 0.02;
@@ -1711,7 +1754,7 @@ impl EntityWorld {
                         mob.fall_distance = 0.0;
                     }
                     if mob.on_ground {
-                        if mob.fall_distance > 0.5 && mob.kind != MobKind::Chicken && !in_water {
+                        if mob.fall_distance > 0.5 && !mob.kind.falls_softly() && !in_water {
                             let [x, y, z] = mob.position;
                             let cell = [x, y - 0.2, z].map(|axis| axis.floor() as i32);
                             let [width, tall] = mob.dimensions();
@@ -1724,7 +1767,7 @@ impl EntityWorld {
                             let landing = world.landing(cell[0], cell[1], cell[2]);
                             let [height, extra, harm] = landing.unwrap_or([1.0, 0.0, 1.0]);
                             let height = f64::from(mob.fall_distance) * height + extra + 1e-6;
-                            let amount = ((height - 3.0) * harm).floor() as f32;
+                            let amount = ((height - mob.kind.safe_fall()) * harm).floor() as f32;
                             if amount > 0.0 {
                                 falls.push((mob.id, amount));
                             }
@@ -1734,7 +1777,10 @@ impl EntityWorld {
                         mob.fall_distance =
                             (mob.fall_distance - movement.displacement[1] as f32).min(4096.0);
                     }
-                    if mob.kind == MobKind::SulfurCube {
+                    if matches!(
+                        mob.kind,
+                        MobKind::SulfurCube | MobKind::Slime | MobKind::MagmaCube
+                    ) {
                         if !dying && !grounded && mob.on_ground {
                             changes.push(EntityChange::Sound {
                                 id: mob.id,
@@ -1859,8 +1905,19 @@ impl EntityWorld {
                 changes.extend(delta);
             }
         }
+        for (attacker, victim, damage) in strikes {
+            let Some((from, kind)) = self.get(attacker).map(|mob| (mob.position, mob.kind)) else {
+                continue;
+            };
+            self.weapon = Weapon::default();
+            if let Ok(delta) = self.struck(victim, damage, from, attacker, kind) {
+                changes.extend(delta);
+            }
+        }
         for (id, cause) in periodic {
             let amount = match cause {
+                DamageCause::Lava => 4.0,
+                DamageCause::Drown => 2.0,
                 DamageCause::Magic => self
                     .get(id)
                     .map_or(0.0, |mob| (mob.health - 1.0).clamp(0.0, 1.0)),
@@ -1884,6 +1941,9 @@ impl EntityWorld {
             }
         }
         for id in finished {
+            if let Some(mob) = self.entities.get(&id).cloned() {
+                self.aftermath(&mob);
+            }
             if let Ok(change) = self.remove_with_reason(id, RemovalReason::Killed) {
                 changes.push(change);
             }
@@ -1906,7 +1966,41 @@ impl EntityWorld {
                 });
             }
         }
+        wanted.append(&mut self.wanted);
+        self.wanted = wanted;
+        gifts.append(&mut self.gifts);
+        self.gifts = gifts;
         changes
+    }
+
+    /// A hit of one mob on another, which the other will not forget.
+    pub fn struck(
+        &mut self,
+        victim: i32,
+        damage: f32,
+        from: [f64; 3],
+        attacker: i32,
+        kind: MobKind,
+    ) -> Result<Vec<EntityChange>, EntityError> {
+        let before = self.get(victim).cloned();
+        let changes = self.attacked(victim, damage, from, DamageCause::Mob)?;
+        let until = self.tick + 200;
+        let Some(mob) = self.entities.get(&victim) else {
+            return Ok(changes);
+        };
+        if changes.is_empty() || attacker <= 0 {
+            return Ok(changes);
+        }
+        if !mob.alive() {
+            if let Some(before) = before.filter(Mob::alive) {
+                self.infected(&before, kind);
+            }
+        } else if mob.kind.temper() != Temper::Timid && mob.kind != kind {
+            let brain = self.brains.entry(victim).or_default();
+            brain.grudge = Some(attacker);
+            brain.grudge_until = until;
+        }
+        Ok(changes)
     }
     pub fn damage(&mut self, id: i32, amount: f32) -> Result<Vec<EntityChange>, EntityError> {
         self.hurt(id, amount, DamageCause::Generic)
@@ -1923,7 +2017,9 @@ impl EntityWorld {
         }
         let weapon = std::mem::take(&mut self.weapon);
         let mob = self.entities.get_mut(&id).ok_or(EntityError::Missing)?;
-        if !mob.alive() || (cause == DamageCause::Fire && mob.fire_immune()) {
+        if !mob.alive()
+            || (matches!(cause, DamageCause::Fire | DamageCause::Lava) && mob.fire_immune())
+        {
             return Ok((Vec::new(), false));
         }
         let amount = amount * (1.0 - 0.2 * mob.effect_level(10)).max(0.0);
@@ -1945,7 +2041,10 @@ impl EntityWorld {
             }
         }
         let amount = if cause.meets_armor() {
-            mob.kind.absorb(amount)
+            // A shulker in its shell is nearly safe.
+            let shell = mob.kind == MobKind::Shulker && !mob.aggressive;
+            let extra = if shell { 0.2 } else { 1.0 };
+            mob.kind.absorb(amount) * extra
         } else {
             amount
         };
@@ -1976,6 +2075,7 @@ impl EntityWorld {
                 looting: weapon.looting,
                 sheared: mob.sheared,
                 coat: mob.coat,
+                size: mob.extra.size,
             };
             self.pending_loot.insert(
                 mob.uuid,
@@ -1989,12 +2089,11 @@ impl EntityWorld {
                 },
             );
             if death.by_player {
-                let amount = match mob.kind {
-                    MobKind::SulfurCube => 1 + random(&mut self.random_state) % 2,
-                    kind if kind.hostile() => 5,
-                    _ => 1 + random(&mut self.random_state) % 3,
-                };
-                self.rewards.push((mob.position, amount as u32));
+                let luck = random(&mut self.random_state);
+                let amount = mob.kind.bounty(mob.extra.size.max(1), luck);
+                if amount > 0 {
+                    self.rewards.push((mob.position, amount as u32));
+                }
             }
         }
         mob.health = (mob.health - applied).max(0.0);
@@ -2144,7 +2243,7 @@ impl EntityWorld {
         {
             return Ok(None);
         }
-        if a.kind.hostile()
+        if !a.kind.breeds()
             || a.kind != b.kind
             || a.age != 0
             || b.age != 0
@@ -2176,6 +2275,21 @@ impl EntityWorld {
                 b.coat
             };
         }
+        child.extra.variant = if random(&mut self.random_state).is_multiple_of(2) {
+            a.extra.variant
+        } else {
+            b.extra.variant
+        };
+        child.extra.mark = b.extra.mark;
+        if a.extra.tame && !a.kind.horselike() {
+            child.extra.tame = true;
+            child.extra.owner = a.extra.owner;
+        }
+        if let (Some(first), Some(second)) = (a.extra.vigor, b.extra.vigor) {
+            let luck = 15 + (random(&mut self.random_state) % 16) as u16;
+            child.extra.vigor = Some((first + second + luck) / 3);
+        }
+        child.health = child.maximum_health();
         child.on_ground = a.on_ground;
         child.age = -24000;
         for parent in [first, second] {
@@ -2230,11 +2344,12 @@ impl EntityWorld {
         if let DamageCause::Player(player) = cause
             && let Some(mob) = self.entities.get(&id)
             && mob.kind.neutral()
+            && !mob.extra.tame
         {
             let kind = mob.kind;
             let origin = mob.position;
             let mut angered = vec![id];
-            if kind == MobKind::ZombifiedPiglin {
+            if kind.calls_kin() {
                 angered.extend(self.entities.values().filter_map(|other| {
                     (other.id != id
                         && other.kind == kind
@@ -2257,7 +2372,8 @@ impl EntityWorld {
         if let Some(mob) = self.entities.get_mut(&id)
             && fresh
         {
-            if !mob.kind.hostile() {
+            mob.extra.sitting = false;
+            if mob.kind.temper() == Temper::Timid || mob.is_baby() && !mob.kind.hostile() {
                 let brain = self.brains.entry(id).or_default();
                 brain.panic_until = self.tick + 100;
                 mob.wander_ticks = 0;
@@ -2273,10 +2389,11 @@ impl EntityWorld {
             } else {
                 DIRECTIONS[(random(&mut self.random_state) % 8) as usize]
             };
-            mob.velocity[0] = mob.velocity[0] * 0.5 + away_x * 0.4;
-            mob.velocity[2] = mob.velocity[2] * 0.5 + away_z * 0.4;
-            if mob.on_ground {
-                mob.velocity[1] = (mob.velocity[1] * 0.5 + 0.4).min(0.4);
+            let push = 0.4 * (1.0 - mob.kind.grip());
+            mob.velocity[0] = mob.velocity[0] * 0.5 + away_x * push;
+            mob.velocity[2] = mob.velocity[2] * 0.5 + away_z * push;
+            if mob.on_ground && push > 0.0 {
+                mob.velocity[1] = (mob.velocity[1] * 0.5 + push).min(0.4);
             }
         }
         if weapon.push > 0.0
@@ -2513,7 +2630,7 @@ impl EntityWorld {
             // Dying has consequences that only damage has.
             Some(health) if health <= 0.0 => deadly = Some(f32::MAX),
             Some(health) => {
-                mob.health = health.min(mob.kind.maximum_health());
+                mob.health = health.min(mob.maximum_health());
                 changes.push(EntityChange::Health {
                     id,
                     health: mob.health,
@@ -2627,11 +2744,12 @@ impl EntityWorld {
                                     drop.meat > 1 || drop.leather > 1
                                 }
                                 MobKind::Enderman => drop.meat > 1 || drop.leather != 0,
-                                MobKind::SulfurCube => true,
                                 MobKind::Zombie
                                 | MobKind::Husk
                                 | MobKind::Spider
                                 | MobKind::Creeper => drop.meat > 2 || drop.leather != 0,
+                                // The others never left counted items.
+                                _ => true,
                             })
             })
         {
@@ -2657,7 +2775,8 @@ impl EntityWorld {
                 || mob.health < 0.0
                 || (mob.health == 0.0) != (mob.death_ticks > 0)
                 || mob.death_ticks >= 20
-                || mob.health > mob.kind.maximum_health()
+                || mob.health > mob.maximum_health()
+                || !mob.valid_extra()
                 || !mob.head_yaw.is_finite()
                 || !mob.last_damage.is_finite()
                 || mob.last_damage < 0.0
@@ -2675,7 +2794,7 @@ impl EntityWorld {
                     .iter()
                     .all(|v| v.is_finite() && v.abs() <= BORDER)
                 || mob.wander_ticks > 120
-                || mob.attack_cooldown > mob.kind.bow_cooldown(false)
+                || mob.attack_cooldown > 200
                 || mob.fire_ticks > 160
                 || (mob.fire_immune() && mob.fire_ticks != 0)
                 || !mob.valid_effects()
@@ -2684,8 +2803,11 @@ impl EntityWorld {
                 || !(0..=24000).contains(&mob.forced_age)
                 || mob.love_ticks > 600
                 || (mob.age != 0 && mob.love_ticks != 0)
-                || (mob.kind.hostile()
-                    && (mob.age != 0 || mob.forced_age != 0 || mob.love_ticks != 0))
+                || (!mob.kind.grows()
+                    && (mob.age > 0
+                        || mob.age < 0 && !mob.kind.has_small_form()
+                        || mob.forced_age != 0
+                        || mob.love_ticks != 0))
             {
                 return Err(EntityError::Invalid("invalid entity snapshot state"));
             }
@@ -2719,6 +2841,9 @@ impl EntityWorld {
                 || brain.teleport_time > 30
                 || brain.anger_target.is_some_and(|player| player <= 0)
                 || brain.anger_until.saturating_sub(world.tick) > 800
+                || brain.grudge_until.saturating_sub(world.tick) > 800
+                || brain.hover_until.saturating_sub(world.tick) > 400
+                || brain.hover.is_some_and(|spot| !point_valid(spot))
                 || !brain.look_yaw.is_finite()
                 || !brain.walked.is_finite()
                 || [
@@ -2969,8 +3094,33 @@ impl EntityWorld {
     }
 }
 
-fn reach_squared(kind: MobKind) -> f64 {
-    let reach = kind.dimensions()[0] * 2.0;
+/// A free place next to an owner who went ahead.
+fn beside(
+    owner: [f64; 3],
+    mob: &Mob,
+    world: &impl WorldQuery,
+    rng: &mut u64,
+    scratch: &mut physics::Scratch,
+) -> Option<[f64; 3]> {
+    for _ in 0..10 {
+        let dx = (random(rng) % 7) as i32 - 3;
+        let dz = (random(rng) % 7) as i32 - 3;
+        if dx.abs() < 2 && dz.abs() < 2 {
+            continue;
+        }
+        let (x, z) = (owner[0].floor() as i32 + dx, owner[2].floor() as i32 + dz);
+        if let Some(spot) =
+            navigation::standing(world, mob.kind, mob.scale(), x, z, owner[1], scratch)
+            && !world.water_at(x, spot[1].floor() as i32, z)
+        {
+            return Some(spot);
+        }
+    }
+    None
+}
+
+fn reach_squared(kind: MobKind, scale: f64) -> f64 {
+    let reach = kind.dimensions()[0] * scale * 2.0;
     (reach * reach + 0.6).max(3.24)
 }
 

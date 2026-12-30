@@ -100,6 +100,8 @@ pub struct GameData {
     block_tags: NamedTags,
     biome_tags: NamedTags,
     dialogs: BTreeMap<String, i32>,
+    /// The numbers of the looks that some mobs have.
+    looks: BTreeMap<String, BTreeMap<String, i32>>,
     item_tags: NamedTags,
     container_types: [Option<i32>; 12],
     songs: BTreeMap<String, Song>,
@@ -201,6 +203,10 @@ impl GameData {
     }
     pub(crate) fn dialog(&self, name: &str) -> Option<i32> {
         self.dialogs.get(name).copied()
+    }
+    pub(crate) fn look(&self, registry: &str, name: &str) -> Option<i32> {
+        let entries = self.looks.get(registry)?;
+        entries.get(&format!("minecraft:{name}")).copied()
     }
     pub fn entity_type(&self, name: &str) -> Option<i32> {
         self.entity_types.get(name).copied()
@@ -464,6 +470,12 @@ impl GameData {
             block_tags,
             biome_tags,
             dialogs,
+            looks: registry_data
+                .registries
+                .iter()
+                .filter(|registry| registry.name.ends_with("_variant"))
+                .map(|registry| (registry.name.clone(), synced(&registry.name)))
+                .collect(),
             item_tags,
             block_entity_states,
             songs,

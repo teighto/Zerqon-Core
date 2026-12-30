@@ -15,6 +15,8 @@ pub enum Workstation {
     Grindstone,
     Loom,
     Beacon,
+    /// A villager, not a block.
+    Merchant,
 }
 
 impl Workstation {
@@ -35,12 +37,13 @@ impl Workstation {
             Self::Grindstone => "minecraft:grindstone",
             Self::Loom => "minecraft:loom",
             Self::Beacon => "minecraft:beacon",
+            Self::Merchant => "minecraft:merchant",
         }
     }
     pub fn inputs(self) -> usize {
         match self {
             Self::Beacon => 1,
-            Self::Grindstone | Self::Enchanting => 2,
+            Self::Grindstone | Self::Enchanting | Self::Merchant => 2,
             Self::Smithing | Self::Loom => 3,
         }
     }
@@ -270,6 +273,7 @@ impl WorkstationBook {
                     | "minecraft:gold_ingot"
                     | "minecraft:iron_ingot"
             ),
+            Workstation::Merchant => true,
             Workstation::Smithing => self.ingredients[slot].contains(&item.item()),
             Workstation::Grindstone => {
                 let book = c.item(item.item())?.key == "minecraft:enchanted_book";
@@ -359,7 +363,9 @@ impl WorkstationBook {
             }
         }
         let output = match kind {
-            Workstation::Enchanting | Workstation::Beacon => return Ok(None),
+            Workstation::Enchanting | Workstation::Beacon | Workstation::Merchant => {
+                return Ok(None);
+            }
             Workstation::Grindstone => return grind(c, slots),
             Workstation::Smithing => {
                 let [Some(template), Some(base), Some(addition)] = slots else {

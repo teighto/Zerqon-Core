@@ -100,6 +100,8 @@ struct Draft {
     stack: ItemStack,
     count: i64,
     state: BTreeMap<String, String>,
+    /// What traders ask more for a good enchantment.
+    cost: u32,
 }
 
 /// The items that a broken block leaves without looking at its hardness.
@@ -131,6 +133,45 @@ pub(crate) fn roll(name: &str, cause: &Cause<'_>, dice: &mut Dice) -> Result<Vec
     };
     roll.table(name, &[], 0)?;
     Ok(roll.drops)
+}
+
+/// An item for sale, changed as its trade says, and what it costs more for it.
+/// Nothing comes back if the trader cannot make it.
+pub(crate) fn adjusted(
+    items: &ItemCatalog,
+    stack: &ItemStack,
+    changes: &[&Value],
+    dice: &mut Dice,
+) -> Result<Option<(ItemStack, u32)>> {
+    let nothing = |_| None;
+    let cause = Cause {
+        items,
+        block: None,
+        beside: &nothing,
+        tool: &None,
+        explosion: None,
+        by_entity: false,
+        scene: Scene::default(),
+    };
+    let mut roll = Roll {
+        cause: &cause,
+        dice,
+        drops: Vec::new(),
+    };
+    let mut draft = Draft {
+        stack: stack.clone(),
+        count: i64::from(stack.count()),
+        state: BTreeMap::new(),
+        cost: 0,
+    };
+    for change in changes {
+        roll.modify(change, &mut draft)?;
+    }
+    if draft.count <= 0 {
+        return Ok(None);
+    }
+    let stack = draft.stack.with_count(draft.count.min(64) as u8)?;
+    Ok(Some((stack, draft.cost)))
 }
 
 /// Tables of the game, such as `chests/simple_dungeon`.
@@ -320,6 +361,7 @@ impl Roll<'_, '_> {
             stack: ItemStack::new(id, 1, ValidatedPatch::default())?,
             count: 1,
             state: BTreeMap::new(),
+            cost: 0,
         };
         for modifier in modifiers {
             if self.allows(modifier)? {
@@ -429,12 +471,17 @@ impl Roll<'_, '_> {
                 let seed = self.dice.next() as i32;
                 let options = members(&modifier["options"]);
                 draft.stack = items.enchant_randomly(&draft.stack, &options, seed)?;
+                if let Some((_, level)) = items.enchantments_on(&draft.stack).first() {
+                    let level = u32::from(*level);
+                    draft.cost = 2 + self.dice.below(5 + level * 10) + 3 * level;
+                }
             }
             "enchant_with_levels" => {
                 let levels = self.number(&modifier["levels"]).round().max(0.0) as u32;
                 let seed = self.dice.next() as i32;
                 let options = members(&modifier["options"]);
                 draft.stack = items.enchant_with_levels(&draft.stack, levels, &options, seed)?;
+                draft.cost = levels;
             }
             "set_enchantments" => {
                 let mut added = Vec::new();
@@ -443,10 +490,32 @@ impl Roll<'_, '_> {
                 }
                 draft.stack = items.with_enchantments(&draft.stack, added)?;
             }
-            "set_potion" => {
+            "set_random_dyes" => {
+                let count = self.number(&modifier["number_of_dyes"]).round().max(0.0);
+                let dyes: Vec<_> = (0..count as u32)
+                    .map(|_| self.dice.below(16) as u8)
+                    .collect();
+                draft.stack = items.dyed(&draft.stack, &dyes)?;
+            }
+            // There are no structures to lead to yet.
+            "exploration_map" if modifier["search_radius"].is_number() => {
+                draft.cost = 0;
+                if modifier.get("zoom").is_none() && draft.stack.count() == 1 {
+                    let key = &items.item(draft.stack.item())?.key;
+                    if key.ends_with("_map") && key != "minecraft:map" {
+                        draft.count = 0;
+                    }
+                }
+            }
+            "set_potion" | "set_random_potion" => {
+                let options = members(&modifier["options"]);
+                let wanted = match options.len() {
+                    0 => modifier["id"].as_str().unwrap_or(""),
+                    many => &options[self.dice.below(many as u32) as usize],
+                };
                 let potion = crate::player_data::POTION_NAMES
                     .iter()
-                    .position(|name| modifier["id"] == *name)
+                    .position(|name| wanted == *name)
                     .ok_or("Loot names an unknown potion")?;
                 let contents = PotionContents {
                     potion: Some(potion as u8),
@@ -526,6 +595,10 @@ impl Roll<'_, '_> {
                 let tries = self.number(&value["n"]).round() as i64;
                 (0..tries).filter(|_| self.dice.chance(chance)).count() as f64
             }
+            "add" => list(value.get("inputs"))
+                .iter()
+                .map(|part| self.number(part))
+                .sum(),
             _ => 0.0,
         }
     }
@@ -564,6 +637,9 @@ impl Roll<'_, '_> {
                             .iter()
                             .all(|(flag, on)| *on == (flag == "is_on_fire" && death.burning))
                     }),
+                    "minecraft:type_specific/cube_mob" => {
+                        within(&value["size"], f64::from(death.size.max(1)))
+                    }
                     "minecraft:type_specific/sheep" => value["sheared"] == death.sheared,
                     "minecraft:components" => value.as_object().is_some_and(|parts| {
                         parts.iter().all(|(part, value)| match part.as_str() {

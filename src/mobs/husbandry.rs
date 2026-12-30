@@ -1,6 +1,5 @@
 use super::*;
 use zerqon_entities::{AnimalAction, SpawnHabitat};
-use zerqon_protocol::codec::put_varint;
 
 pub(super) fn habitat(world: &World, data: &GameData, x: i32, z: i32) -> SpawnHabitat {
     let biome = world.biome_at(x, z);
@@ -19,20 +18,6 @@ pub(super) fn habitat(world: &World, data: &GameData, x: i32, z: i32) -> SpawnHa
         return SpawnHabitat::SoulSandValley;
     }
     SpawnHabitat::Temperate
-}
-
-pub(super) fn appearance(mob: &Mob) -> Option<Vec<u8>> {
-    let mut packet = vec![101];
-    put_varint(mob.id, &mut packet);
-    // Both species extend AgeableMob, whose baby flag occupies index 16.
-    match mob.kind {
-        MobKind::Sheep => {
-            packet.extend_from_slice(&[17, 0, mob.coat | (u8::from(mob.sheared) << 4), 255])
-        }
-        MobKind::Rabbit => packet.extend_from_slice(&[17, 1, mob.coat, 255]),
-        _ => return None,
-    }
-    Some(packet)
 }
 
 pub(super) fn sound(action: AnimalAction) -> &'static str {

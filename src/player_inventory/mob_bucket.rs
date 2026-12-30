@@ -93,7 +93,7 @@ impl InventoryHandle {
         expected: ItemStack,
         capture: Option<(f32, i32)>,
     ) -> Result<MobTrade, InventoryServiceError> {
-        self.trade_bucket(hand, expected, capture, false).await
+        self.trade_bucket(hand, expected, capture, None).await
     }
 
     pub(crate) async fn milk_cow(
@@ -101,7 +101,17 @@ impl InventoryHandle {
         hand: Hand,
         expected: ItemStack,
     ) -> Result<MobTrade, InventoryServiceError> {
-        self.trade_bucket(hand, expected, None, true).await
+        let milk = Some((EMPTY, "minecraft:milk_bucket"));
+        self.trade_bucket(hand, expected, None, milk).await
+    }
+
+    pub(crate) async fn milk_mooshroom(
+        &self,
+        hand: Hand,
+        expected: ItemStack,
+    ) -> Result<MobTrade, InventoryServiceError> {
+        let stew = Some(("minecraft:bowl", "minecraft:mushroom_stew"));
+        self.trade_bucket(hand, expected, None, stew).await
     }
 
     async fn trade_bucket(
@@ -109,14 +119,14 @@ impl InventoryHandle {
         hand: Hand,
         expected: ItemStack,
         capture: Option<(f32, i32)>,
-        milk: bool,
+        milk: Option<(&'static str, &'static str)>,
     ) -> Result<MobTrade, InventoryServiceError> {
         self.mob_trade(
             hand,
             expected,
             move |inventory, catalog, creative, index, held| {
-                let (required, produced, patch) = if milk {
-                    (EMPTY, "minecraft:milk_bucket", ValidatedPatch::default())
+                let (required, produced, patch) = if let Some((empty, full)) = milk {
+                    (empty, full, ValidatedPatch::default())
                 } else if let Some((health, age)) = capture {
                     let id = catalog
                         .component_id(DATA)
@@ -143,7 +153,7 @@ impl InventoryHandle {
                 if !creative && held.count() == 1 {
                     inventory.set_slot(catalog, index, Some(result))?;
                 } else if !creative
-                    || ((capture.is_some() || milk)
+                    || ((capture.is_some() || milk.is_some())
                         && !inventory.slots()[9..]
                             .iter()
                             .flatten()

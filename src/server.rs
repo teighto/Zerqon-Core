@@ -457,18 +457,9 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
     if running
         && !*state.shutdown.borrow()
         && let (Some(mobs), Some(tnt)) = (&state.mobs, &state.tnt)
+        && let Err(error) = state.mob_explosions(mobs, tnt).await
     {
-        match mobs.take_explosions() {
-            Ok(explosions) => {
-                for (position, creeper) in explosions {
-                    let blast = crate::tnt::Blast::CREEPER;
-                    if let Err(error) = tnt.explode(position, blast, &creeper).await {
-                        tracing::warn!(%error, "Creeper explosion failed");
-                    }
-                }
-            }
-            Err(error) => failures.push(format!("creeper explosions: {error}")),
-        }
+        failures.push(format!("mob explosions: {error}"));
     }
     if running
         && !*state.shutdown.borrow()
@@ -513,18 +504,10 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             {
                 failures.push(format!("{} mob tick: {error}", realm.world.dimension.key()));
             }
-            if let Some(tnt) = &realm.tnt {
-                match mobs.take_explosions() {
-                    Ok(explosions) => {
-                        for (position, creeper) in explosions {
-                            let blast = crate::tnt::Blast::CREEPER;
-                            if let Err(error) = tnt.explode(position, blast, &creeper).await {
-                                tracing::warn!(%error, "Creeper explosion failed");
-                            }
-                        }
-                    }
-                    Err(error) => failures.push(format!("creeper explosions: {error}")),
-                }
+            if let Some(tnt) = &realm.tnt
+                && let Err(error) = state.mob_explosions(mobs, tnt).await
+            {
+                failures.push(format!("mob explosions: {error}"));
             }
         }
         if let Some(tnt) = &realm.tnt

@@ -180,6 +180,9 @@ pub(crate) fn try_overlaps_scaled(
     scale: f64,
     world: &impl WorldQuery,
 ) -> Result<bool, PhysicsError> {
+    if kind.ghostly() {
+        return Ok(false);
+    }
     let bounds = scaled_bounds(position, kind, scale);
     let mut boxes = ShapeBuffer::default();
     collect(bounds, world, &mut boxes)?;
@@ -353,6 +356,14 @@ pub(crate) fn move_scaled_with_scratch(
             .any(|value| !value.is_finite() || value.abs() > 32.0)
     {
         return Err(PhysicsError::Invalid);
+    }
+    if kind.ghostly() {
+        return Ok(Movement {
+            position: std::array::from_fn(|axis| position[axis] + requested[axis]),
+            displacement: requested,
+            collided: [false; 3],
+            on_ground: false,
+        });
     }
     let bounds = scaled_bounds(position, kind, scale);
     collect(swept(bounds, requested), world, &mut scratch.ordinary)?;

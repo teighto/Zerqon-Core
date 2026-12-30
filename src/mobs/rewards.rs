@@ -6,6 +6,7 @@ use std::sync::Arc;
 impl State {
     pub(crate) async fn settle_mobs(&self, mobs: &Mobs, drops: &Arc<ItemDrops>) -> Result<()> {
         self.mobs_trample(mobs).await?;
+        self.mob_tasks(mobs).await?;
         for ([x, y, z], amount) in mobs.take_rewards()? {
             self.throwables
                 .drop_experience(mobs.world.dimension, [x, y, z], amount)?;

@@ -329,6 +329,33 @@ impl ItemEdit {
                 next.menu_serial = id;
                 next.menu = Some(OpenMenu::new(i32::from(id), kind, Vec::new(), &world.data)?);
             }
+            ItemAction::Trade { market, title } => {
+                new_stacks.extend(menus::close_owned(&mut next, inventory.catalog(), true)?);
+                let id = next.menu_serial % 100 + 1;
+                next.menu_serial = id;
+                let kind = MenuKind::Workstation {
+                    position: menus::NOWHERE,
+                    kind: zerqon_inventory::Workstation::Merchant,
+                    selected: None,
+                    power: 0,
+                };
+                let mut menu = OpenMenu::new(i32::from(id), kind, Vec::new(), &world.data)?;
+                menu.name = Some(title.clone());
+                menu.market = Some(market.clone());
+                next.menu = Some(menu);
+            }
+            ItemAction::Goods(goods) => {
+                let open = next.menu.as_mut().and_then(|menu| menu.market.as_mut());
+                let Some(open) = open.filter(|open| open.trader == goods.trader) else {
+                    return Ok(());
+                };
+                let hint = open.hint;
+                *open = goods.clone();
+                open.hint = hint;
+                next.inventory.advance_state_id();
+                let revision = player.current().revision;
+                return Ok(player.prepare_after(next)?.publish(revision).enqueue()?);
+            }
             ItemAction::OpenMenu { position } => {
                 if !menus::in_range(*position, self.position.xyz) {
                     return Err("Block is outside interaction range".into());
@@ -769,6 +796,8 @@ impl ItemEdit {
                 writes.push(drops.stage(key, record)?);
             }
         }
+        let market = next.menu.as_mut().and_then(|menu| menu.market.as_mut());
+        let sold = market.map(|market| (market.trader, std::mem::take(&mut market.sold)));
         let menu = next.menu.clone();
         let prepared = player.prepare_after(next)?;
         let chunk_writes: Vec<_> = changed
@@ -814,6 +843,21 @@ impl ItemEdit {
         publication.enqueue()?;
         for deed in deeds {
             world.players.deeds.tell(self.key.uuid, deed);
+        }
+        let by = self.key.uuid;
+        let left = original_menu
+            .as_ref()
+            .and_then(|menu| Some(menu.market.as_ref()?.trader));
+        let stays = sold.as_ref().map(|(trader, _)| *trader);
+        if let Some((trader, lines)) = sold.filter(|(_, lines)| !lines.is_empty()) {
+            world
+                .players
+                .tell_shop(trader, crate::mobs::ShopNews::Sold { by, lines });
+        }
+        if let Some(trader) = left.filter(|trader| stays != Some(*trader)) {
+            world
+                .players
+                .tell_shop(trader, crate::mobs::ShopNews::Closed { by });
         }
         let bundle = match (&self.action, rustle) {
             (ItemAction::EmptyBundle { .. }, _) => {

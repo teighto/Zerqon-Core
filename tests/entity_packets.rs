@@ -55,10 +55,6 @@ fn living_entity_feedback_matches_original_26_3_wire_fields() {
         [101, 172, 2, 8, 0, 3, 255]
     );
     assert_eq!(
-        entity_packets::animal_age(300, true),
-        [101, 172, 2, 16, 8, 1, 255]
-    );
-    assert_eq!(
         entity_packets::on_fire(300, true),
         [101, 172, 2, 0, 0, 1, 255]
     );

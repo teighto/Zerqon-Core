@@ -57,6 +57,9 @@ fn trigger(deed: &Deed) -> Option<&'static str> {
         Deed::Consumed(_) => "consume_item",
         Deed::Filled(_) => "filled_bucket",
         Deed::Bred { .. } => "bred_animals",
+        Deed::Tamed(_) => "tame_animal",
+        Deed::Cured { .. } => "cured_zombie_villager",
+        Deed::Traded { .. } => "villager_trade",
         Deed::Interacted { .. } => "player_interacted_with_entity",
         Deed::Hurt { .. } => "player_hurt_entity",
         Deed::Killed { .. } => "player_killed_entity",
@@ -167,6 +170,15 @@ fn meets(judge: &Judge<'_>, wanted: &Value, deed: &Deed) -> bool {
             [&wanted["child"], &wanted["parent"], &wanted["partner"]]
                 .into_iter()
                 .all(|wanted| judge.holds(wanted, of(child)))
+        }
+        Deed::Tamed(pet) => judge.holds(&wanted["entity"], of(pet)),
+        Deed::Cured { zombie, villager } => {
+            judge.holds(&wanted["zombie"], of(zombie))
+                && judge.holds(&wanted["villager"], of(villager))
+        }
+        Deed::Traded { item, villager } => {
+            judge.item(&wanted["item"], Some(item))
+                && judge.holds(&wanted["villager"], of(villager))
         }
         Deed::Interacted { item, with } => {
             judge.item(&wanted["item"], item.as_ref()) && judge.holds(&wanted["entity"], of(with))
@@ -303,6 +315,9 @@ fn conditions(trigger: &str) -> &'static [&'static str] {
         "placed_block" | "item_used_on_block" => &["location"],
         "bee_nest_destroyed" => &["blocks", "item", "num_bees_inside"],
         "bred_animals" => &["child", "parent", "partner"],
+        "tame_animal" => &["entity"],
+        "cured_zombie_villager" => &["zombie", "villager"],
+        "villager_trade" => &["item", "villager"],
         "player_interacted_with_entity" => &["item", "entity"],
         "player_hurt_entity" => &["entity", "damage"],
         "player_killed_entity" | "entity_killed_player" => &["entity", "killing_blow"],
@@ -756,6 +771,7 @@ impl State {
                 }
             }
             Deed::Bred { .. } => custom("animals_bred", 1),
+            Deed::Traded { .. } => custom("traded_with_villager", 1),
             Deed::Hurt { blow, .. } => custom("damage_dealt", tenths(blow.taken)),
             Deed::Harmed(blow) if blow.blocked => {
                 custom("damage_blocked_by_shield", tenths(blow.dealt));

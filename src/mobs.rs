@@ -15,8 +15,8 @@ use std::{
 };
 use uuid::Uuid;
 use zerqon_entities::{
-    BlockCollision, DamageCause, EntityChange, EntityWorld, Igniter, Mob, MobKind, MobSound,
-    PlayerTarget, RemovalReason, WorldQuery,
+    BlockCollision, Care, DamageCause, EntityChange, EntityWorld, Igniter, Mob, MobKind, MobSound,
+    Person, PlayerTarget, RemovalReason, Shot, WorldQuery,
 };
 use zerqon_world::Dimension;
 use zerqon_world::{Chunk, MIN_Y, WORLD_HEIGHT};
@@ -37,11 +37,12 @@ pub struct Mobs {
     ids: Arc<EntityIds>,
     live: Arc<Mutex<LiveMobs>>,
     serial: tokio::sync::Mutex<()>,
-    explosions: Mutex<Vec<Explosion>>,
+    /// Until the next try of a wandering trader, and its chance.
+    caravan: Mutex<(u32, u32)>,
+    explosions: Mutex<Vec<Burst>>,
     landings: Mutex<Vec<([i32; 3], f64)>>,
+    tasks: Mutex<Tasks>,
 }
-/// Where a creeper blew up, and the creeper as plugins read it.
-type Explosion = ([f64; 3], serde_json::Value);
 type Observer = (Uuid, i32);
 type Dispatch = Vec<(Uuid, i32, PacketBatch)>;
 #[derive(Default)]
@@ -58,15 +59,24 @@ struct LiveMobs {
     dirty: bool,
     /// Who fed an animal last.
     feeders: HashMap<i32, Uuid>,
+    tasks: Tasks,
+    shops: trading::Shops,
 }
 
 mod effects;
 mod eggs;
 mod husbandry;
+mod look;
 mod projectiles;
 mod rewards;
+pub(crate) mod spawns;
+mod tending;
+mod trading;
 pub(crate) use eggs::EggTarget;
-use projectiles::Arrow;
+pub(crate) use projectiles::shells::{Burst, Tasks, Throw};
+use projectiles::{Arrow, shells::Range};
+pub(crate) use tending::Reply;
+pub(crate) use trading::ShopNews;
 
 /// Tells what a hit did to a mob, if it did anything.
 fn tell_hit(
@@ -110,35 +120,40 @@ fn tell_hit(
 }
 
 pub fn display_name(kind: MobKind) -> &'static str {
-    match kind {
-        MobKind::Pig => "Pig",
-        MobKind::Cow => "Cow",
-        MobKind::Zombie => "Zombie",
-        MobKind::Sheep => "Sheep",
-        MobKind::Chicken => "Chicken",
-        MobKind::Spider => "Spider",
-        MobKind::Creeper => "Creeper",
-        MobKind::Skeleton => "Skeleton",
-        MobKind::ZombifiedPiglin => "Zombified Piglin",
-        MobKind::Enderman => "Enderman",
-        MobKind::SulfurCube => "Sulfur Cube",
-        MobKind::Husk => "Husk",
-        MobKind::Stray => "Stray",
-        MobKind::Bogged => "Bogged",
-        MobKind::Parched => "Parched",
-        MobKind::CaveSpider => "Cave Spider",
-        MobKind::WitherSkeleton => "Wither Skeleton",
-        MobKind::Rabbit => "Rabbit",
-    }
+    kind.title()
 }
 
 fn voice_name(mob: &Mob, event: &str) -> String {
+    let small = mob.kind.sized() && mob.extra.size <= 1;
     let name = match (mob.kind, mob.is_baby()) {
         (MobKind::Chicken, true) => "baby_chicken",
         (MobKind::Pig, true) => "baby_pig",
+        (MobKind::Cat, true) => "baby_cat",
+        (MobKind::Wolf, true) => "baby_wolf",
+        (MobKind::Horse, true) => "baby_horse",
+        (MobKind::HappyGhast, true) => "ghastling",
         (MobKind::SulfurCube, true) => "small_sulfur_cube",
         (MobKind::CaveSpider, _) => "spider",
+        (MobKind::Mooshroom, _) => "cow",
+        (MobKind::TraderLlama, _) => "llama",
+        (MobKind::Pufferfish, _) => "puffer_fish",
+        (MobKind::Giant, _) => "hostile",
         _ => &mob.kind.identifier()["minecraft:".len()..],
+    };
+    let event = match (mob.kind, event) {
+        (MobKind::Allay, "ambient") => "ambient_without_item",
+        (MobKind::Axolotl, "ambient") => "idle_air",
+        (MobKind::Turtle, "ambient") => "ambient_land",
+        (MobKind::Breeze, "ambient") => "idle_ground",
+        (MobKind::Goat, _) if mob.extra.variant != 0 && event != "step" => {
+            return format!("minecraft:entity.goat.screaming.{event}");
+        }
+        (MobKind::Creaking, "hurt") => "sway",
+        (MobKind::Shulker, "hurt") if !mob.aggressive => "hurt_closed",
+        (MobKind::Slime | MobKind::MagmaCube, "hurt" | "death" | "squish") if small => {
+            return format!("minecraft:entity.{name}.{event}_small");
+        }
+        _ => event,
     };
     format!("minecraft:entity.{name}.{event}")
 }
@@ -155,11 +170,36 @@ pub(crate) fn plugin_entity(mob: &Mob) -> serde_json::Value {
         "x": mob.position[0], "y": mob.position[1], "z": mob.position[2],
         "motion_x": mob.velocity[0], "motion_y": mob.velocity[1], "motion_z": mob.velocity[2],
         "yaw": mob.yaw, "pitch": mob.pitch, "on_ground": mob.on_ground,
-        "health": mob.health, "max_health": mob.kind.maximum_health(),
+        "health": mob.health, "max_health": mob.maximum_health(),
         "width": width, "height": height, "age": mob.age, "fire": mob.fire_ticks,
         "fall_distance": mob.fall_distance, "aggressive": mob.aggressive,
         "sheared": mob.sheared,
     });
+    let extra = &mob.extra;
+    for (key, value) in [
+        ("tamed", extra.tame),
+        ("sitting", extra.sitting),
+        ("saddled", extra.saddled),
+        ("persistent", extra.persistent),
+        ("silent", extra.silent),
+        ("no_ai", extra.still),
+    ] {
+        if value {
+            view[key] = true.into();
+        }
+    }
+    if let Some(owner) = extra.owner {
+        view["owner"] = owner.to_string().into();
+    }
+    if let Some(name) = &extra.name {
+        view["custom_name"] = serde_json::from_str(name).unwrap_or_else(|_| name.as_str().into());
+    }
+    if mob.kind.sized() {
+        view["size"] = extra.size.into();
+    }
+    if let Some(trade) = &extra.trade {
+        view["villager"] = serde_json::json!([trade.home, trade.craft, trade.level]);
+    }
     if mob.kind == MobKind::Sheep {
         view["color"] = dye_name(mob.coat).into();
     }
@@ -217,8 +257,8 @@ fn sound_name(mob: &Mob, sound: MobSound) -> Option<String> {
     let kind = mob.kind;
     match sound {
         MobSound::Ambient if kind.has_ambient_sound() => Some(voice_name(mob, "ambient")),
+        MobSound::Step if !kind.has_step_sound() => None,
         MobSound::Step => match kind {
-            MobKind::Creeper | MobKind::Enderman | MobKind::SulfurCube | MobKind::Rabbit => None,
             MobKind::ZombifiedPiglin => Some("minecraft:entity.zombie.step".into()),
             _ => Some(voice_name(mob, "step")),
         },
@@ -231,10 +271,32 @@ fn sound_name(mob: &Mob, sound: MobSound) -> Option<String> {
         MobSound::Angry => match kind {
             MobKind::ZombifiedPiglin => Some("minecraft:entity.zombified_piglin.angry".into()),
             MobKind::Enderman => Some("minecraft:entity.enderman.scream".into()),
+            MobKind::Wolf => Some("minecraft:entity.wolf.growl".into()),
+            MobKind::Llama | MobKind::TraderLlama => Some("minecraft:entity.llama.angry".into()),
             _ => None,
         },
         _ => None,
     }
+}
+
+/// What is heard when a mob shoots.
+fn shot_sound(kind: MobKind, shot: Shot) -> Option<&'static str> {
+    Some(match shot {
+        Shot::Arrow => "minecraft:item.crossbow.shoot",
+        Shot::Trident => "minecraft:entity.drowned.shoot",
+        Shot::SmallFireball => "minecraft:entity.blaze.shoot",
+        Shot::LargeFireball => "minecraft:entity.ghast.shoot",
+        Shot::DragonFireball => "minecraft:entity.ender_dragon.shoot",
+        Shot::Skull => "minecraft:entity.wither.shoot",
+        Shot::Snowball => "minecraft:entity.snow_golem.shoot",
+        Shot::Potion => "minecraft:entity.witch.throw",
+        Shot::Spit => "minecraft:entity.llama.spit",
+        Shot::Bullet => "minecraft:entity.shulker.shoot",
+        Shot::WindCharge => "minecraft:entity.breeze.shoot",
+        Shot::Fangs if kind == MobKind::Evoker => "minecraft:entity.evoker.cast_spell",
+        Shot::Boom => "minecraft:entity.warden.sonic_boom",
+        Shot::Beam | Shot::Fangs => return None,
+    })
 }
 
 fn damage_type(cause: DamageCause) -> (&'static str, Option<i32>) {
@@ -249,6 +311,7 @@ fn damage_type(cause: DamageCause) -> (&'static str, Option<i32>) {
         DamageCause::Drown => ("minecraft:drown", None),
         DamageCause::Magic => ("minecraft:magic", None),
         DamageCause::Wither => ("minecraft:wither", None),
+        DamageCause::Lava => ("minecraft:lava", None),
     }
 }
 
@@ -266,7 +329,13 @@ impl Mobs {
         Ok(live.engine.entities().map(plugin_entity).collect())
     }
 
-    pub(crate) fn take_explosions(&self) -> Result<Vec<Explosion>> {
+    /// What the mobs did in this tick and the server still has to carry out.
+    pub(crate) fn take_tasks(&self) -> Result<Tasks> {
+        let mut tasks = self.tasks.lock().map_err(|_| "mob task lock poisoned")?;
+        Ok(std::mem::take(&mut *tasks))
+    }
+
+    pub(crate) fn take_explosions(&self) -> Result<Vec<Burst>> {
         Ok(std::mem::take(
             &mut *self
                 .explosions
@@ -497,10 +566,14 @@ impl Mobs {
                 arrows: Vec::new(),
                 dirty: false,
                 feeders: HashMap::new(),
+                shops: Default::default(),
+                tasks: Tasks::default(),
             })),
             serial: tokio::sync::Mutex::new(()),
             explosions: Mutex::new(Vec::new()),
             landings: Mutex::default(),
+            tasks: Mutex::default(),
+            caravan: Mutex::new((24_000, 25)),
         }))
     }
 
@@ -528,7 +601,7 @@ impl Mobs {
         }
         let natural = self.config.natural_spawning
             && !observers.is_empty()
-            && tick.is_multiple_of(20)
+            && tick.is_multiple_of(4)
             && self
                 .players
                 .rules()
@@ -559,7 +632,7 @@ impl Mobs {
         let capacity = self.config.capacity;
         let targets = self.players.combat_targets()?;
         let players = self.players.clone();
-        let (batches, save_error, explosions, grazing, landings) = self
+        let (batches, save_error, explosions, grazing, landings, tasks) = self
             .world
             .execute(move || {
                 let _gameplay = gameplay;
@@ -594,6 +667,16 @@ impl Mobs {
                 live.engine
                     .set_hard(players.difficulty() == crate::config::Difficulty::Hard);
                 live.update_gazes(&observers, &targets);
+                live.engine.set_people(
+                    observers
+                        .iter()
+                        .map(|player| Person {
+                            uuid: player.uuid,
+                            id: player.id,
+                            position: player.position.xyz,
+                        })
+                        .collect(),
+                );
                 let mut changes = live.engine.tick_with_food(&view, &targets, &food);
                 if tick.is_multiple_of(20) {
                     let zombies: Vec<_> = live
@@ -624,6 +707,7 @@ impl Mobs {
                         changes.extend(live.engine.zombie_sunlight(id, open && sunlight, wet)?);
                     }
                 }
+                let mut struck = Vec::new();
                 for change in &changes {
                     if let EntityChange::AttackPlayer {
                         attacker,
@@ -633,20 +717,20 @@ impl Mobs {
                         && let Some(mob) = live.engine.get(*attacker)
                     {
                         let source = (*attacker, display_name(mob.kind), false);
-                        if matches!(
-                            mob.kind,
-                            MobKind::CaveSpider | MobKind::WitherSkeleton | MobKind::Husk
-                        ) {
-                            players.mob_attack_with_effect(
-                                *player,
-                                mob.position,
-                                *damage,
-                                source,
-                                Some(mob.kind),
-                            )?;
-                        } else {
-                            players.mob_attack(*player, mob.position, *damage, source)?;
-                        }
+                        players.mob_attack_with_effect(
+                            *player,
+                            mob.position,
+                            *damage,
+                            source,
+                            Some(mob.kind),
+                        )?;
+                        struck.push((*player, *attacker));
+                    }
+                }
+                // Pets defend their owner.
+                for (player, attacker) in struck {
+                    if let Some(owner) = observers.iter().find(|viewer| viewer.id == player) {
+                        live.engine.rally(owner.uuid, attacker);
                     }
                 }
                 for change in &changes {
@@ -671,6 +755,15 @@ impl Mobs {
                         }
                     }
                 }
+                live.fire(
+                    &Range {
+                        view: &view,
+                        players: &players,
+                        targets: &targets,
+                        ids: &ids,
+                    },
+                    &mut changes,
+                )?;
                 let before_arrows = changes.len();
                 let arrow_packets =
                     live.tick_arrows(&view, &observers, &data, radius, &players, &mut changes)?;
@@ -680,7 +773,33 @@ impl Mobs {
                         tracing::debug!(id,%reason,"Mob physics paused");
                     }
                 }
-                let mut spawned = false;
+                // Births and changes of shape need new identities.
+                for wanted in live.engine.take_wanted() {
+                    let id = ids.next()?;
+                    let healed = wanted
+                        .replaces
+                        .and_then(|old| live.engine.get(old))
+                        .filter(|old| {
+                            old.kind == MobKind::ZombieVillager && wanted.kind == MobKind::Villager
+                        })
+                        .map(Being::mob);
+                    let healer = wanted.extra.trade.as_ref().and_then(|trade| {
+                        let best = trade.gossip.iter().max_by_key(|(_, value)| *value)?;
+                        (best.1 > 100).then_some(best.0)
+                    });
+                    let mut born = live.engine.fulfil(id, Uuid::new_v4(), wanted)?;
+                    if let Some(change @ EntityChange::Spawned(_)) = born.last_mut() {
+                        live.settle_in(change, &world, &data);
+                    }
+                    if let (Some(zombie), Some(healer)) = (healed, healer)
+                        && let Some(villager) = live.engine.get(id).map(Being::mob)
+                    {
+                        players.tell(healer, Deed::Cured { zombie, villager });
+                    }
+                    changes.extend(born);
+                }
+                let gifts = live.engine.take_gifts();
+                live.tasks.gifts.extend(gifts);
                 let pairs = live.engine.breeding_pairs();
                 if !pairs.is_empty() {
                     let before = live.engine.snapshot();
@@ -708,45 +827,75 @@ impl Mobs {
                         changes.extend(births);
                     }
                 }
-                if natural && live.engine.len() < capacity {
-                    let id = ids.next()?;
-                    let habitat = |x, z| husbandry::habitat(&world, &data, x, z);
-                    if let Some(change) = live.engine.try_natural_spawn_in(
-                        &view,
-                        &targets,
-                        !sunlight,
-                        habitat,
-                        || (id, Uuid::new_v4()),
-                    )? {
-                        changes.push(change);
-                        spawned = true;
+                // Animals of new land leave some room for all others.
+                if natural && !observers.is_empty() && live.engine.len() < capacity.div_ceil(4) * 3
+                {
+                    for (cx, cz) in world.take_new_chunks(8)? {
+                        let (x, z) = (cx * 16 + 8, cz * 16 + 8);
+                        let Some(biome) = data.biome_name(world.biome_at(x, z)) else {
+                            continue;
+                        };
+                        let Some(table) = spawns::of(biome).filter(|_| view.loaded_at(x, z)) else {
+                            continue;
+                        };
+                        let mut herd = live.engine.populate(
+                            &view,
+                            (cx, cz),
+                            table,
+                            spawns::herds(biome),
+                            husbandry::habitat(&world, &data, x, z),
+                            || Some((ids.next().ok()?, Uuid::new_v4())),
+                        )?;
+                        for change in &mut herd {
+                            live.settle_in(change, &world, &data);
+                        }
+                        changes.extend(herd);
                     }
                 }
-                let explosions: Vec<_> = changes
+                if natural && live.engine.len() < capacity {
+                    let habitat = |x, z| husbandry::habitat(&world, &data, x, z);
+                    let table = |x, _, z| spawns::of(data.biome_name(world.biome_at(x, z))?);
+                    let identity = || Some((ids.next().ok()?, Uuid::new_v4()));
+                    let mut born = live.engine.spawn_naturally(
+                        &view,
+                        &targets,
+                        tick.is_multiple_of(400),
+                        table,
+                        habitat,
+                        identity,
+                    )?;
+                    for change in &mut born {
+                        live.settle_in(change, &world, &data);
+                    }
+                    changes.extend(born);
+                }
+                let mut explosions: Vec<_> = changes
                     .iter()
                     .filter_map(|change| match change {
-                        EntityChange::Exploded { position, mob, .. } => {
-                            Some((*position, plugin_entity(mob)))
-                        }
+                        EntityChange::Exploded { position, mob, .. } => Some(Burst {
+                            at: *position,
+                            power: 3.0,
+                            fire: false,
+                            source: plugin_entity(mob),
+                        }),
                         _ => None,
                     })
                     .collect();
+                let mut tasks = std::mem::take(&mut live.tasks);
+                explosions.append(&mut tasks.bursts);
                 live.dirty = true;
-                let save_error = if spawned
-                    || arrow_damage
-                    || !explosions.is_empty()
-                    || tick.is_multiple_of(100)
-                {
-                    match mob_store::save(&path, &live.engine.snapshot()) {
-                        Ok(()) => {
-                            live.dirty = false;
-                            None
+                let save_error =
+                    if arrow_damage || !explosions.is_empty() || tick.is_multiple_of(100) {
+                        match mob_store::save(&path, &live.engine.snapshot()) {
+                            Ok(()) => {
+                                live.dirty = false;
+                                None
+                            }
+                            Err(error) => Some(error),
                         }
-                        Err(error) => Some(error),
-                    }
-                } else {
-                    None
-                };
+                    } else {
+                        None
+                    };
                 let mut batches = live.batches(&observers, &changes, &data, radius)?;
                 batches.extend(arrow_packets);
                 let grazing = husbandry::grass_edits(&view, &live.engine, &changes);
@@ -757,10 +906,16 @@ impl Mobs {
                         _ => None,
                     })
                     .collect();
-                Ok((batches, save_error, explosions, grazing, landings))
+                Ok((batches, save_error, explosions, grazing, landings, tasks))
             })
             .await?;
         self.players.dispatch_batches(batches)?;
+        {
+            let mut known = self.tasks.lock().map_err(|_| "mob task lock poisoned")?;
+            known.throws.extend(tasks.throws);
+            known.sparks.extend(tasks.sparks);
+            known.gifts.extend(tasks.gifts);
+        }
         if !landings.is_empty() {
             let mut known = self.landings.lock().map_err(|_| "mob lock poisoned")?;
             known.extend(landings);
@@ -854,6 +1009,7 @@ impl Mobs {
         let path = self.config.path.clone();
         let capacity = self.config.capacity;
         let radius = self.config.visibility_radius;
+        let world = Arc::clone(&self.world);
         let batches = self
             .world
             .execute(move || {
@@ -861,13 +1017,14 @@ impl Mobs {
                 let view = ChunkView::new(chunks, blocks);
                 let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
                 let before = live.engine.snapshot();
-                let change = if chick {
+                let mut change = if chick {
                     live.engine
                         .hatch_chicken(id, Uuid::new_v4(), position, &view)?
                 } else {
                     live.engine
                         .spawn_in(id, Uuid::new_v4(), kind, position, &view, habitat)?
                 };
+                live.settle_in(&mut change, &world, &data);
                 persist_mutation(&mut live, &path, before, capacity)?;
                 live.batches(&observers, &[change], &data, radius)
             })
@@ -905,6 +1062,7 @@ impl Mobs {
                     burning: mob.fire_ticks > 0,
                     sheared: mob.sheared,
                     coat: mob.coat,
+                    size: mob.extra.size,
                     ..Default::default()
                 };
                 (mob.kind, death)
@@ -982,11 +1140,11 @@ impl Mobs {
         let _serial = self.serial.lock().await;
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
         let observers = self.players.snapshots()?;
-        let attacker_position = observers
+        let attacker = observers
             .iter()
             .find(|player| player.uuid == uuid && player.id == player_id)
-            .ok_or("attacker is no longer connected")?
-            .position;
+            .ok_or("attacker is no longer connected")?;
+        let (attacker_position, name) = (attacker.position, attacker.name.clone());
         let attacker = attacker_position.xyz;
         let Some((_, eye, reach)) = self.players.combat_pose(uuid, player_id)? else {
             return Ok(false);
@@ -1003,6 +1161,12 @@ impl Mobs {
                 let _gameplay = gameplay;
                 let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
                 let observer = (uuid, player_id);
+                if live.engine.get(target).is_none() {
+                    let look = [attacker_position.yaw, attacker_position.pitch];
+                    let by = (uuid, player_id, name.as_str());
+                    let returned = live.return_fireball(target, by, look);
+                    return Ok((returned.is_some(), returned.unwrap_or_default()));
+                }
                 if !live
                     .visible
                     .get(&observer)
@@ -1056,6 +1220,11 @@ impl Mobs {
                         changes.extend(live.engine.attacked(id, amount, attacker, cause)?);
                     }
                 }
+                if !changes.is_empty()
+                    && let Some(victim) = before.entities.iter().find(|mob| mob.id == target)
+                {
+                    changes.extend(live.engine.blame(uuid, victim));
+                }
                 for old in &before.entities {
                     tell_hit(
                         &live.engine,
@@ -1071,6 +1240,7 @@ impl Mobs {
                 if changes.is_empty() {
                     return Ok((false, live.batches(&observers, &changes, &data, radius)?));
                 }
+                live.engine.rally(uuid, target);
                 players.exhaust(uuid, player_id, 0.1)?;
                 let sound = if sweep.is_some() {
                     "minecraft:entity.player.attack.sweep"
@@ -1128,16 +1298,22 @@ impl Mobs {
         target: i32,
         hand: zerqon_inventory::Hand,
         inventory: &crate::player_inventory::InventoryHandle,
-    ) -> Result<bool> {
+    ) -> Result<Reply> {
         let _serial = self.serial.lock().await;
-        let Some(stack) = inventory.held_stack(hand)? else {
-            return Ok(false);
+        let stack = inventory.held_stack(hand)?;
+        let item = match &stack {
+            Some(stack) => inventory.item_key(stack)?,
+            None => "minecraft:air".to_owned(),
         };
-        let item = inventory.item_key(&stack)?;
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
         let Some((_, eye, reach)) = self.players.combat_pose(uuid, player_id)? else {
-            return Ok(false);
+            return Ok(Reply::Nothing);
         };
+        let sneaking = self.players.is_sneaking(uuid, player_id)?;
+        let tag = stack
+            .as_ref()
+            .filter(|_| item == "minecraft:name_tag")
+            .and_then(|stack| inventory.name_on(stack));
         let view = ChunkView::new(
             self.world.nearby_chunks(eye[0], eye[2])?,
             Arc::clone(&self.blocks),
@@ -1147,16 +1323,29 @@ impl Mobs {
             "minecraft:fire_charge" => Some(Igniter::FireCharge),
             _ => None,
         };
-        let (mob_id, capture, animal_action, with) = {
+        let (mob_id, capture, animal_action, care, with) = {
             let live = self.live.lock().map_err(|_| "mob lock poisoned")?;
             let Some(mob) = live.engine.get(target) else {
-                return Ok(false);
+                return Ok(Reply::Nothing);
             };
             let capture =
                 (item == "minecraft:bucket" && mob.kind == MobKind::SulfurCube && mob.alive())
                     .then_some((mob.health, mob.age));
             let animal_action = mob.animal_action(&item);
-            let allowed = animal_action.is_some()
+            let care = match &tag {
+                Some(name) => mob
+                    .alive()
+                    .then(|| Care::Name(serde_json::Value::from(name.as_str()).to_string())),
+                None if animal_action.is_some() || capture.is_some() || igniter.is_some() => None,
+                None => mob.care(uuid, &item, sneaking),
+            };
+            // An empty other hand is no second click.
+            let care = care.filter(|care| {
+                hand == zerqon_inventory::Hand::Main
+                    || !matches!(care, Care::Sit | Care::Trade | Care::Mount)
+            });
+            let allowed = care.is_some()
+                || animal_action.is_some()
                 || (igniter.is_some() && mob.can_ignite())
                 || capture.is_some()
                 || (mob.kind.eats(&item) && mob.can_feed());
@@ -1168,12 +1357,20 @@ impl Mobs {
                     .is_some_and(|visible| visible.ids.binary_search(&target).is_ok())
                 || !crate::combat::can_reach(&view, reach, eye, mob.position, width, height)
             {
-                return Ok(false);
+                return Ok(Reply::Nothing);
             }
-            (mob.uuid, capture, animal_action, Being::mob(mob))
+            (mob.uuid, capture, animal_action, care, Being::mob(mob))
+        };
+        drop(gameplay);
+        if let Some(care) = care {
+            return self
+                .tend(uuid, (target, mob_id, with), care, hand, stack, inventory)
+                .await;
+        }
+        let Some(stack) = stack else {
+            return Ok(Reply::Nothing);
         };
         let held = stack.clone();
-        drop(gameplay);
         let trade = if animal_action == Some(zerqon_entities::AnimalAction::Milk) {
             inventory.milk_cow(hand, stack).await?
         } else if animal_action == Some(zerqon_entities::AnimalAction::Shear) {
@@ -1218,7 +1415,7 @@ impl Mobs {
             self.players.tell(uuid, Deed::Filled(bucket));
         }
         self.tell_interaction(uuid, target, held, with)?;
-        Ok(true)
+        Ok(Reply::Done)
     }
 
     fn tell_interaction(
@@ -1528,10 +1725,53 @@ impl LiveMobs {
                         emit(*id, effects::flags(mob));
                     }
                 }
+                EntityChange::Look { id } => {
+                    if let Some(mob) = self.engine.get(*id) {
+                        if let Some(packet) = look::details(mob, data)? {
+                            emit(*id, packet);
+                        }
+                        for packet in look::equipment(mob) {
+                            emit(*id, packet.into());
+                        }
+                    }
+                }
+                EntityChange::Status { id, status } => {
+                    emit(*id, entity_packets::entity_event(*id, *status));
+                }
+                EntityChange::Beam { id, target } => emit(*id, look::beam(*id, *target)),
+                EntityChange::Laid { id } => {
+                    if let Some(mob) = self.engine.get(*id)
+                        && let Some(sound) = mob_sound(
+                            mob,
+                            "minecraft:entity.chicken.egg",
+                            1.0,
+                            (noise() - noise()) * 0.2 + 1.0,
+                        )
+                    {
+                        emit(*id, sound);
+                    }
+                }
+                EntityChange::Shoot { shooter, shot, .. } => {
+                    if let Some(mob) = self.engine.get(*shooter)
+                        && let Some(name) = shot_sound(mob.kind, *shot)
+                        && let Some(sound) = mob_sound(
+                            mob,
+                            name,
+                            if mob.kind == MobKind::Ghast {
+                                10.0
+                            } else {
+                                1.0
+                            },
+                            1.0 / (noise() * 0.4 + 0.8),
+                        )
+                    {
+                        emit(*shooter, sound);
+                    }
+                }
                 EntityChange::Graze { id } => emit(*id, entity_packets::entity_event(*id, 10)),
                 EntityChange::Coat { id } | EntityChange::AnimalAction { id, .. } => {
                     if let Some(mob) = self.engine.get(*id) {
-                        if let Some(packet) = husbandry::appearance(mob) {
+                        if let Some(packet) = look::details(mob, data)? {
                             emit(*id, packet);
                         }
                         if let EntityChange::AnimalAction { action, .. } = change
@@ -1544,7 +1784,11 @@ impl LiveMobs {
                 }
                 EntityChange::Love { id } => emit(*id, entity_packets::entity_event(*id, 18)),
                 EntityChange::AgeChanged { id, baby } => {
-                    emit(*id, entity_packets::animal_age(*id, *baby));
+                    if let Some(mob) = self.engine.get(*id)
+                        && let Some(packet) = look::small(mob, *baby)
+                    {
+                        emit(*id, packet);
+                    }
                     if let Some(mob) = self.engine.get(*id)
                         && mob.kind == MobKind::SulfurCube
                     {
@@ -1616,6 +1860,13 @@ impl LiveMobs {
                 }
                 EntityChange::Aggressive { id, active } => {
                     emit(*id, entity_packets::mob_flags(*id, *active));
+                    if let Some(packet) = self
+                        .engine
+                        .get(*id)
+                        .and_then(|mob| look::angry(mob, *active))
+                    {
+                        emit(*id, packet);
+                    }
                     if self
                         .engine
                         .get(*id)
@@ -1856,10 +2107,10 @@ fn spawn_packets(mob: &Mob, data: &GameData) -> Result<PacketBatch> {
         .into(),
         entity_packets::mob_health(mob.id, mob.health).into(),
     ];
-    if !mob.kind.hostile() {
-        packets.push(entity_packets::animal_age(mob.id, mob.is_baby()).into());
+    if let Some(packet) = look::small(mob, mob.is_baby()) {
+        packets.push(packet.into());
     }
-    if let Some(packet) = husbandry::appearance(mob) {
+    if let Some(packet) = look::details(mob, data)? {
         packets.push(packet.into());
     }
     if mob.kind == MobKind::SulfurCube {
@@ -1872,19 +2123,10 @@ fn spawn_packets(mob: &Mob, data: &GameData) -> Result<PacketBatch> {
         packets.push(effects::update(mob.id, effect).into());
     }
     packets.push(entity_packets::head_rotation(mob.id, mob.head_yaw).into());
-    let weapon = match mob.kind {
-        kind if kind.uses_bow() => Some("minecraft:bow"),
-        MobKind::WitherSkeleton => Some("minecraft:stone_sword"),
-        MobKind::ZombifiedPiglin => Some("minecraft:golden_sword"),
-        _ => None,
-    };
-    if let Some(weapon) = weapon
-        && let Some(packet) = entity_packets::main_hand(mob.id, weapon)
-    {
-        packets.push(packet.into());
-    }
+    packets.extend(look::equipment(mob));
     if mob.aggressive {
         packets.push(entity_packets::mob_flags(mob.id, true).into());
+        packets.extend(look::angry(mob, true).map(Bytes::from));
         if mob.kind == MobKind::Enderman {
             packets.push(entity_packets::enderman_creepy(mob.id, true).into());
         }
@@ -2037,12 +2279,20 @@ impl WorldQuery for ChunkView {
         })
     }
 
+    // Kelp, seagrass and waterlogged blocks are as wet as water itself.
     fn water_at(&self, x: i32, y: i32, z: i32) -> bool {
         self.chunks
             .get(&(x.div_euclid(16), z.div_euclid(16)))
             .and_then(|c| c.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8))
             .and_then(|id| self.blocks.state(zerqon_blocks::StateId(id)).ok())
-            .is_some_and(|state| state.key() == "minecraft:water")
+            .is_some_and(|state| state.has_fluid() && state.key() != "minecraft:lava")
+    }
+    fn lava_at(&self, x: i32, y: i32, z: i32) -> bool {
+        self.chunks
+            .get(&(x.div_euclid(16), z.div_euclid(16)))
+            .and_then(|c| c.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8))
+            .and_then(|id| self.blocks.state(zerqon_blocks::StateId(id)).ok())
+            .is_some_and(|state| state.key() == "minecraft:lava")
     }
     fn loaded_at(&self, x: i32, z: i32) -> bool {
         self.chunks
@@ -2068,9 +2318,6 @@ impl WorldQuery for ChunkView {
         let Ok(state) = self.blocks.state(zerqon_blocks::StateId(state)) else {
             return BlockCollision::Unsupported;
         };
-        if state.has_fluid() && state.key() != "minecraft:water" {
-            return BlockCollision::Unsupported;
-        }
         match state.collision() {
             Ok([]) => BlockCollision::Empty,
             Ok(boxes) => BlockCollision::Static(boxes),
@@ -2232,6 +2479,8 @@ impl WorldQuery for ChunkView {
 
 #[cfg(test)]
 mod interaction_tests;
+#[cfg(test)]
+mod trade_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2271,6 +2520,8 @@ mod tests {
                 arrows: Vec::new(),
                 dirty: false,
                 feeders: HashMap::new(),
+                shops: Default::default(),
+                tasks: Tasks::default(),
             },
             data,
         )
@@ -2314,7 +2565,13 @@ mod tests {
                 .unwrap();
             let initial = live.batches(&observers, &[], &data, 16.).unwrap();
             assert_eq!(initial.len(), 2);
-            for (damage, suffix) in [(1.0, "hurt"), (100., "death")] {
+            for (damage, suffix) in [(1.0, "hurt"), (1000., "death")] {
+                let mob = live.engine.get(id).unwrap();
+                // Small slimes and creakings do not survive any hit.
+                if suffix == "hurt" && mob.health <= damage {
+                    continue;
+                }
+                let key = voice_name(mob, suffix);
                 let hit = live
                     .engine
                     .attacked(
@@ -2326,16 +2583,10 @@ mod tests {
                     .unwrap();
                 let batches = live.batches(&observers, &hit, &data, 16.).unwrap();
                 assert_eq!(batches.len(), 2);
-                let key = format!(
-                    "minecraft:entity.{}.{}",
-                    if kind == MobKind::CaveSpider {
-                        "spider"
-                    } else {
-                        &kind.identifier()["minecraft:".len()..]
-                    },
-                    suffix
-                );
-                let expected = sounds[&key]["protocol_id"].as_i64().unwrap() as i32;
+                let expected = sounds[&key]["protocol_id"]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("no sound {key}"))
+                    as i32;
                 let mut previous = None;
                 for ((uuid, player, batch), observer) in batches.iter().zip(&observers) {
                     assert_eq!((*uuid, *player), (observer.uuid, observer.id));
@@ -2709,13 +2960,14 @@ mod tests {
     }
 
     #[test]
-    fn chunk_view_refuses_fluid_physics_and_reports_unavailable_chunks() {
+    fn chunk_view_keeps_shapes_under_water_and_reports_unavailable_chunks() {
         let view = shape_view("minecraft:oak_fence", &[("waterlogged", "true")]);
         assert!(matches!(
             view.block_collision(1, 64, 1),
-            BlockCollision::Unsupported
+            BlockCollision::Static(_)
         ));
-        assert_eq!(view.surface_height(1, 1), None);
+        assert!(view.water_at(1, 64, 1) && !view.lava_at(1, 64, 1));
+        assert_eq!(view.surface_height(1, 1), Some(65.5));
         assert!(matches!(
             view.block_collision(128, 64, 128),
             BlockCollision::Unavailable

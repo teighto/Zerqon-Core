@@ -49,7 +49,7 @@ jobs:
       - name: Rust lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Rust tests
-        run: cargo test --workspace --locked
+        run: python scripts/report-failures.py cargo test --workspace --locked
       - name: Rust plugin build
         run: cargo build -p zerqon-hello-plugin --target wasm32-unknown-unknown --release --locked
       - name: Run compiled Rust plugin
@@ -100,6 +100,7 @@ jobs:
           python tools/block-data/generate-support.py --check
           python tools/block-data/generate-loot.py --check
           python tools/block-data/generate-advancements.py --check
+          python tools/entity-data/generate.py --check
       - name: Prepare official inventory codec fixtures
         run: python scripts/test-inventory-codec.py --export .cache/inventory-oracle/official.json --export-default-items
       - name: Inventory oracle self-checks
@@ -136,7 +137,7 @@ jobs:
       - name: Generate isolated vanilla world fixture
         run: python scripts/generate-test-world.py --server-jar .cache/vanilla/26.3/server.jar --directory .local/vanilla-world-filled --accept-eula
       - name: Data and plugin integration tests
-        run: cargo test --workspace --locked -- --ignored --skip measure_one_thousand_entities_on_flat_ground --skip measure_sixty_four_player_tracking_resource_cost --skip measure_small_packet_budget_cost --skip measure_resumable_cpu_segment_latency --skip profiling::tests::real_cpu_capture_survives_cancelled_request_autosaves_stops_and_shuts_down
+        run: python scripts/report-failures.py cargo test --workspace --locked -- --ignored --skip measure_one_thousand_entities_on_flat_ground --skip measure_sixty_four_player_tracking_resource_cost --skip measure_small_packet_budget_cost --skip measure_resumable_cpu_segment_latency --skip profiling::tests::real_cpu_capture_survives_cancelled_request_autosaves_stops_and_shuts_down
       - name: Native CPU sampler integration
         if: runner.os == 'Linux'
         shell: bash
@@ -177,7 +178,7 @@ jobs:
         run: python scripts/package-release.py --check-linux-binary target/x86_64-unknown-linux-musl/release/zerqon
       - name: Linux release process and inventory checks
         if: runner.os == 'Linux'
-        run: cargo test -p zerqon --release --locked --target x86_64-unknown-linux-musl --test server_smoke --test play_smoke --test inventory_native -- --include-ignored
+        run: python scripts/report-failures.py cargo test -p zerqon --release --locked --target x86_64-unknown-linux-musl --test server_smoke --test play_smoke --test inventory_native -- --include-ignored
       - name: Linux release first launch over HTTPS
         if: runner.os == 'Linux'
         run: cargo test -p zerqon --release --locked --target x86_64-unknown-linux-musl --test first_run accepted_fresh_launch_prepares_data_starts_and_stops_without_python -- --ignored --exact

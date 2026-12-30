@@ -79,6 +79,23 @@ fn each_supported_mob_uses_its_own_food_or_combat_behavior() {
             assert!(mob.position[0] > 4.0 && !mob.aggressive, "{kind:?}");
             continue;
         }
+        if kind.temper() == zerqon_entities::Temper::Timid {
+            for _ in 0..120 {
+                let events = world.tick(&FLOOR, &[target]);
+                assert!(
+                    !events.iter().any(|e| matches!(
+                        e,
+                        EntityChange::AttackPlayer { .. } | EntityChange::Shoot { .. }
+                    )),
+                    "{kind:?}"
+                );
+            }
+            continue;
+        }
+        if kind.motion() == zerqon_entities::Motion::Swim {
+            // They only fight in water, tests/wild.rs has some.
+            continue;
+        }
         if kind.neutral() {
             for _ in 0..15 {
                 world.tick(&FLOOR, &[target]);
@@ -94,6 +111,8 @@ fn each_supported_mob_uses_its_own_food_or_combat_behavior() {
             acted = changes.iter().any(|e| match kind {
                 MobKind::Skeleton | MobKind::Stray | MobKind::Bogged | MobKind::Parched => matches!(e, EntityChange::ShootArrow { shooter:9, .. }),
                 MobKind::Creeper => matches!(e, EntityChange::Exploded { id:9, .. }),
+                MobKind::Illusioner => matches!(e, EntityChange::ShootArrow { shooter:9, .. }),
+                kind if kind.shot().is_some() && matches!(e, EntityChange::Shoot { shooter:9, target:10, .. }) => true,
                 _ => matches!(e, EntityChange::AttackPlayer { attacker:9, player:10, damage } if *damage > 0.),
             });
             if acted {

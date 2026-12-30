@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Workstation, WorkstationBook};
+use crate::{Market, Workstation, WorkstationBook};
 
 impl PlayerInventory {
     /// Brewing slots are owned by the world, not the player. Keep only the
@@ -74,6 +74,7 @@ impl PlayerInventory {
 
     /// Validate every proposed input after applying the click to a private
     /// projection. Result clicks never see a client-supplied stack.
+    #[allow(clippy::too_many_arguments)]
     pub fn click_workstation(
         &mut self,
         menu: MenuSlots<'_>,
@@ -82,6 +83,7 @@ impl PlayerInventory {
         policy: InventoryPolicy,
         recipes: &WorkstationBook,
         selected: &mut Option<usize>,
+        market: Option<&mut Market>,
     ) -> Result<(InventoryEffects, u32), InventoryError> {
         let MenuLayout::Workstation(kind) = menu.layout else {
             return Err(InventoryError::WrongContainer);
@@ -92,6 +94,12 @@ impl PlayerInventory {
         if request.state_id != i32::from(self.state_id) {
             return Err(InventoryError::InvalidStateId);
         }
+        // The goods change only together with the inventory.
+        let mut trading = match (kind, &market) {
+            (Workstation::Merchant, Some(market)) => Some(Market::clone(market)),
+            (Workstation::Merchant, None) => return Err(InventoryError::WrongContainer),
+            _ => None,
+        };
         let mut next = self.project_menu(menu.contents, menu.layout, menu.view)?;
         next.validate_real_contents(catalog)?;
         validate_request(request, next.access)?;
@@ -106,9 +114,12 @@ impl PlayerInventory {
             // Shift-click can repeat only whole recipes and must stop as soon
             // as any ingredient runs out or the output no longer fits.
             for attempt in 0..99 {
-                let Some((output, xp)) =
-                    recipes.result(catalog, kind, &next.slots[..input_count], *selected)?
-                else {
+                let laid = &next.slots[..input_count];
+                let result = match &trading {
+                    Some(market) => market.result(catalog, laid)?.map(|item| (item, 0)),
+                    None => recipes.result(catalog, kind, laid, *selected)?,
+                };
+                let Some((output, xp)) = result else {
                     if attempt == 0 {
                         return Err(InventoryError::InteractionDenied);
                     }
@@ -175,7 +186,13 @@ impl PlayerInventory {
                     }
                     _ => return Err(InventoryError::InvalidButton),
                 }
+                if let Some(market) = &mut trading {
+                    market.pay(catalog, &mut next.slots[..input_count])?;
+                }
                 for (index, slot) in next.slots[..input_count].iter_mut().enumerate() {
+                    if trading.is_some() {
+                        break;
+                    }
                     // Banner patterns are tools. Smithing templates are consumed.
                     if kind == Workstation::Loom && index == 2 {
                         continue;
@@ -201,8 +218,10 @@ impl PlayerInventory {
                     destinations.extend((next.access.main()..next.access.end()).rev());
                 } else {
                     // Only a single item goes to the beacon by itself.
-                    let stays = kind == Workstation::Beacon
-                        && (stack.count() != 1 || next.slots[0].is_some());
+                    // Payment goes to a trader by choosing a line.
+                    let stays = kind == Workstation::Merchant
+                        || kind == Workstation::Beacon
+                            && (stack.count() != 1 || next.slots[0].is_some());
                     for index in (0..input_count).filter(|_| !stays) {
                         if recipes.accepts(catalog, kind, index, &stack)? {
                             destinations.push(index);
@@ -257,6 +276,71 @@ impl PlayerInventory {
         candidate.made.extend(made);
         menu.contents.clone_from_slice(&next.slots[..input_count]);
         menu.view.drag = next.drag;
+        if let (Some(market), Some(trading)) = (market, trading) {
+            *market = trading;
+        }
         Ok((self.commit(candidate, drops), reward))
+    }
+
+    /// Chooses a line of a trade window and lays down what it asks for.
+    pub fn choose_deal(
+        &mut self,
+        menu: MenuSlots<'_>,
+        catalog: &ItemCatalog,
+        policy: InventoryPolicy,
+        market: &mut Market,
+        index: usize,
+    ) -> Result<InventoryEffects, InventoryError> {
+        if menu.layout != MenuLayout::Workstation(Workstation::Merchant) {
+            return Err(InventoryError::WrongContainer);
+        }
+        if !policy.can_interact {
+            return Err(InventoryError::InteractionDenied);
+        }
+        let mut next = self.project_menu(menu.contents, menu.layout, menu.view)?;
+        next.validate_real_contents(catalog)?;
+        let wishes = market.wishes(index).ok_or(InventoryError::InvalidButton)?;
+        let own = next.access.main()..next.access.end();
+        let mut cleared = true;
+        for slot in 0..2 {
+            if let Some(stack) = next.slots[slot].clone() {
+                let back: Vec<_> = own.clone().rev().collect();
+                let left = next.insert_stack(catalog, &stack, &back, &back)?;
+                next.slots[slot] = quantity(&stack, left)?;
+                cleared &= left == 0;
+                if left != 0 {
+                    break;
+                }
+            }
+        }
+        for (slot, wish) in wishes.into_iter().enumerate().filter(|_| cleared) {
+            let Some(wish) = wish else {
+                continue;
+            };
+            for source in own.clone() {
+                let Some(stack) = next.slots[source].clone().filter(|stack| {
+                    crate::market::fits(wish, stack)
+                        && next.slots[slot]
+                            .as_ref()
+                            .is_none_or(|laid| laid.same_kind(stack))
+                }) else {
+                    continue;
+                };
+                let laid = next.slots[slot].as_ref().map_or(0, ItemStack::count);
+                let most = catalog.effective_max_stack(&stack)?;
+                let moved = stack.count().min(most.saturating_sub(laid));
+                next.slots[slot] = quantity(&stack, laid + moved)?;
+                next.slots[source] = quantity(&stack, stack.count() - moved)?;
+                if laid + moved >= most {
+                    break;
+                }
+            }
+        }
+        market.hint = index;
+        let mut candidate = self.clone();
+        candidate.accept_menu(&next);
+        menu.contents.clone_from_slice(&next.slots[..2]);
+        menu.view.drag = next.drag;
+        Ok(self.commit(candidate, Vec::new()))
     }
 }
