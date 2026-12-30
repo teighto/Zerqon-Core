@@ -208,32 +208,68 @@ pub(crate) struct EnchantmentRegistry {
     pub repairs: HashMap<ItemId, HashSet<ItemId>>,
     pub min_cost: HashMap<String, (u32, u32)>,
     pub table: Vec<crate::enchanting::TableRule>,
+    /// Also those that only loot and trades give.
+    pub all: Vec<crate::enchanting::TableRule>,
 }
 
 impl ItemCatalog {
     /// Apply /enchant to the selected stack with the registry's level,
     /// item and mutual-exclusion rules. Never remove unrelated components.
-    pub fn enchant_held(&self, stack:&crate::ItemStack,name:&str,level:u8)->Result<crate::ItemStack,crate::ItemError>{
-        use crate::{ComponentValue,ItemError,ItemStack,ValidatedPatch};
-        let rule=self.enchantments.rules.get(name).ok_or(ItemError::Invalid("unknown enchantment"))?;
-        if level==0 || level>rule.max_level{return Err(ItemError::Invalid("invalid enchantment level"))}
-        if !rule.supported.contains(&stack.item()) {return Err(ItemError::Invalid("this item cannot receive the enchantment"))}
-        let id=self.component_id("minecraft:enchantments").ok_or(ItemError::Invalid("missing enchantments component"))?;
-        let mut values=crate::anvil::levels(self,stack,false).cloned().unwrap_or_default();
-        for key in values.keys().filter(|key|key.as_str()!=name){
-            let other=self.enchantments.rules.get(key).ok_or(ItemError::Invalid("unknown existing enchantment"))?;
-            if other.incompatible.contains(&rule.id) || rule.incompatible.contains(&other.id){return Err(ItemError::Invalid("incompatible enchantments"))}
+    pub fn enchant_held(
+        &self,
+        stack: &crate::ItemStack,
+        name: &str,
+        level: u8,
+    ) -> Result<crate::ItemStack, crate::ItemError> {
+        use crate::{ComponentValue, ItemError, ItemStack, ValidatedPatch};
+        let rule = self
+            .enchantments
+            .rules
+            .get(name)
+            .ok_or(ItemError::Invalid("unknown enchantment"))?;
+        if level == 0 || level > rule.max_level {
+            return Err(ItemError::Invalid("invalid enchantment level"));
         }
-        values.insert(name.to_owned(),level);
-        let mut added=stack.patch().added().clone();
-        let mut removed=stack.patch().removed().clone();
+        if !rule.supported.contains(&stack.item()) {
+            return Err(ItemError::Invalid(
+                "this item cannot receive the enchantment",
+            ));
+        }
+        let id = self
+            .component_id("minecraft:enchantments")
+            .ok_or(ItemError::Invalid("missing enchantments component"))?;
+        let mut values = crate::anvil::levels(self, stack, false)
+            .cloned()
+            .unwrap_or_default();
+        for key in values.keys().filter(|key| key.as_str() != name) {
+            let other = self
+                .enchantments
+                .rules
+                .get(key)
+                .ok_or(ItemError::Invalid("unknown existing enchantment"))?;
+            if other.incompatible.contains(&rule.id) || rule.incompatible.contains(&other.id) {
+                return Err(ItemError::Invalid("incompatible enchantments"));
+            }
+        }
+        values.insert(name.to_owned(), level);
+        let mut added = stack.patch().added().clone();
+        let mut removed = stack.patch().removed().clone();
         removed.remove(&id);
-        added.insert(id,ComponentValue::Enchantments(values));
-        let updated=ItemStack::new(stack.item(),stack.count(),ValidatedPatch::new(added,removed,self)?)?;
+        added.insert(id, ComponentValue::Enchantments(values));
+        let updated = ItemStack::new(
+            stack.item(),
+            stack.count(),
+            ValidatedPatch::new(added, removed, self)?,
+        )?;
         self.validate_stack(&updated)?;
         Ok(updated)
     }
 
+    /// Items with the curse of vanishing are destroyed instead of dropped.
+    pub fn vanishes_on_death(&self, stack: &crate::ItemStack) -> bool {
+        crate::anvil::levels(self, stack, false)
+            .is_some_and(|levels| levels.contains_key("minecraft:vanishing_curse"))
+    }
     pub fn enchantment_id(&self, name: &str) -> Option<u32> {
         self.enchantments.rules.get(name).map(|rule| rule.id)
     }
@@ -449,6 +485,31 @@ impl EnchantmentRegistry {
                 },
             );
         }
+        let number = |value: &Value| {
+            value
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .map(u32::from)
+                .ok_or(ItemError::Invalid("invalid enchanting table rule"))
+        };
+        for entry in &entries {
+            let data = &entry.data;
+            if data.get("max_cost").is_none() || !registry.min_cost.contains_key(&entry.id) {
+                continue;
+            }
+            let primary = data
+                .get("primary_items")
+                .unwrap_or(&data["supported_items"]);
+            registry.all.push(crate::enchanting::TableRule {
+                key: entry.id.clone(),
+                weight: number(&data["weight"])?,
+                primary: items(primary)?,
+                max_cost: (
+                    number(&data["max_cost"]["base"])?,
+                    number(&data["max_cost"]["per_level_above_first"])?,
+                ),
+            });
+        }
         if let Some(table) = enchantment_tags.get("minecraft:in_enchanting_table") {
             if table.len() > 1024 {
                 return Err(ItemError::Limit("enchanting table rules"));
@@ -457,29 +518,9 @@ impl EnchantmentRegistry {
                 let entry = entries
                     .get(id as usize)
                     .ok_or(ItemError::Invalid("unknown table enchantment"))?;
-                let data = &entry.data;
-                if !registry.min_cost.contains_key(&entry.id) {
-                    return Err(ItemError::Invalid("missing minimum enchanting cost"));
-                }
-                let number = |value: &Value| {
-                    value
-                        .as_u64()
-                        .and_then(|v| u16::try_from(v).ok())
-                        .map(u32::from)
-                        .ok_or(ItemError::Invalid("invalid enchanting table rule"))
-                };
-                let primary = data
-                    .get("primary_items")
-                    .unwrap_or(&data["supported_items"]);
-                registry.table.push(crate::enchanting::TableRule {
-                    key: entry.id.clone(),
-                    weight: number(&data["weight"])?,
-                    primary: items(primary)?,
-                    max_cost: (
-                        number(&data["max_cost"]["base"])?,
-                        number(&data["max_cost"]["per_level_above_first"])?,
-                    ),
-                });
+                let rule = registry.all.iter().find(|rule| rule.key == entry.id);
+                let rule = rule.ok_or(ItemError::Invalid("missing enchanting cost"))?;
+                registry.table.push(rule.clone());
             }
         }
         Ok(registry)

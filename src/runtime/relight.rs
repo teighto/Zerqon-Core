@@ -129,6 +129,33 @@ impl Queue {
 }
 
 impl World {
+    /// Sky and block light at one position, from 0 to 15.
+    pub(super) async fn light_at(&self, [x, y, z]: [i32; 3]) -> Result<[u8; 2]> {
+        if !self.dimension.contains_y(y) {
+            let above = y >= self.dimension.min_y() && self.dimension.has_skylight();
+            return Ok([if above { 15 } else { 0 }, 0]);
+        }
+        let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
+        let mut chunks = HashMap::new();
+        for x in cx - 1..=cx + 1 {
+            for z in cz - 1..=cz + 1 {
+                match self.chunk(x, z).await {
+                    Ok(chunk) => {
+                        chunks.insert((x, z), chunk);
+                    }
+                    Err(error) if World::missing_imported_chunk(error.as_ref()) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let dimension = self.dimension;
+        self.execute(move || {
+            let grid = neighborhood(cx, cz, |x, z| Ok(chunks.get(&(x, z)).cloned()))?;
+            Ok(lighting::compute(&grid, dimension).at(dimension, [x, y, z]))
+        })
+        .await
+    }
+
     pub(crate) fn schedule_lighting(self: &Arc<Self>) -> Result<()> {
         let mut pending = match self.light_queue.0.try_lock() {
             Ok(pending) => pending,

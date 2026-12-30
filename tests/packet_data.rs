@@ -8,6 +8,12 @@ mod game_data;
 mod game_mode;
 #[path = "../src/packets.rs"]
 mod packets;
+/// Block entities have their own tests next to their code.
+mod decor {
+    pub fn compound(_: Option<&[u8]>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[10, 0]);
+    }
+}
 
 use game_data::GameData;
 use game_mode::GameMode;
@@ -54,6 +60,7 @@ fn login_reports_authentication_separately_from_secure_chat_enforcement() {
             GameMode::Creative,
             None,
             online,
+            [false, true, false],
         );
         assert_eq!(&packet[packet.len() - 2..], &[u8::from(online), 0]);
     }
@@ -63,7 +70,17 @@ fn login_reports_authentication_separately_from_secure_chat_enforcement() {
 fn login_preserves_current_and_optional_previous_game_modes() {
     for mode in [GameMode::Creative, GameMode::Survival] {
         for previous in [None, Some(GameMode::Creative), Some(GameMode::Survival)] {
-            let packet = packets::login(7, 20, 4, 1, "minecraft:overworld", mode, previous, false);
+            let packet = packets::login(
+                7,
+                20,
+                4,
+                1,
+                "minecraft:overworld",
+                mode,
+                previous,
+                false,
+                [false, true, false],
+            );
             let mut body = packet.as_slice();
             assert_eq!(get_varint(&mut body).unwrap(), 50);
             assert_eq!(take(&mut body, 4).unwrap(), 7_i32.to_be_bytes());
@@ -495,7 +512,7 @@ fn completions_follow_the_allowlist_and_limit_online_matches() {
         ("/time ", &["query"][..]),
         ("/gamemode c", &[][..]),
     ] {
-        let out = packets::commands::suggestions(31, input, &names, 0, |_, _| unreachable!());
+        let out = packets::commands::suggestions(31, input, &names, 0, |_| Default::default());
         let mut data = out.as_slice();
         assert_eq!(get_varint(&mut data).unwrap(), 15);
         assert_eq!(get_varint(&mut data).unwrap(), 31);
@@ -509,9 +526,12 @@ fn completions_follow_the_allowlist_and_limit_online_matches() {
         }
         assert!(data.is_empty());
     }
-    let out = packets::commands::suggestions(11, "/msg ", &names, 0, |prefix, limit| {
-        assert_eq!((prefix, limit), ("", 100));
-        (0..110).map(|id| format!("Player{id}")).collect()
+    let out = packets::commands::suggestions(11, "/msg ", &names, 0, |prefix| {
+        assert_eq!(prefix, "");
+        packets::commands::Known {
+            players: (0..110).map(|id| format!("Player{id}")).collect(),
+            ..Default::default()
+        }
     });
     assert_eq!(&out[..5], &[15, 11, 5, 0, 100]);
 }
@@ -625,6 +645,7 @@ fn export_vanilla_decoder_fixtures() {
                 GameMode::Creative,
                 None,
                 false,
+                [false, true, false],
             ),
         ),
         (
@@ -638,6 +659,7 @@ fn export_vanilla_decoder_fixtures() {
                 GameMode::Creative,
                 None,
                 true,
+                [false, true, false],
             ),
         ),
         (
@@ -651,6 +673,7 @@ fn export_vanilla_decoder_fixtures() {
                 GameMode::Survival,
                 None,
                 false,
+                [false, true, false],
             ),
         ),
         (
@@ -664,6 +687,7 @@ fn export_vanilla_decoder_fixtures() {
                 GameMode::Survival,
                 Some(GameMode::Creative),
                 false,
+                [false, true, false],
             ),
         ),
         (
@@ -677,6 +701,7 @@ fn export_vanilla_decoder_fixtures() {
                 GameMode::Creative,
                 Some(GameMode::Survival),
                 false,
+                [false, true, false],
             ),
         ),
         ("position".into(), packets::position(5, 1.0, 64.0, -2.0)),
@@ -760,11 +785,23 @@ fn export_vanilla_decoder_fixtures() {
         ),
         (
             "player_info_add".into(),
-            entity_packets::player_info_add(id, "TestPlayer", true, GameMode::Creative),
+            entity_packets::player_info_add_properties(
+                id,
+                "TestPlayer",
+                true,
+                &[],
+                GameMode::Creative,
+            ),
         ),
         (
             "player_info_survival".into(),
-            entity_packets::player_info_add(id, "TestPlayer", true, GameMode::Survival),
+            entity_packets::player_info_add_properties(
+                id,
+                "TestPlayer",
+                true,
+                &[],
+                GameMode::Survival,
+            ),
         ),
         (
             "player_info_properties".into(),

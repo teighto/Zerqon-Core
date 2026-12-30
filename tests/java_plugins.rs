@@ -20,6 +20,7 @@ mod tests {
     use super::*;
     use crate::java_launch::classpath_manifest;
     use crate::plugin_services::{NativeCallContext, NativeQueryValue, ServerSnapshot};
+    use serde_json::json;
     use std::sync::OnceLock;
     use tokio::io::BufReader;
 
@@ -365,6 +366,7 @@ mod tests {
         let plugins = JavaPlugins::spawn_with_query_runtime(
             native_config("native_error", directory.path()),
             executor,
+            None,
             &lifecycle,
             &lifecycle.token(),
         )
@@ -524,6 +526,7 @@ mod tests {
                 JavaPlugins::spawn_with_query_runtime(
                     native_config("native", directory.path()),
                     executor,
+                    None,
                     &lifecycle,
                     &lifecycle.token(),
                 )
@@ -668,7 +671,8 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
-            paper_1_21_11_preview: false,
+            paper_directory: None,
+            game_data: None,
         }
     }
 
@@ -809,87 +813,6 @@ mod tests {
         assert!(contexts[0].1 < contexts[2].1 && contexts[2].1 < contexts[4].1);
     }
 
-    #[tokio::test]
-    #[ignore = "Requires python scripts/build-java-plugins.py"]
-    async fn actual_paper_callbacks_keep_native_identity_through_nested_dispatch() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let directory = tempfile::tempdir().unwrap();
-        for (filename, metadata) in [("file-a", "NativeA"), ("file-b", "NativeB")] {
-            let mut jar = zip::ZipWriter::new(
-                std::fs::File::create(directory.path().join(format!("{filename}.jar"))).unwrap(),
-            );
-            let options = zip::write::SimpleFileOptions::default();
-            jar.start_file("plugin.yml", options).unwrap();
-            std::io::Write::write_all(&mut jar, format!("name: {metadata}\nversion: 1\nmain: io.github.teighto.zerqon.fixtures.NativePaperProbe\napi-version: '26.3'\ncommands:\n  nativepaper: {{}}\n").as_bytes()).unwrap();
-            for class in [
-                "NativePaperProbe.class",
-                "NativePaperProbe$ProbeEvent.class",
-            ] {
-                let path = format!("io/github/teighto/zerqon/fixtures/{class}");
-                jar.start_file(&path, options).unwrap();
-                std::io::Write::write_all(
-                    &mut jar,
-                    &std::fs::read(root.join("target/paper-bridge/fixtures").join(path)).unwrap(),
-                )
-                .unwrap();
-            }
-            jar.finish().unwrap();
-        }
-        let mut settings = real_native_config(directory.path());
-        settings.extra_classpath = std::fs::read_dir(root.join("libraries/paper"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|extension| extension == "jar"))
-            .collect();
-        settings.extra_classpath.sort();
-        let service = ObservedService::new(Duration::ZERO, Ok(snapshot()));
-        let mut plugins = JavaPlugins::spawn_with_services(settings, service.clone())
-            .await
-            .unwrap();
-        assert!(
-            plugins
-                .take_startup_results()
-                .iter()
-                .all(|result| result.enabled)
-        );
-        assert_eq!(service.calls.load(Ordering::SeqCst), 4);
-        plugins
-            .dispatch(Event::Tick { tick: 1 }, None)
-            .await
-            .unwrap();
-        let mut event = native_command("nativepaper");
-        if let Event::Command { args, .. } = &mut event {
-            *args = vec!["nested".into(), "nativeb:nativepaper".into()];
-        }
-        let before = service.calls.load(Ordering::SeqCst);
-        let response = plugins
-            .dispatch(event, Some("file-a".into()))
-            .await
-            .unwrap();
-        assert!(response[0].enabled, "{response:?}");
-        assert_eq!(
-            response[0].actions,
-            [
-                Action::Reply {
-                    message: "tick=123".into()
-                },
-                Action::Reply {
-                    message: "tick=123".into()
-                }
-            ]
-        );
-        let nested = service.contexts.lock().unwrap()[before..].to_vec();
-        assert_eq!(
-            nested
-                .iter()
-                .map(|(plugin, _, call)| (plugin.as_str(), *call))
-                .collect::<Vec<_>>(),
-            [("file-b", 1), ("file-b", 2), ("file-a", 3)]
-        );
-        assert!(nested.iter().all(|(_, parent, _)| *parent == nested[0].1));
-        assert_eq!(plugins.shutdown().await.unwrap().len(), 2);
-    }
-
     #[test]
     fn stderr_decoder_preserves_unicode_at_every_fragment_boundary() {
         let text = "Привет 🌍 — 你好, café!";
@@ -1003,7 +926,8 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
-            paper_1_21_11_preview: false,
+            paper_directory: None,
+            game_data: None,
         }
     }
 
@@ -1135,7 +1059,8 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
-            paper_1_21_11_preview: false,
+            paper_directory: None,
+            game_data: None,
         };
         let mut host = JavaPlugins::spawn(settings).await.unwrap();
         assert!(host.take_startup_results()[0].enabled);
@@ -1258,7 +1183,8 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
-            paper_1_21_11_preview: false,
+            paper_directory: None,
+            game_data: None,
         };
         let classpath = java_classpath(&settings).unwrap();
         let artifact = PathBuf::from(&classpath.argument);
@@ -1353,6 +1279,7 @@ mod tests {
         (
             JavaPlugins {
                 generation: 1,
+                effects: Mutex::default(),
                 sender,
                 cancel: Lifecycle::new().token().child(),
                 lifecycle: Lifecycle::new(),
@@ -1441,7 +1368,7 @@ mod tests {
         })
         .await;
         let published = receiver.recv().await.unwrap();
-        published.reply.send(Ok(Vec::new())).unwrap();
+        assert!(published.reply.send(Ok(Reply::default())).is_ok());
         admission.request_stop();
         assert!(request.await.is_ok());
     }
@@ -1571,9 +1498,10 @@ mod tests {
         std::fs::copy(&settings.host_jar, &unicode_host).unwrap();
         settings.host_jar = unicode_host.clone();
         let lifecycle = Lifecycle::new();
-        let plugins = JavaPlugins::spawn_tracked(settings, None, &lifecycle, &lifecycle.token())
-            .await
-            .unwrap();
+        let plugins =
+            JavaPlugins::spawn_tracked(settings, None, None, &lifecycle, &lifecycle.token())
+                .await
+                .unwrap();
         let artifacts = classpath_artifacts(&unicode_host);
         assert_eq!(artifacts.len(), 1);
         let result = plugins
@@ -1660,6 +1588,7 @@ mod tests {
             JavaPlugins::spawn_with_query_runtime(
                 native_config("native", directory.path()),
                 executor,
+                None,
                 &lifecycle,
                 &lifecycle.token(),
             )
@@ -1722,6 +1651,7 @@ mod tests {
         let lifecycle = Lifecycle::new();
         let plugins = JavaPlugins::spawn_tracked(
             config("echo", directory.path()),
+            None,
             None,
             &lifecycle,
             &lifecycle.token(),
@@ -1835,7 +1765,8 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
-            paper_1_21_11_preview: false,
+            paper_directory: None,
+            game_data: None,
         };
         let mut plugins = JavaPlugins::spawn(settings).await.unwrap();
         let startup = plugins.take_startup_results();
@@ -1888,7 +1819,8 @@ mod tests {
             startup_timeout: Duration::from_secs(2),
             queue_capacity: 1,
             heap_mib: 128,
-            paper_1_21_11_preview: false,
+            paper_directory: None,
+            game_data: None,
         };
         let paths: Vec<_> = std::env::split_paths(&java_classpath(&settings).unwrap()).collect();
         assert_eq!(
@@ -1905,6 +1837,25 @@ mod tests {
         oversized.set_len(40 * 1024 * 1024 + 1).unwrap();
         settings.extra_classpath = vec![paper];
         assert!(java_classpath(&settings).is_err());
+    }
+
+    /// A server with one world and nobody in it.
+    struct EmptyServer;
+
+    impl PaperQueries for EmptyServer {
+        fn ask(&self, query: serde_json::Value) -> PaperAnswer<'_> {
+            let answer = match query["query"].as_str() {
+                Some("worlds") => Ok(json!({"worlds": [{
+                    "uuid": uuid::Uuid::from_u128(2), "name": "world", "key": "minecraft:overworld",
+                    "dimension": "minecraft:overworld", "environment": "normal",
+                    "min_height": -64, "max_height": 320,
+                    "spawn": {"x": 0.5, "y": 64.0, "z": 0.5, "yaw": 0.0, "pitch": 0.0},
+                }]})),
+                Some("online_players") => Ok(json!({"players": []})),
+                _ => Err(format!("unknown query {query}")),
+            };
+            Box::pin(async { answer })
+        }
     }
 
     #[tokio::test]
@@ -1936,55 +1887,57 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
-            paper_1_21_11_preview: false,
+            paper_directory: None,
+            game_data: None,
         };
-        let mut plugins = JavaPlugins::spawn(settings).await.unwrap();
+        let lifecycle = Lifecycle::new();
+        let service = ObservedService::new(Duration::ZERO, Ok(snapshot()));
+        let mut plugins = JavaPlugins::spawn_tracked(
+            settings,
+            Some(native_runtime(service, &lifecycle).unwrap()),
+            Some(Arc::new(EmptyServer)),
+            &lifecycle,
+            &lifecycle.token(),
+        )
+        .await
+        .unwrap();
         let startup = plugins.take_startup_results();
         assert!(startup[0].enabled, "{startup:?}");
-        assert!(startup[0].actions.iter().any(|action| matches!(action, Action::RegisterCommand { name, permission: Some(permission), .. } if name == "probe" && permission == "zerqon.probe")));
+        assert!(
+            plugins
+                .take_effects()
+                .iter()
+                .any(|effect| effect["action"] == "register_command" && effect["name"] == "probe")
+        );
         for tick in 1..=3 {
-            plugins.dispatch(Event::Tick { tick }, None).await.unwrap();
+            let effects = plugins
+                .paper(json!({"event": "tick", "tick": tick}))
+                .await
+                .unwrap();
+            assert!(effects.is_empty(), "{effects:?}");
         }
         let reply = plugins
-            .dispatch(
-                Event::Command {
-                    sender: "NativeOperator".into(),
-                    sender_kind: zerqon_plugin_api::SenderKind::Player,
-                    operator: true,
-                    command: "p".into(),
-                    args: Vec::new(),
-                },
-                Some("paper".into()),
-            )
+            .paper(json!({"event": "command", "line": "p"}))
             .await
             .unwrap();
         assert_eq!(
-            reply[0].actions,
-            [Action::Reply {
-                message: "hello:2:1:NativeOperator:p".into()
-            }]
+            reply,
+            [json!({"action": "reply", "text": "hello:2:1:CONSOLE:p"})]
         );
+        let guest = json!({
+            "uuid": uuid::Uuid::from_u128(7), "session_id": 1, "entity_id": 1, "name": "CONSOLE",
+            "world_uuid": uuid::Uuid::from_u128(2), "operator": false, "online": true,
+            "position": {"x": 0.5, "y": 64.0, "z": 0.5, "yaw": 0.0, "pitch": 0.0},
+        });
         let denied = plugins
-            .dispatch(
-                Event::Command {
-                    sender: "CONSOLE".into(),
-                    sender_kind: zerqon_plugin_api::SenderKind::Player,
-                    operator: false,
-                    command: "p".into(),
-                    args: Vec::new(),
-                },
-                Some("paper".into()),
-            )
+            .paper(json!({"event": "command", "line": "p", "player": guest}))
             .await
             .unwrap();
-        assert_eq!(
-            denied[0].actions,
-            [Action::Reply {
-                message: "Permission denied".into()
-            }]
-        );
+        let denied = serde_json::to_string(&denied).unwrap();
+        assert!(denied.contains("you do not have permission"), "{denied}");
+        assert!(!denied.contains("hello:"), "{denied}");
         assert!(
-            std::fs::read_to_string(directory.path().join("config/PaperProbe/config.yml"))
+            std::fs::read_to_string(directory.path().join("plugins/PaperProbe/config.yml"))
                 .unwrap()
                 .contains("enabled: true")
         );

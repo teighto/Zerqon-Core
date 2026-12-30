@@ -37,6 +37,21 @@ impl WorldStore {
         }
     }
 
+    /// Whether commits reach the disk without a call of `sync`.
+    pub fn autosave(&self) -> bool {
+        self.transactions
+            .as_ref()
+            .is_none_or(crate::transaction::Transactions::autosave)
+    }
+
+    /// While this is off, only `sync` changes the database on the disk, in every
+    /// dimension, so its file can be copied. Returns the previous value.
+    pub fn set_autosave(&self, on: bool) -> bool {
+        self.transactions
+            .as_ref()
+            .is_none_or(|transactions| transactions.set_autosave(on))
+    }
+
     /// Returns whether there were unsynced commits.
     pub fn sync(&self) -> Result<bool, WorldError> {
         self.transactions

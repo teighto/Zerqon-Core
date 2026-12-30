@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zerqon_inventory::{ItemCatalog, PlayerInventory, Slot};
 
-use zerqon_world::MAX_PLAYER_RECORD_BYTES as MAX_RECORD_BYTES;
+use zerqon_world::{Dimension, MAX_PLAYER_RECORD_BYTES as MAX_RECORD_BYTES};
 
 #[derive(Clone)]
 pub struct PlayerRecord {
@@ -16,6 +16,8 @@ pub struct PlayerRecord {
     pub game_mode: GameMode,
     pub previous_game_mode: Option<GameMode>,
     pub table: Vec<Slot>,
+    /// What the player keeps in ender chests.
+    pub ender: Vec<Slot>,
     pub menu: Option<crate::menus::OpenMenu>,
     pub menu_serial: u8,
     pub location: Option<SavedLocation>,
@@ -23,6 +25,10 @@ pub struct PlayerRecord {
     pub enchantment_seed: i32,
     pub respawn_bed: Option<[i32; 3]>,
     pub forced_spawn: bool,
+    /// Where the bed, the anchor or the forced point is.
+    pub respawn_dimension: Dimension,
+    /// What commands and plugins changed.
+    pub attributes: crate::attributes::Changes,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -32,12 +38,21 @@ pub struct SavedLocation {
     pub yaw: f32,
     pub pitch: f32,
     pub health: f32,
+    /// Left out of the file while it is the usual one.
+    #[serde(default = "usual_health", skip_serializing_if = "is_usual_health")]
+    pub max_health: f32,
     #[serde(default)]
     pub hunger: crate::hunger::Hunger,
     #[serde(default, skip_serializing_if = "crate::players::Effects::empty")]
     pub effects: crate::players::Effects,
     #[serde(default, skip_serializing_if = "overworld")]
     pub dimension: zerqon_world::Dimension,
+}
+fn usual_health() -> f32 {
+    20.0
+}
+fn is_usual_health(health: &f32) -> bool {
+    *health == usual_health()
 }
 fn overworld(dimension: &zerqon_world::Dimension) -> bool {
     *dimension == zerqon_world::Dimension::Overworld
@@ -54,7 +69,8 @@ impl SavedLocation {
     fn valid(&self) -> bool {
         crate::world_view::valid_position(self.position())
             && self.health.is_finite()
-            && (0.0..=20.0).contains(&self.health)
+            && (0.0..=1024.0).contains(&self.health)
+            && (1.0..=1024.0).contains(&self.max_health)
             && self.hunger.valid()
             && self.effects.valid()
     }
@@ -70,6 +86,9 @@ struct StoredPlayerRecord {
     inventory: StoredInventory,
     #[serde(default)]
     table: Vec<Option<StoredStack>>,
+    /// Left out while every slot is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ender: Vec<Option<StoredStack>>,
     #[serde(default)]
     location: Option<SavedLocation>,
     #[serde(default)]
@@ -80,6 +99,14 @@ struct StoredPlayerRecord {
     respawn_bed: Option<[i32; 3]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     forced_spawn: bool,
+    #[serde(default, skip_serializing_if = "in_overworld")]
+    respawn_dimension: Dimension,
+    #[serde(default, skip_serializing_if = "crate::attributes::Changes::is_empty")]
+    attributes: crate::attributes::Changes,
+}
+
+fn in_overworld(dimension: &Dimension) -> bool {
+    *dimension == Dimension::Overworld
 }
 
 impl PlayerRecord {
@@ -89,6 +116,7 @@ impl PlayerRecord {
             game_mode,
             previous_game_mode: None,
             table: vec![None; 9],
+            ender: vec![None; crate::menus::ENDER_SLOTS],
             menu: None,
             menu_serial: 0,
             location: None,
@@ -96,6 +124,8 @@ impl PlayerRecord {
             enchantment_seed: 0,
             respawn_bed: None,
             forced_spawn: false,
+            respawn_dimension: Dimension::Overworld,
+            attributes: Default::default(),
         }
     }
 
@@ -105,6 +135,7 @@ impl PlayerRecord {
             game_mode: GameMode::Creative,
             previous_game_mode: None,
             table: vec![None; 9],
+            ender: vec![None; crate::menus::ENDER_SLOTS],
             menu: None,
             menu_serial: 0,
             location: None,
@@ -112,6 +143,17 @@ impl PlayerRecord {
             enchantment_seed: 0,
             respawn_bed: None,
             forced_spawn: false,
+            respawn_dimension: Dimension::Overworld,
+            attributes: Default::default(),
+        }
+    }
+
+    /// Keeps what was moved in an open ender chest.
+    pub fn keep_ender_chest(&mut self) {
+        if let Some(menu) = &self.menu
+            && matches!(menu.kind, crate::menus::MenuKind::EnderChest { .. })
+        {
+            self.ender.clone_from(&menu.contents);
         }
     }
 
@@ -124,6 +166,7 @@ impl PlayerRecord {
         if world.is_nil()
             || player.is_nil()
             || self.table.len() != 9
+            || self.ender.len() != crate::menus::ENDER_SLOTS
             || self.experience > i32::MAX as u32
         {
             return Err(StoreError::Invalid("nil world or player UUID"));
@@ -135,6 +178,9 @@ impl PlayerRecord {
         {
             return Err(StoreError::Invalid("invalid saved player location"));
         }
+        if !self.attributes.valid() {
+            return Err(StoreError::Invalid("invalid saved player attributes"));
+        }
         serialize_payload(
             &StoredPlayerRecord {
                 schema: 2,
@@ -142,6 +188,8 @@ impl PlayerRecord {
                 enchantment_seed: self.enchantment_seed,
                 respawn_bed: self.respawn_bed,
                 forced_spawn: self.forced_spawn,
+                respawn_dimension: self.respawn_dimension,
+                attributes: self.attributes.lasting(),
                 location: self.location.clone(),
                 world,
                 game_mode: self.game_mode,
@@ -152,6 +200,14 @@ impl PlayerRecord {
                     .iter()
                     .map(|slot| encode_stack(slot, catalog))
                     .collect::<std::result::Result<_, _>>()?,
+                ender: if self.ender.iter().any(Option::is_some) {
+                    self.ender
+                        .iter()
+                        .map(|slot| encode_stack(slot, catalog))
+                        .collect::<std::result::Result<_, _>>()?
+                } else {
+                    Vec::new()
+                },
             },
             MAX_RECORD_BYTES,
         )
@@ -208,7 +264,20 @@ impl PlayerRecord {
         {
             return Err(StoreError::Invalid("invalid saved player location"));
         }
+        if !stored.attributes.valid() {
+            return Err(StoreError::Invalid("invalid saved player attributes"));
+        }
+        let ender = match stored.ender.len() {
+            0 => vec![None; crate::menus::ENDER_SLOTS],
+            crate::menus::ENDER_SLOTS => stored
+                .ender
+                .into_iter()
+                .map(|slot| decode_stack(slot, catalog))
+                .collect::<std::result::Result<_, _>>()?,
+            _ => return Err(StoreError::Invalid("an ender chest has 27 slots")),
+        };
         Ok(Self {
+            ender,
             inventory: stored.inventory.restore(player, catalog)?,
             game_mode: stored.game_mode,
             previous_game_mode: stored.previous_game_mode,
@@ -220,6 +289,8 @@ impl PlayerRecord {
             enchantment_seed: stored.enchantment_seed,
             respawn_bed: stored.respawn_bed,
             forced_spawn: stored.forced_spawn,
+            respawn_dimension: stored.respawn_dimension,
+            attributes: stored.attributes,
         })
     }
 }
@@ -297,6 +368,7 @@ mod tests {
                     game_mode: mode,
                     previous_game_mode: previous,
                     table: vec![None; 9],
+                    ender: vec![None; crate::menus::ENDER_SLOTS],
                     menu: None,
                     menu_serial: 0,
                     location: None,
@@ -304,6 +376,8 @@ mod tests {
                     enchantment_seed: 0,
                     respawn_bed: None,
                     forced_spawn: false,
+                    respawn_dimension: Dimension::Overworld,
+                    attributes: Default::default(),
                 };
                 let bytes = record.encode(world, player, &catalog).unwrap();
                 let restored = PlayerRecord::decode(&bytes, world, player, &catalog).unwrap();
@@ -413,8 +487,8 @@ mod tests {
             serde_json::from_slice(&record.encode(world, player, &catalog).unwrap()).unwrap();
         for (pointer, replacement) in [
             ("/schema", json!(3)),
-            ("/game_mode", json!("spectator")),
-            ("/previous_game_mode", json!("adventure")),
+            ("/game_mode", json!("builder")),
+            ("/previous_game_mode", json!("builder")),
             ("/inventory/schema", json!(1)),
             ("/inventory/protocol", json!(776)),
             ("/inventory/minecraft_version", json!("1.21.11")),

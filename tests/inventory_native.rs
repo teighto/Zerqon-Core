@@ -13,10 +13,16 @@ use zerqon_protocol::codec::{
 };
 use zerqon_world::{ChunkKey, MAX_PLAYER_RECORD_BYTES, PlayerKey, WorldStore};
 
+#[path = "fixtures/arsenal.rs"]
+mod arsenal;
+#[path = "fixtures/circuits.rs"]
+mod circuits;
 #[path = "fixtures/combat_live.rs"]
 mod combat_live;
 #[path = "fixtures/ignition.rs"]
 mod ignition;
+#[path = "fixtures/plugin_api.rs"]
+mod plugin_api;
 #[path = "fixtures/potion_session.rs"]
 mod potion_session;
 #[path = "fixtures/stonecutter.rs"]
@@ -65,7 +71,7 @@ impl Server {
                     .success()
             );
             std::fs::write(directory.join("eula.txt"), "eula=true\n").unwrap();
-            std::fs::write(directory.join("server.properties"),"server-ip=127.0.0.1\nserver-port=0\nmax-players=4\nonline-mode=false\nview-distance=1\nnetwork-compression-threshold=-1\n").unwrap();
+            std::fs::write(directory.join("server.properties"),"server-ip=127.0.0.1\nserver-port=0\nmax-players=4\nonline-mode=false\nview-distance=1\nnetwork-compression-threshold=-1\nspawn-protection=0\n").unwrap();
             std::fs::write(directory.join("server.settings"),"network_threads=2\nworld_threads=1\njava_plugins=false\nupdate_check=false\nspawn_mobs=false\nworld_sync_interval_ms=0\n").unwrap();
         }
         if let Some(mode) = mode {
@@ -96,6 +102,7 @@ impl Server {
             .unwrap();
         let stdout = child.stdout.take().unwrap();
         let (send, receive) = std::sync::mpsc::channel();
+        let (rule_sender, rule) = std::sync::mpsc::channel();
         let (line_sender, lines) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -104,6 +111,10 @@ impl Server {
                 }
                 if let Some((_, address)) = line.split_once("Listening on ") {
                     let _ = send.send(address.trim().to_owned());
+                }
+                if line.contains("respawn_radius") {
+                    let _ = rule_sender.send(());
+                    continue;
                 }
                 let _ = line_sender.send(line);
             }
@@ -116,6 +127,10 @@ impl Server {
                 panic!("server startup failed: {error}");
             }
         };
+        // Tests expect new players exactly at the world spawn.
+        let input = child.stdin.as_mut().unwrap();
+        writeln!(input, "gamerule respawn_radius 0").unwrap();
+        rule.recv_timeout(Duration::from_secs(20)).unwrap();
         Self {
             child,
             address,
@@ -181,6 +196,10 @@ struct Stack {
     damage: u32,
     enchantments: BTreeMap<i32, i32>,
     lore: Vec<String>,
+    /// Pattern and dye ids of a banner.
+    banner: Vec<(i32, i32)>,
+    /// The slots of a shulker box.
+    inside: Vec<Option<Stack>>,
 }
 #[derive(Debug, Clone)]
 struct Snapshot {
@@ -238,6 +257,8 @@ struct Client {
     food: Option<(i32, f32)>,
     dimension: String,
     others_worn: BTreeMap<i32, [Option<Stack>; 4]>,
+    /// Packets about bars, scores and teams.
+    board: Vec<(i32, Vec<u8>)>,
 }
 
 fn read_bool(body: &mut &[u8]) -> bool {
@@ -264,14 +285,20 @@ fn read_stack(data: &mut &[u8]) -> Option<Stack> {
     }
     assert!((1..=99).contains(&count));
     let item = get_varint(data).unwrap();
+    Some(read_components(data, item, count))
+}
+
+fn read_components(data: &mut &[u8], item: i32, count: i32) -> Stack {
     let added = get_varint(data).unwrap();
     let removed = get_varint(data).unwrap();
     assert_eq!(removed, 0);
+    let mut inside = Vec::new();
     let mut name = None;
     let mut damage = 0;
     let mut potion = None;
     let mut enchantments = BTreeMap::new();
     let mut lore = Vec::new();
+    let mut banner = Vec::new();
     for _ in 0..added {
         let kind = get_varint(data).unwrap();
         if kind == 53 {
@@ -284,6 +311,18 @@ fn read_stack(data: &mut &[u8]) -> Option<Stack> {
                 [0, 0, 0],
                 "expected a built-in potion"
             );
+            continue;
+        }
+        // Attribute modifiers with the usual line in the tooltip.
+        if kind == 16 {
+            for _ in 0..get_varint(data).unwrap() {
+                assert!((0..40).contains(&get_varint(data).unwrap()));
+                get_string(data, 256).unwrap();
+                take(data, 8).unwrap();
+                assert!((0..3).contains(&get_varint(data).unwrap()));
+                assert!((0..11).contains(&get_varint(data).unwrap()));
+                assert_eq!(get_varint(data).unwrap(), 0);
+            }
             continue;
         }
         if kind == 11 {
@@ -308,8 +347,67 @@ fn read_stack(data: &mut &[u8]) -> Option<Stack> {
             }
             continue;
         }
+        if kind == 77 {
+            for _ in 0..get_varint(data).unwrap() {
+                inside.push(read_bool(data).then(|| {
+                    let item = get_varint(data).unwrap();
+                    let count = get_varint(data).unwrap();
+                    read_components(data, item, count)
+                }));
+            }
+            continue;
+        }
+        if kind == 52 {
+            for _ in 0..get_varint(data).unwrap() {
+                let item = get_varint(data).unwrap();
+                let count = get_varint(data).unwrap();
+                inside.push(Some(read_components(data, item, count)));
+            }
+            continue;
+        }
+        if kind == 76 {
+            // The four sides of a pot.
+            for _ in 0..4 {
+                inside.push(read_bool(data).then(|| {
+                    let item = get_varint(data).unwrap();
+                    let count = get_varint(data).unwrap();
+                    read_components(data, item, count)
+                }));
+            }
+            continue;
+        }
+        if kind == 47 {
+            let _dyed_color = take(data, 4).unwrap();
+            continue;
+        }
+        if kind == 71 {
+            let _flight = get_varint(data).unwrap();
+            assert_eq!(get_varint(data).unwrap(), 0, "expected a plain rocket");
+            continue;
+        }
+        if kind == 75 {
+            let _base_color = get_varint(data).unwrap();
+            continue;
+        }
+        if kind == 19 {
+            let _repair_cost = get_varint(data).unwrap();
+            continue;
+        }
+        if kind == 74 {
+            for _ in 0..get_varint(data).unwrap() {
+                let pattern = get_varint(data).unwrap();
+                assert!(pattern > 0, "expected a registered banner pattern");
+                banner.push((pattern - 1, get_varint(data).unwrap()));
+            }
+            continue;
+        }
         if kind == 3 {
             damage = u32::try_from(get_varint(data).unwrap()).unwrap();
+            continue;
+        }
+        if kind == 0 {
+            // The only custom data that the tests give.
+            assert_eq!(take(data, 11).unwrap(), b"\x0a\x01\0\x05magic\x01\0");
             continue;
         }
         assert_eq!(kind, 6, "unexpected component in native test");
@@ -317,7 +415,7 @@ fn read_stack(data: &mut &[u8]) -> Option<Stack> {
         let length = u16::from_be_bytes(take(data, 2).unwrap().try_into().unwrap()) as usize;
         name = Some(String::from_utf8(take(data, length).unwrap().to_vec()).unwrap());
     }
-    Some(Stack {
+    Stack {
         item,
         count,
         potion,
@@ -325,7 +423,9 @@ fn read_stack(data: &mut &[u8]) -> Option<Stack> {
         damage,
         enchantments,
         lore,
-    })
+        banner,
+        inside,
+    }
 }
 
 impl Client {
@@ -427,6 +527,7 @@ impl Client {
             health: None,
             food: None,
             dimension: String::new(),
+            board: Vec::new(),
         };
         loop {
             let (id, body) = client.read().await;
@@ -491,6 +592,7 @@ impl Client {
     async fn inspect(&mut self, id: i32, body: &[u8]) {
         let mut view = body;
         match id {
+            9 | 100 | 108 | 111 | 112 => self.board.push((id, body.to_vec())),
             // A pickup can arrive while a different operation is reading
             // packets, including the chat reply used as a movement barrier.
             127 => {
@@ -521,7 +623,7 @@ impl Client {
             39 if body.first() == Some(&2) => self.raining = false,
             101 => {
                 let entity = get_varint(&mut view).unwrap();
-                if entity == self.entity && view.len()>4 && view.starts_with(&[6, 20]) {
+                if entity == self.entity && view.len() > 4 && view.starts_with(&[6, 20]) {
                     let pose = view[2];
                     view = &view[3..];
                     assert_eq!(take(&mut view, 2).unwrap(), [14, 11]);
@@ -556,7 +658,7 @@ impl Client {
             }
             106 => {
                 let health = f32::from_be_bytes(take(&mut view, 4).unwrap().try_into().unwrap());
-                assert!(health.is_finite() && (0.0..=20.0).contains(&health));
+                assert!(health.is_finite() && (0.0..=1024.0).contains(&health));
                 let food = get_varint(&mut view).unwrap();
                 assert!((0..=20).contains(&food));
                 let saturation =
@@ -604,11 +706,10 @@ impl Client {
                 self.dimension = get_string(&mut view, 32767).unwrap().to_owned();
                 take(&mut view, 8).unwrap();
                 let current = get_varint(&mut view).unwrap();
-                assert!(matches!(current, 0 | 1));
+                assert!((0..=3).contains(&current));
                 let previous = match get_varint(&mut view).unwrap() {
                     0 => None,
-                    1 => Some(0),
-                    2 => Some(1),
+                    value @ 1..=4 => Some(value - 1),
                     value => panic!("unsupported previous game mode {value}"),
                 };
                 read_bool(&mut view);
@@ -662,7 +763,7 @@ impl Client {
                     }
                     if actions & 4 != 0 {
                         let mode = get_varint(&mut view).unwrap();
-                        assert!(matches!(mode, 0 | 1));
+                        assert!((0..=3).contains(&mode));
                         entry.mode = Some(mode);
                     }
                     if actions & 8 != 0 {
@@ -742,9 +843,15 @@ impl Client {
                 assert_eq!(
                     count,
                     match self.menu_type {
-                        Some(2) => 63,
+                        Some(2 | 20) => 63,
+                        Some(11) => 41,
+                        Some(13) => 38,
+                        Some(15) => 39,
+                        Some(18 | 21) => 40,
+                        Some(6) => 45,
                         Some(5) => 90,
-                        Some(12) | None => 46,
+                        Some(7 | 12) | None => 46,
+                        Some(9) => 37,
                         Some(8 | 14 | 10 | 22) => 39,
                         Some(24) => 38,
                         other => panic!("unexpected menu type {other:?}"),
@@ -995,6 +1102,8 @@ fn stone(count: i32) -> Option<Stack> {
     Some(Stack {
         potion: None,
         lore: vec![],
+        banner: vec![],
+        inside: vec![],
         enchantments: BTreeMap::new(),
         item: 1,
         count,
@@ -1015,6 +1124,8 @@ fn item_stack(item: i32, count: i32) -> Option<Stack> {
     Some(Stack {
         potion: None,
         lore: vec![],
+        banner: vec![],
+        inside: vec![],
         enchantments: BTreeMap::new(),
         item,
         count,
@@ -1158,7 +1269,7 @@ async fn native_inventory_creative_clicks_give_swap_drop_and_restart() {
         assert!(client.action(5).await.slots[37].is_none());
         client.creative_stack(37, stone(20)).await;
         client.command("give Tester minecraft:stone 5").await;
-        client.chat_containing("Permission denied").await;
+        client.chat_containing("you do not have permission").await;
         server.command("op Tester");
         timeout(Duration::from_secs(5), async {
             loop {
@@ -1247,6 +1358,8 @@ async fn native_inventory_emits_original_codec_fixtures_and_preserves_typed_name
             potion: None,
             name: Some("Safe".into()),
             lore: vec![],
+            banner: vec![],
+            inside: vec![],
             damage: 0,
             enchantments: BTreeMap::new(),
         })
@@ -1345,7 +1458,7 @@ async fn inventory_rate_limit_keeps_connection_alive_and_give_requires_level_two
             let mut client = Client::join(&server.address, "Limited").await;
             client.command("give Limited stone 2").await;
             if level == 1 {
-                client.chat_containing("Permission denied").await;
+                client.chat_containing("you do not have permission").await;
             } else {
                 assert_eq!(client.sync().await.slots[36], stone(2));
             }
@@ -1857,12 +1970,9 @@ async fn native_tnt_falls_damages_entities_and_allows_survival_respawn() {
                     continue;
                 }
                 assert!(
-                    ![
-                        b"Command failed:".as_slice(),
-                        b"Permission denied".as_slice()
-                    ]
-                    .iter()
-                    .any(|message| body.windows(message.len()).any(|part| part == *message)),
+                    !["§c".as_bytes(), b"you do not have permission".as_slice()]
+                        .iter()
+                        .any(|message| body.windows(message.len()).any(|part| part == *message)),
                     "command {text:?} failed: {}",
                     String::from_utf8_lossy(&body)
                 );
@@ -1882,7 +1992,7 @@ async fn native_tnt_falls_damages_entities_and_allows_survival_respawn() {
         command(
             client,
             &format!("summon tnt {x}.5 72 0.5"),
-            "Summoned minecraft:tnt",
+            "Summoned new Primed TNT",
         )
         .await;
     }
@@ -2463,9 +2573,22 @@ async fn playable_survival_mining_placement_feeding_and_zombie_attack() {
         assert!(client.health.unwrap() > 0.0);
         client.command("tps").await;
         client.chat_containing("TPS").await;
+        let uuid = client.uuid;
         drop(client);
         server.stop().await;
         drop(server);
+        let counts = journal::page(directory.path(), "stats", uuid)["stats"].take();
+        let count = |kind: &str, name: &str| {
+            let kind = &counts[format!("minecraft:{kind}")];
+            kind[format!("minecraft:{name}")].as_i64().unwrap_or(0)
+        };
+        assert_eq!(count("mined", "grass_block"), 1, "{counts}");
+        assert_eq!(count("picked_up", "dirt"), 1, "{counts}");
+        assert_eq!(count("used", "dirt"), 1, "{counts}");
+        assert_eq!(count("used", "wheat"), 1, "{counts}");
+        assert_eq!(count("custom", "damage_dealt"), 10, "{counts}");
+        assert!(count("custom", "damage_taken") > 0, "{counts}");
+        assert!(count("custom", "walk_one_cm") > 0, "{counts}");
         let world = WorldStore::open(directory.path().join("worlds/world")).unwrap();
         assert!(
             world
@@ -2596,6 +2719,18 @@ async fn animals_breed_and_keep_baby_age_and_food_after_restart() {
                 .filter(|m| m.uuid != child_uuid)
                 .all(|m| m.age > 0 && m.love_ticks == 0)
         );
+        let counts = journal::page(directory.path(), "stats", uuid);
+        assert_eq!(
+            counts["stats"]["minecraft:custom"]["minecraft:animals_bred"],
+            1
+        );
+        let reached = journal::page(directory.path(), "advancements", uuid);
+        assert_eq!(reached["minecraft:husbandry/breed_an_animal"]["done"], true);
+        assert!(
+            reached["minecraft:husbandry/bred_all_animals"]["criteria"]["minecraft:cow"]
+                .is_string(),
+            "{reached}"
+        );
         let saved_player = saved_inventory_in_mode(directory.path(), uuid, "survival");
         assert_eq!(saved_count(&saved_player, "minecraft:wheat"), 1);
         let mut server = Server::start_in_mode(directory.path(), "survival");
@@ -2715,8 +2850,8 @@ async fn normal_world_building_interaction_and_real_item_pickup_persist() {
         console(&mut server,&format!("fill {} {} {} {} {} {} stone",x-3,y-1,z-3,x+6,y-1,z+9),"Successfully filled").await;
         // Contain the source so it cannot wash away the torch or move later drops.
         console(&mut server,&format!("fill {} {} {} {} {} {} stone",x+2,y,z-3,x+4,y,z-1),"Successfully filled").await;
-        console(&mut server,&format!("setblock {} {} {} {}",x+3,y,z-2,block_id("minecraft:water")),"Block set at").await;
-        console(&mut server,&format!("setblock {} {} {} {}",x+1,y,z,block_id("minecraft:chest")),"Block set at").await;
+        console(&mut server,&format!("setblock {} {} {} {}",x+3,y,z-2,block_id("minecraft:water")),"Changed the block at").await;
+        console(&mut server,&format!("setblock {} {} {} {}",x+1,y,z,block_id("minecraft:chest")),"Changed the block at").await;
         client.creative_stack(36,stack("minecraft:stone",1)).await;
         place(&mut client,[x+2,y-1,z],601).await;assert_eq!(client.block_updates.get(&[x+2,y,z]),Some(&block_id("minecraft:stone")));
         client.creative_stack(36,stack("minecraft:oak_door",1)).await;
@@ -2752,7 +2887,7 @@ async fn normal_world_building_interaction_and_real_item_pickup_persist() {
         let cobble=items.item_id("minecraft:cobblestone").unwrap().0 as i32;
         confirm_pickup(&mut collector,cobble,0,3).await;
         assert_eq!(real_count(&full.snapshot,cobble),2304);
-        let dirt=[x+1,y,z+4];console(&mut server,&format!("setblock {} {} {} {}",dirt[0],dirt[1],dirt[2],block_id("minecraft:dirt")),"Block set at").await;
+        let dirt=[x+1,y,z+4];console(&mut server,&format!("setblock {} {} {} {}",dirt[0],dirt[1],dirt[2],block_id("minecraft:dirt")),"Changed the block at").await;
         collector.send(41,&destroy_body(0,dirt,608)).await;ack(&mut collector,608).await;tokio::time::sleep(Duration::from_millis(850)).await;
         collector.send(41,&destroy_body(3,dirt,609)).await;ack(&mut collector,609).await;
         let dirt_item=items.item_id("minecraft:dirt").unwrap().0 as i32;
@@ -2895,7 +3030,8 @@ async fn playable_workbench_shared_storage_break_and_restart() {
         client.send(41, &destroy_body(0, barrel, 714)).await;
         client.ordered_snapshot().await;
         assert_eq!(client.block_updates[&barrel], 0);
-        let moved = [-2.5_f64, 64.0, 0.5];
+        // Out of reach of the diamonds that fell out of the barrel.
+        let moved = [-2.5_f64, 64.0, -0.5];
         let mut movement = Vec::new();
         for coordinate in moved {
             movement.extend_from_slice(&coordinate.to_be_bytes());
@@ -2940,7 +3076,7 @@ async fn playable_workbench_shared_storage_break_and_restart() {
         client.close_menu().await;
         assert_eq!(real_count(&client.snapshot, id("wooden_pickaxe")), 1);
         client.command("gamemode survival").await;
-        client.chat_containing("Permission denied").await;
+        client.chat_containing("you do not have permission").await;
         server.command("gamemode survival Menus");
         assert_eq!(client.next_abilities().await.flags, 0);
         server.command("give Menus oak_planks 3");
@@ -3501,7 +3637,7 @@ async fn nether_portal_lights_links_both_ways_and_restores_dimension_after_resta
         // shapes. A random portal may stand right above lava. Prepare the
         // whole query volume and center the piglin inside the cleared area.
         let [sx, sy, sz] = arrival.map(|c| c.floor() as i32);
-        for (bottom, top, block) in [(sy - 1, sy - 1, "stone"), (sy, sy + 2, "air")] {
+        for (bottom, top, block) in [(sy - 1, sy + 2, "glass"), (sy, sy + 2, "air")] {
             client
                 .command(&format!(
                     "fill {} {bottom} {} {} {top} {} {block}",
@@ -3539,8 +3675,7 @@ async fn nether_portal_lights_links_both_ways_and_restores_dimension_after_resta
                     124 => {
                         let reply = String::from_utf8_lossy(&body);
                         assert!(
-                            !reply.contains("Command failed")
-                                && !reply.contains("Permission denied"),
+                            !reply.contains("§c") && !reply.contains("you do not have permission"),
                             "{reply}"
                         );
                     }
@@ -3633,7 +3768,7 @@ async fn nether_portal_lights_links_both_ways_and_restores_dimension_after_resta
                 gate[0], gate[1], gate[2]
             ))
             .await;
-        client.chat_containing("Block set").await;
+        client.chat_containing("Changed the block at").await;
         until(&mut client, "end portal in nether", |c| {
             c.block_updates.get(&gate) == Some(&end_portal)
         })
@@ -4165,3 +4300,27 @@ mod feedback;
 
 #[path = "fixtures/admin_commands.rs"]
 mod admin_commands;
+
+#[path = "fixtures/commands.rs"]
+mod commands;
+
+#[path = "fixtures/containers.rs"]
+mod containers;
+
+#[path = "fixtures/attributes.rs"]
+mod attributes;
+
+#[path = "fixtures/falls.rs"]
+mod falls;
+
+#[path = "fixtures/chunks.rs"]
+mod chunks;
+
+#[path = "fixtures/spawn_guard.rs"]
+mod spawn_guard;
+
+#[path = "fixtures/journal.rs"]
+mod journal;
+
+#[path = "fixtures/dialogs.rs"]
+mod dialogs;

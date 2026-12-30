@@ -7,6 +7,26 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path};
 
+/// Dyes in the order of their ids.
+pub const DYE_NAMES: [&str; 16] = [
+    "white",
+    "orange",
+    "magenta",
+    "light_blue",
+    "yellow",
+    "lime",
+    "pink",
+    "gray",
+    "light_gray",
+    "cyan",
+    "purple",
+    "blue",
+    "brown",
+    "green",
+    "red",
+    "black",
+];
+
 pub(crate) const MAX_EFFECTS: usize = 64;
 pub(crate) const MAX_LAYERS: usize = 16;
 pub(crate) const MAX_EXPLOSIONS: usize = 256;

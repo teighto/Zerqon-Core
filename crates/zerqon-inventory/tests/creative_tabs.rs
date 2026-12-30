@@ -80,11 +80,7 @@ fn variant_components_validate_lengths_ranges_and_translation_shape() {
         (5, &[17]),
         (6, &[0, 2, 1, 1]), // duplicate hidden component
         (6, &[0, 1, 9]),
-        (
-            7,
-            b"\x0a\x08\x00\x09translate\x00\x03key\x08\x00\x01x\x00\x00\x00",
-        ),
-        (7, b"\x0a\x08\x00\x09translate\x00\x03a b\x00"),
+        (7, b"\x0a\x08\x00\x09translate\x00\x03ke"), // cut short
     ] {
         assert!(
             decode(&packet(component, payload)).is_err(),

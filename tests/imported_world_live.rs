@@ -41,10 +41,14 @@ impl Server {
         );
         let output = server.0.stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
+        let (rule_sender, rule) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 if std::env::var_os("ZERQON_TEST_ECHO").is_some() {
                     eprintln!("server: {line}");
+                }
+                if line.contains("respawn_radius") {
+                    let _ = rule_sender.send(());
                 }
                 if let Some((_, address)) = line.split_once("Listening on ") {
                     let _ = tx.send(address.trim().to_owned());
@@ -54,6 +58,10 @@ impl Server {
         let address = rx
             .recv_timeout(Duration::from_secs(30))
             .expect("server listening");
+        // This test expects new players exactly at the world spawn.
+        let input = server.0.stdin.as_mut().unwrap();
+        writeln!(input, "gamerule respawn_radius 0").unwrap();
+        rule.recv_timeout(Duration::from_secs(30)).unwrap();
         (server, address)
     }
     async fn stop(&mut self) {

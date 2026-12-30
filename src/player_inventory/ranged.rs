@@ -25,6 +25,14 @@ pub(crate) struct Recovery {
 }
 
 impl Recovery {
+    /// An arrow that no player shot, but anyone may pick up.
+    pub fn unowned(service: &Arc<InventoryService>, stack: ItemStack) -> Self {
+        Self {
+            service: Arc::downgrade(service),
+            stack,
+        }
+    }
+
     pub fn touches(feet: [f64; 3], point: [f64; 3]) -> bool {
         (feet[0] - point[0]).abs() <= 1.3
             && (feet[2] - point[2]).abs() <= 1.3
@@ -48,7 +56,7 @@ impl Recovery {
         let (batch, inserted) = service
             .change_with_result(session, None, move |inv, catalog| {
                 if inv.0.record.menu.is_some()
-                    || inv.0.record.game_mode != GameMode::Survival
+                    || !inv.0.record.game_mode.mortal()
                     || !players.is_alive(uuid, id)?
                     || !players.snapshot_of(uuid)?.is_some_and(|p| {
                         p.id == id
@@ -157,10 +165,12 @@ pub(crate) struct Draw {
     sounds: u8,
     infinity: bool,
     multi: bool,
-    unbreaking: u8,
 }
 
 impl Draw {
+    pub fn weapon(&self) -> &ItemStack {
+        &self.stack
+    }
     pub fn loaded(&self) -> bool {
         !self.loaded.is_empty()
     }
@@ -320,7 +330,7 @@ impl InventoryHandle {
                 {
                     return Ok(false);
                 }
-                if inv.0.record.game_mode == GameMode::Survival {
+                if inv.0.record.game_mode.mortal() {
                     let rest = (stack.count() > 1)
                         .then(|| stack.with_count(stack.count() - 1))
                         .transpose()?;
@@ -346,27 +356,9 @@ impl InventoryHandle {
                 let Some(chest) = inv.slots()[6].as_ref() else {
                     return Ok(false);
                 };
-                if inv.0.record.game_mode != GameMode::Survival
+                if !inv.0.record.game_mode.mortal()
                     || !players.gliding(uuid)?
                     || catalog.item(chest.item())?.key != "minecraft:elytra"
-                {
-                    return Ok(false);
-                }
-                let unbreaking = chest
-                    .patch()
-                    .added()
-                    .values()
-                    .find_map(|v| match v {
-                        ComponentValue::Enchantments(map) => {
-                            map.get("minecraft:unbreaking").copied()
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                if unbreaking > 0
-                    && !Uuid::new_v4()
-                        .as_u128()
-                        .is_multiple_of(1 + u128::from(unbreaking))
                 {
                     return Ok(false);
                 }
@@ -419,7 +411,7 @@ impl InventoryHandle {
             _ => Vec::new(),
         };
         if loaded.is_empty()
-            && inv.0.record.game_mode == GameMode::Survival
+            && inv.0.record.game_mode.mortal()
             && find_ammo(inv, catalog, crossbow).is_none()
         {
             return Ok(None);
@@ -463,7 +455,6 @@ impl InventoryHandle {
             flame: !crossbow && level("minecraft:flame") > 0,
             infinity: !crossbow && level("minecraft:infinity") > 0,
             multi: crossbow && level("minecraft:multishot") > 0,
-            unbreaking: level("minecraft:unbreaking").min(3),
             pierce: if crossbow {
                 level("minecraft:piercing").min(4)
             } else {
@@ -491,7 +482,7 @@ impl InventoryHandle {
                 else {
                     return Ok(None);
                 };
-                let survival = source.mode == GameMode::Survival;
+                let survival = source.mode.mortal();
                 let mut bow = draw.stack.clone();
                 let mut paid = None;
                 let ammo = if draw.loaded() {
@@ -551,12 +542,6 @@ impl InventoryHandle {
                             } else {
                                 1
                             }
-                        })
-                        .filter(|_| {
-                            draw.unbreaking == 0
-                                || Uuid::new_v4()
-                                    .as_u128()
-                                    .is_multiple_of(1 + u128::from(draw.unbreaking))
                         })
                         .count() as u32;
                     if wear == 0 {

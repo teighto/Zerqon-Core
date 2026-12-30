@@ -313,6 +313,8 @@ pub(crate) struct Transactions {
     policy: GenerationPolicy,
     failed: Arc<AtomicBool>,
     deferred: Arc<AtomicBool>,
+    /// Nothing reaches the disk by itself while this is off.
+    autosave: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
     sync_lock: Arc<Mutex<()>>,
     tables: Tables,
@@ -450,6 +452,7 @@ impl Transactions {
             policy,
             failed: Arc::new(AtomicBool::new(false)),
             deferred: Arc::new(AtomicBool::new(false)),
+            autosave: Arc::new(AtomicBool::new(true)),
             dirty: Arc::new(AtomicBool::new(false)),
             sync_lock: Arc::new(Mutex::new(())),
             tables: Tables::of(crate::Dimension::Overworld),
@@ -481,6 +484,7 @@ impl Transactions {
             policy: GenerationPolicy::NativeFlat,
             failed: Arc::clone(&self.failed),
             deferred: Arc::clone(&self.deferred),
+            autosave: Arc::clone(&self.autosave),
             dirty: Arc::clone(&self.dirty),
             sync_lock: Arc::clone(&self.sync_lock),
             tables,
@@ -594,6 +598,14 @@ impl Transactions {
 
     pub(crate) fn set_deferred(&self, deferred: bool) {
         self.deferred.store(deferred, Ordering::Release);
+    }
+
+    pub(crate) fn autosave(&self) -> bool {
+        self.autosave.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_autosave(&self, on: bool) -> bool {
+        self.autosave.swap(on, Ordering::AcqRel)
     }
 
     pub(crate) fn sync(&self) -> Result<bool, WorldError> {
@@ -1107,7 +1119,7 @@ impl Transactions {
         // independent reader latches failure later; records still commit atomically.
         self.healthy()?;
         transaction.set_two_phase_commit(true);
-        let deferred = self.deferred.load(Ordering::Acquire);
+        let deferred = self.deferred.load(Ordering::Acquire) || !self.autosave();
         if deferred {
             transaction
                 .set_durability(Durability::None)

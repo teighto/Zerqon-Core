@@ -38,5 +38,30 @@ public final class FireFacts {
             data[id / 4] |= (byte) (flags << ((id % 4) * 2));
         }
         Files.write(Path.of(args[0]), data);
+        Files.write(Path.of(args[1]), odds());
+    }
+
+    private static int odds(Object fire, String name, BlockState state) throws Exception {
+        var method = FireBlock.class.getDeclaredMethod(name, BlockState.class);
+        method.setAccessible(true);
+        return (int) method.invoke(fire, state);
+    }
+
+    // The number of kinds, then how easily each catches fire, burns away and
+    // is lit by lava, then the kind of every state.
+    private static byte[] odds() throws Exception {
+        var kinds = new java.util.LinkedHashMap<java.util.List<Integer>, Integer>();
+        var states = new java.io.ByteArrayOutputStream();
+        for (var state : Block.BLOCK_STATE_REGISTRY) {
+            if (Block.getId(state) != states.size()) throw new IllegalStateException("Sparse state IDs");
+            var kind = java.util.List.of(odds(Blocks.FIRE, "getIgniteOdds", state),
+                odds(Blocks.FIRE, "getBurnOdds", state), state.ignitedByLava() ? 1 : 0);
+            states.write(kinds.computeIfAbsent(kind, key -> kinds.size()));
+        }
+        var result = new java.io.ByteArrayOutputStream();
+        result.write(kinds.size());
+        for (var kind : kinds.keySet()) for (int value : kind) result.write(value);
+        states.writeTo(result);
+        return result.toByteArray();
     }
 }

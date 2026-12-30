@@ -35,6 +35,24 @@ pub fn wear_tool(catalog: &ItemCatalog, stack: &ItemStack) -> Result<Slot, ItemE
     wear_item(catalog, stack, 1)
 }
 
+/// Unbreaking gives each point of damage a chance to miss the item.
+fn unspared(catalog: &ItemCatalog, stack: &ItemStack, amount: u32) -> Result<u32, ItemError> {
+    let level = catalog
+        .effective_component(stack, "minecraft:enchantments")?
+        .and_then(|levels| levels.get("minecraft:unbreaking")?.as_u64())
+        .unwrap_or(0) as f64;
+    if level == 0.0 {
+        return Ok(amount);
+    }
+    let spared = if catalog.armor(stack.item()).is_some() {
+        2.0 * level / (5.0 + 5.0 * level)
+    } else {
+        level / (1.0 + level)
+    };
+    let hits = |_: &u32| f64::from(uuid::Uuid::new_v4().as_fields().0) / 4_294_967_296.0 >= spared;
+    Ok((0..amount.min(4096)).filter(hits).count() as u32)
+}
+
 pub fn wear_item(catalog: &ItemCatalog, stack: &ItemStack, amount: u32) -> Result<Slot, ItemError> {
     let maximum = catalog.effective_component(stack, "minecraft:max_damage")?;
     let damage = catalog.effective_component(stack, "minecraft:damage")?;
@@ -49,6 +67,10 @@ pub fn wear_item(catalog: &ItemCatalog, stack: &ItemStack, amount: u32) -> Resul
     let damage = damage
         .as_u64()
         .ok_or(ItemError::Invalid("invalid item damage"))?;
+    let amount = unspared(catalog, stack, amount)?;
+    if amount == 0 {
+        return Ok(Some(stack.clone()));
+    }
     let next = damage
         .checked_add(u64::from(amount))
         .ok_or(ItemError::Invalid("item damage overflow"))?;

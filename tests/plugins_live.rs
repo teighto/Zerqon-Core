@@ -45,8 +45,12 @@ impl Server {
         );
         let output = server.0.stdout.take().unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
+        let (rule_sender, rule) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if line.contains("respawn_radius") {
+                    let _ = rule_sender.send(());
+                }
                 if let Some((_, address)) = line.split_once("Listening on ") {
                     let _ = sender.send(address.trim().to_owned());
                 }
@@ -55,6 +59,10 @@ impl Server {
         let address = receiver
             .recv_timeout(Duration::from_secs(30))
             .expect("test server did not start");
+        // Tests expect new players exactly at the world spawn.
+        let input = server.0.stdin.as_mut().unwrap();
+        writeln!(input, "gamerule respawn_radius 0").unwrap();
+        rule.recv_timeout(Duration::from_secs(20)).unwrap();
         (server, address)
     }
 
@@ -549,8 +557,11 @@ async fn paper_read_models_observe_real_players_worlds_and_once_only_join_quit_e
     operator
         .reply(
             &format!("read0 other-message {}", ordinary.uuid),
-            "other message rejected",
+            "message sent",
         )
+        .await;
+    ordinary
+        .until(|packet| packet[0] == 124 && String::from_utf8_lossy(packet).contains("for CONSOLE"))
         .await;
     ordinary.reply("read0 lookup Li", "LiveOp").await;
     let world = operator.response("read0 world").await;
@@ -1043,10 +1054,7 @@ async fn compiled_plugins_tpsbar_permissions_and_saved_world_survive_restart() {
     let (mut client, chunks) = Client::join(&address, "LiveOp").await;
     assert_eq!(saved_block(&chunks), 0);
     client
-        .reply(
-            "plugins",
-            "Rust: hello (enabled); Java: hello-java (enabled)",
-        )
+        .reply("plugins", "Plugins (2): §ahello§f, §ahello-java")
         .await;
     client
         .reply("hello", "Hello, LiveOp! This plugin is written in Rust.")
@@ -1075,15 +1083,15 @@ async fn compiled_plugins_tpsbar_permissions_and_saved_world_survive_restart() {
         .await;
     assert_eq!(&remove[1..17], &id);
     let (mut guest, _) = Client::join(&address, "Guest").await;
-    guest.reply("setblock 0 64 0 1", "Permission denied").await;
-    guest.reply("stop", "Permission denied").await;
+    guest
+        .reply("setblock 0 64 0 1", "you do not have permission")
+        .await;
+    guest.reply("stop", "you do not have permission").await;
     drop(guest);
     client
-        .reply("setblock 0 64 0 1", "Block set at 0 64 0")
+        .reply("setblock 0 64 0 1", "Changed the block at 0, 64, 0")
         .await;
-    client
-        .reply("setblock 0 64 0 2147483647", "Command failed:")
-        .await;
+    client.reply("setblock 0 64 0 2147483647", "§c").await;
     drop(client);
     server.stop().await;
     let (mut restarted, address) = Server::start(directory.path(), &data);
@@ -1181,8 +1189,10 @@ async fn two_clients_replicate_tab_entities_motion_visibility_and_departures() {
     setup(directory.path(), &root);
     let (mut server, address) = Server::start(directory.path(), &data);
     let (mut first, _) = Client::join(&address, "CONSOLE").await;
-    first.reply("stop", "Permission denied").await;
-    first.reply("setblock 0 64 0 1", "Permission denied").await;
+    first.reply("stop", "you do not have permission").await;
+    first
+        .reply("setblock 0 64 0 1", "you do not have permission")
+        .await;
     refused_duplicate(&address, "console").await;
     first.reply("version", "Zerqon").await;
     let (mut second, _) = Client::join(&address, "Peer").await;
@@ -1257,7 +1267,7 @@ async fn two_clients_replicate_tab_entities_motion_visibility_and_departures() {
         tab_removed |= removes_tab(&packet, second_uuid);
     }
     assert!(entity_removed && tab_removed);
-    first.reply("list", "Players (1): CONSOLE").await;
+    first.reply("list", "There are 1 of a max of").await;
     let reconnect_mark = first.observed.len();
     let (mut reconnected, _) = Client::join(&address, "Peer").await;
     assert_eq!(reconnected.uuid, second_uuid);
@@ -1271,7 +1281,7 @@ async fn two_clients_replicate_tab_entities_motion_visibility_and_departures() {
     reconnected
         .until(|packet| spawned_entity(packet) == Some((first_id, first_uuid)))
         .await;
-    first.reply("list", "Players (2):").await;
+    first.reply("list", "There are 2 of a max of").await;
     assert!(
         !first.observed[reconnect_mark..]
             .iter()
@@ -1302,10 +1312,10 @@ async fn summoned_mob_has_real_motion_damage_and_persisted_lifecycle() {
     let (mut first, _) = Client::join(&address, "LiveOp").await;
     let (mut second, _) = Client::join(&address, "Guest").await;
     second
-        .reply("summon pig 2.5 64 0.5", "Permission denied")
+        .reply("summon pig 2.5 64 0.5", "you do not have permission")
         .await;
     first
-        .reply("summon pig 2.5 64 0.5", "Summoned minecraft:pig")
+        .reply("summon pig 2.5 64 0.5", "Summoned new Pig")
         .await;
     let pig = first.mob(101).await;
     let peer_pig = second.mob(101).await;
@@ -1378,10 +1388,10 @@ async fn summoned_mob_has_real_motion_damage_and_persisted_lifecycle() {
             .as_i64()
             .unwrap() as i32;
     first
-        .reply("summon cow 5.5 64 5.5", "Summoned minecraft:cow")
+        .reply("summon cow 5.5 64 5.5", "Summoned new Cow")
         .await;
     first
-        .reply("summon zombie -5.5 64 5.5", "Summoned minecraft:zombie")
+        .reply("summon zombie -5.5 64 5.5", "Summoned new Zombie")
         .await;
     let cow = first.mob(cow_kind).await;
     let zombie = first.mob(zombie_kind).await;
@@ -1536,7 +1546,7 @@ async fn failed_mob_shutdown_save_still_disables_plugins_and_terminates_java() {
     );
     let (mut client, _) = Client::join(&address, "LiveOp").await;
     client
-        .reply("summon pig 2.5 64 0.5", "Summoned minecraft:pig")
+        .reply("summon pig 2.5 64 0.5", "Summoned new Pig")
         .await;
     let pig = client.mob(101).await;
     client

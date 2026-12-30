@@ -74,7 +74,12 @@ async fn mob_sounds_on_the_wire_reach_invoker_and_witness() {
         witness.observed.clear();
         attacker.attack(mob.id).await;
         attacker.attack(mob.id).await;
-        let hit = "minecraft:entity.player.attack.strong";
+        // A full swing of a sword on the ground sweeps.
+        let hit = if species == "chicken" {
+            "minecraft:entity.player.attack.sweep"
+        } else {
+            "minecraft:entity.player.attack.strong"
+        };
         for client in [&mut attacker, &mut witness] {
             client
                 .until(|p| sound(p) == Some((sound_id(hit), 7, actor)))

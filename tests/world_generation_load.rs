@@ -6,6 +6,7 @@ mod entity_packets;
 #[allow(dead_code)]
 #[path = "../src/game_data.rs"]
 mod game_data;
+#[allow(dead_code)]
 #[path = "../src/game_mode.rs"]
 mod game_mode;
 #[path = "../src/world_generation.rs"]

@@ -56,7 +56,7 @@ impl Players {
     pub(crate) fn archer(&self, (uuid, id): (Uuid, i32)) -> Result<Option<Archer>, PlayerError> {
         let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         Ok(inner.get(&uuid).and_then(|p| {
-            let (mode, eye) = p.combat_pose(id)?;
+            let (mode, eye, _) = p.combat_pose(id)?;
             (p.travel.is_none() && p.guard.raised.is_none()).then(|| Archer {
                 dimension: p.dimension,
                 mode,
@@ -87,13 +87,24 @@ impl Players {
 
     pub(crate) fn bow_sound(
         &self,
-        (uuid, id): (Uuid, i32),
+        owner: (Uuid, i32),
         name: &str,
         pitch: f32,
     ) -> Result<(), PlayerError> {
-        let Some(packet) =
-            entity_packets::sound_entity(name, 7, id, 1., pitch, Uuid::new_v4().as_u128() as i64)
-        else {
+        self.item_sound(owner, name, [1.0, pitch], true)
+    }
+
+    /// A sound of an item in the hands of a player. The game of the player
+    /// makes some of them itself.
+    pub(crate) fn item_sound(
+        &self,
+        (uuid, id): (Uuid, i32),
+        name: &str,
+        [volume, pitch]: [f32; 2],
+        everyone: bool,
+    ) -> Result<(), PlayerError> {
+        let seed = Uuid::new_v4().as_u128() as i64;
+        let Some(packet) = entity_packets::sound_entity(name, 7, id, volume, pitch, seed) else {
             return Ok(());
         };
         let packet = Bytes::from(packet);
@@ -102,7 +113,10 @@ impl Players {
             return Ok(());
         };
         for player in inner.values().filter(|p| {
-            p.active && p.dimension == owner.dimension && self.visible(p.position, owner.position)
+            p.active
+                && (everyone || p.id != id)
+                && p.dimension == owner.dimension
+                && self.visible(p.position, owner.position)
         }) {
             enqueue(player, vec![packet.clone()]);
         }
@@ -124,12 +138,15 @@ pub(crate) struct ArrowHit<'a> {
 
 impl Player {
     fn arrow_effect(&mut self, ammo: &ArrowAmmo, packets: &mut Vec<Bytes>) {
+        let max = self.max_health();
         let mut apply = |kind: u8, level: u8, ticks: i32| {
             if self.health <= 0.0 {
                 return;
             }
             match kind {
-                5 => self.health = (self.health + (2u32 << level.min(10)) as f32).min(20.0),
+                5 => {
+                    self.health = (self.health + (2u32 << level.min(10)) as f32).min(max);
+                }
                 6 => {
                     self.health =
                         (self.health - self.reduce_damage((3u32 << level.min(10)) as f32)).max(0.0)
@@ -205,7 +222,7 @@ impl WorldPlayers {
                 p.active
                     && p.dimension == self.dimension
                     && p.health > 0.0
-                    && p.game_mode == GameMode::Survival
+                    && p.game_mode.mortal()
                     && p.travel.is_none()
             })
             .map(|p| {
@@ -216,6 +233,10 @@ impl WorldPlayers {
     }
 
     pub(crate) fn arrow_hit(&self, id: i32, hit: ArrowHit<'_>) -> Result<bool, PlayerError> {
+        self.land_arrow(id, hit, false)
+    }
+
+    fn land_arrow(&self, id: i32, hit: ArrowHit<'_>, decided: bool) -> Result<bool, PlayerError> {
         let mut inner = self
             .players
             .inner
@@ -227,15 +248,60 @@ impl WorldPlayers {
                 && p.active
                 && p.dimension == self.dimension
                 && p.health > 0.0
-                && p.game_mode == GameMode::Survival
+                && p.game_mode.mortal()
                 && p.travel.is_none()
         }) else {
             return Ok(false);
         };
-        if (!hit.piercing && target.block_with_shield(hit.source, hit.damage, false))
-            || now < target.invulnerable_until
-        {
+        let cause = match hit.ammo {
+            ArrowAmmo::Rocket(_) => "minecraft:fireworks",
+            _ => "minecraft:arrow",
+        };
+        // Without an owner a dispenser shot it.
+        let shooter = Some(hit.shooter.0).filter(|shooter| !shooter.is_nil());
+        let by = shooter.map(|_| crate::deeds::Being::player(hit.source));
+        if !hit.piercing && target.block_with_shield(hit.source, hit.damage, false) {
+            let blow = super::tally::blow(cause, hit.damage, None, by);
+            self.players.tell_hit(target, shooter, blow);
             return Ok(false);
+        }
+        if now < target.invulnerable_until {
+            return Ok(false);
+        }
+        if !decided && self.players.hits_wait() {
+            let (world, ammo, name) = (self.clone(), hit.ammo.clone(), hit.name.to_owned());
+            let ArrowHit {
+                shooter,
+                source,
+                velocity,
+                damage,
+                punch,
+                flame,
+                ..
+            } = hit;
+            self.players.hold_hit(super::Hit {
+                victim: (target.identity.uuid, id),
+                cause: "projectile",
+                amount: damage,
+                attacker: Some(shooter.1),
+                land: Box::new(move |_, damage| {
+                    let hit = ArrowHit {
+                        shooter,
+                        name: &name,
+                        source,
+                        velocity,
+                        damage,
+                        punch,
+                        // A shield has already been asked.
+                        piercing: true,
+                        flame,
+                        ammo: &ammo,
+                    };
+                    world.land_arrow(id, hit, true)?;
+                    Ok(())
+                }),
+            })?;
+            return Ok(true);
         }
         let rocket = matches!(hit.ammo, ArrowAmmo::Rocket(_));
         let protection = if rocket {
@@ -244,7 +310,11 @@ impl WorldPlayers {
             target.armor.projectile_protection
         };
         let damage = wear_armor_with(target, hit.damage, protection);
+        let before = target.health;
         target.health = (target.health - damage).max(0.);
+        let taken = Some(before - target.health);
+        let blow = super::tally::blow(cause, hit.damage, taken, by.clone());
+        self.players.tell_hit(target, shooter, blow);
         target.invulnerable_until = now + std::time::Duration::from_millis(500);
         target.hunger.exhaust(0.1);
         if hit.flame && !target.effects.has(11) {
@@ -283,6 +353,8 @@ impl WorldPlayers {
             }
         });
         if let Some(message) = &death {
+            target.killer = Some(hit.name.to_string());
+            target.slayer = by;
             own.push(crate::blast_packets::combat_kill(id, message).into());
         }
         enqueue(target, own);
@@ -313,9 +385,7 @@ impl WorldPlayers {
         }
         drop(inner);
         if let Some(message) = death {
-            tracing::info!("[Chat] {message}");
-            self.players
-                .broadcast(crate::packets::system_chat(&message).into())?;
+            self.players.announce_death(&message)?;
         }
         Ok(true)
     }

@@ -113,15 +113,20 @@ fn timed_protection_against_water_lava_and_falls_actually_expires() {
         },
     )];
     players.environment_tick(&sample).unwrap();
-    assert!(
-        !players
-            .damage(handle.uuid, 8.0, "fall", "minecraft:fall", false)
-            .unwrap()
-    );
+    let blocks = zerqon_blocks::Catalog::embedded().unwrap();
+    let stone = blocks
+        .resolve("minecraft:stone", &Default::default())
+        .unwrap();
+    let fall = || {
+        let stone = blocks.state(stone).unwrap();
+        players.fall_damage(handle.uuid, stone, 11.0).unwrap()
+    };
+    assert_eq!(fall(), 0.0);
     assert_eq!(handle.health().unwrap(), 20.0);
     assert_eq!(players.inner.lock().unwrap()[&handle.uuid].air, 300);
     players.hunger_tick().unwrap();
     players.environment_tick(&sample).unwrap();
+    assert_eq!(fall(), 8.0);
     assert_eq!(handle.health().unwrap(), 16.0);
     assert_eq!(players.inner.lock().unwrap()[&handle.uuid].air, 299);
 }
@@ -146,7 +151,9 @@ fn absorbed_damage_is_spent_after_resistance_and_not_refilled_by_relogin() {
     ] {
         state.add(e);
     }
-    assert_eq!(state.attack(5.0), 7.0);
+    let mut sheet = Sheet::default();
+    state.modify(&mut sheet);
+    assert_eq!(sheet.value(a::ATTACK_DAMAGE), 1.0 + 6.0 - 4.0);
     assert_eq!(state.reduce(2.5), 0.);
     assert_eq!(state.absorption, 2.);
     let mut restored: Effects =

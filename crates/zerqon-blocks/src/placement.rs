@@ -1,7 +1,10 @@
 use crate::{Aabb, BlockKind, Catalog, Direction, Error, Position, State, StateId};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 mod growth;
+mod nature;
+mod vanilla;
+pub use nature::{Climate, Outcome, Surroundings, Weather};
 
 pub trait BlockView {
     /// Read a stable snapshot; unavailable chunks must return `None`.
@@ -33,6 +36,8 @@ pub struct Interaction<'a> {
     pub eye: [f64; 3],
     pub block_range: f64,
     pub creative: bool,
+    /// May use command blocks and the other tools of operators.
+    pub operator: bool,
     pub bounds: Bounds,
     pub blockers: &'a [Aabb],
 }
@@ -41,7 +46,8 @@ pub struct Placement<'a> {
     pub clicked: Position,
     pub face: Direction,
     pub local_hit: [f32; 3],
-    pub facing: Direction,
+    /// Yaw and pitch of the player in degrees.
+    pub look: [f32; 2],
     pub item: u32,
     pub secondary_use: bool,
     pub properties: &'a BTreeMap<String, String>,
@@ -56,6 +62,7 @@ pub struct BlockChange {
 
 #[derive(Debug)]
 pub struct EditPlan {
+    target: Option<Position>,
     reads: Vec<(Position, StateId)>,
     changes: Vec<BlockChange>,
 }
@@ -63,6 +70,7 @@ pub struct EditPlan {
 impl EditPlan {
     pub fn unchanged() -> Self {
         Self {
+            target: None,
             reads: Vec::new(),
             changes: Vec::new(),
         }
@@ -71,6 +79,11 @@ impl EditPlan {
     pub fn reads(&self) -> &[(Position, StateId)] {
         &self.reads
     }
+    /// The cell that takes the item of a placement; other changes follow from it.
+    pub fn target(&self) -> Option<Position> {
+        self.target
+    }
+
     pub fn changes(&self) -> &[BlockChange] {
         &self.changes
     }
@@ -262,7 +275,7 @@ impl Catalog {
         roll: u32,
     ) -> Result<Option<EditPlan>, BuildError> {
         let hoe = item.ends_with("_hoe");
-        if !hoe && !Self::farm_item(item) {
+        if !hoe && item != "minecraft:bone_meal" {
             return Ok(None);
         }
         interaction.validate_target(target)?;
@@ -286,24 +299,14 @@ impl Catalog {
                 return Ok(None);
             }
             reads.set(target, self.resolve(replacement, &BTreeMap::new())?)?;
-        } else if item == "minecraft:bone_meal" {
-            growth::grow(&mut reads, target, true, roll)?;
         } else {
-            let plant = if hit.replaceable() {
-                target
-            } else {
-                target.relative(face).ok_or(BuildError::OutOfBounds)?
-            };
-            if !interaction.bounds.contains(plant) {
-                return Err(BuildError::OutOfBounds);
-            }
-            growth::plant(&mut reads, plant, item)?;
+            growth::grow(&mut reads, target, true, roll)?;
         }
         let plan = reads.finish();
         if plan.changes().is_empty() {
             return Ok(None);
         }
-        self.validate_collision(&plan,interaction.blockers)?;
+        self.validate_collision(&plan, interaction.blockers)?;
         Ok(Some(plan))
     }
     pub fn plan_use(
@@ -336,6 +339,18 @@ impl Catalog {
             reads.set(
                 position,
                 self.with_properties(state.id(), [("delay", delay)])?,
+            )?;
+            return Ok(Some(reads.finish()));
+        }
+        if state.key() == "minecraft:comparator" {
+            let mode = if state.property("mode") == Some("compare") {
+                "subtract"
+            } else {
+                "compare"
+            };
+            reads.set(
+                position,
+                self.with_properties(state.id(), [("mode", mode)])?,
             )?;
             return Ok(Some(reads.finish()));
         }
@@ -403,7 +418,7 @@ impl Catalog {
             return Err(BuildError::UnsupportedBlock(position));
         }
         reads.set(position, self.air())?;
-        update_neighbors_inner(&mut reads, position, true)?;
+        vanilla::settle(&mut reads, position)?;
         Ok(reads.finish())
     }
 
@@ -477,7 +492,7 @@ impl Catalog {
         request: &Placement<'_>,
     ) -> Result<EditPlan, BuildError> {
         interaction.validate_target(request.clicked)?;
-        if !request.facing.horizontal()
+        if request.look.iter().any(|angle| !angle.is_finite())
             || request
                 .local_hit
                 .iter()
@@ -486,44 +501,20 @@ impl Catalog {
         {
             return Err(BuildError::Invalid);
         }
-        let item = self.item(request.item)?;
-        let powder_snow = item.key == "minecraft:powder_snow_bucket";
         let default = self
             .item_block(request.item)?
-            .filter(|state| {
-                item.ordinary_block_item
-                    || powder_snow
-                    || self.state(*state).is_ok_and(|state| {
-                        door(state.key()) || torch(state.key()) || state.key().ends_with("_bed")
-                    })
-            })
+            .filter(|state| *state != self.air())
             .ok_or(BuildError::UnsupportedItem)?;
-        let kind = self.state(default)?.kind();
-        if kind == BlockKind::Unsupported && !powder_snow {
-            placing_supported(self.state(default)?, request.clicked)?;
+        let block = self.state(default)?;
+        if floats(block.key()) {
+            return Err(BuildError::UnsupportedItem);
+        }
+        if block.game_master() && !interaction.operator {
+            return Err(BuildError::UnsupportedItem);
         }
         let mut reads = Reads::new(self, view, interaction.bounds);
         let clicked = reads.get(request.clicked)?;
-        if powder_snow && clicked.is_air() {
-            return Err(BuildError::Invalid);
-        }
-        // The clicked block can be a dynamic shape or a fluid-bearing
-        // support. Only the actual destination needs replacement checks.
-        if clicked.interactive()
-            && !request.secondary_use
-            && !hand_openable(clicked.key())
-            && !clicked.redstone_ore()
-            && clicked.key() != "minecraft:redstone_wire"
-            && !clicked.key().ends_with("_fence")
-            && stack_property(clicked.key()).is_none()
-            && !matches!(
-                clicked.key(),
-                "minecraft:iron_door"
-                    | "minecraft:iron_trapdoor"
-                    | "minecraft:tnt"
-                    | "minecraft:pumpkin"
-            )
-        {
+        if clicked.takes_click() && !request.secondary_use {
             return Err(BuildError::Interactive(request.clicked));
         }
         if clicked.redstone_ore() && !request.secondary_use {
@@ -532,450 +523,100 @@ impl Catalog {
                 self.with_properties(clicked.id(), [("lit", "true")])?,
             )?;
         }
-        let target = if can_replace(clicked, request, true)? {
-            request.clicked
-        } else {
-            request
+        let hit = [0, 1, 2].map(|axis| f64::from(request.local_hit[axis]));
+        let mut ctx = vanilla::Context {
+            at: request.clicked,
+            replacing: true,
+            face: request.face,
+            hit,
+            look: request.look,
+            secondary: request.secondary_use,
+            item: request.item,
+            roll: scatter(request.clicked),
+        };
+        if !vanilla::gives_way(clicked, &ctx) {
+            ctx.replacing = false;
+            ctx.at = request
                 .clicked
                 .relative(request.face)
-                .ok_or(BuildError::OutOfBounds)?
-        };
-        if !interaction.bounds.contains(target) {
+                .ok_or(BuildError::OutOfBounds)?;
+            let offset = [
+                request.clicked.x - ctx.at.x,
+                request.clicked.y - ctx.at.y,
+                request.clicked.z - ctx.at.z,
+            ];
+            ctx.hit = [0, 1, 2].map(|axis| hit[axis] + f64::from(offset[axis]));
+        }
+        if block.key() == "minecraft:scaffolding" {
+            let (at, face) =
+                vanilla::scaffold_target(&mut reads, &ctx)?.ok_or(BuildError::Occupied(ctx.at))?;
+            ctx.replacing |= at != ctx.at;
+            ctx.at = at;
+            ctx.face = face;
+        }
+        if !interaction.bounds.contains(ctx.at) {
             return Err(BuildError::OutOfBounds);
         }
-        let previous = reads.get(target)?;
-        let water = previous.has_fluid() && previous.key() != "minecraft:lava";
-        if previous.has_fluid()
-            && (torch(self.state(default)?.key())
-                || matches!(
-                    self.state(default)?.redstone_part(),
-                    Some(
-                        crate::RedstonePart::Wire
-                            | crate::RedstonePart::Repeater
-                            | crate::RedstonePart::Lever
-                            | crate::RedstonePart::Button
-                    )
-                ))
-        {
-            return Err(BuildError::Occupied(target));
+        if !vanilla::gives_way(reads.get(ctx.at)?, &ctx) {
+            return Err(BuildError::Occupied(ctx.at));
         }
-        if !can_replace(previous, request, target == request.clicked)? {
-            return Err(BuildError::Occupied(target));
+        let placed =
+            vanilla::place(&mut reads, &ctx, default)?.ok_or(BuildError::Occupied(ctx.at))?;
+        let placed = self.state(placed)?;
+        if placed.solid_at(ctx.at, interaction.blockers) {
+            return Err(BuildError::Obstructed(ctx.at));
         }
-        clear_other_half(&mut reads, previous, target)?;
-        if powder_snow {
-            if !request.properties.is_empty()
-                || previous.has_block_entity()
-                || previous.game_master()
-            {
-                return Err(BuildError::Invalid);
-            }
-            // Powder snow is a SolidBucketItem. Its collision depends on the
-            // entity (e.g. leather boots), so placement has no solid hitbox.
-            reads.set(target, default)?;
-            update_neighbors_inner(&mut reads, target, false)?;
-            return Ok(reads.finish());
+        // The item can carry block properties; those of other blocks mean nothing.
+        let mut id = placed.id();
+        for (name, value) in request.properties {
+            id = self
+                .with_properties(id, [(name.as_str(), value.as_str())])
+                .unwrap_or(id);
         }
-        // Replaceable grass, fire and similar states need no placement
-        // implementation of their own. Never reject a valid target just
-        // because its previous block has a special placement class.
-        let block_key = self.state(default)?.key();
-        if block_key.ends_with("_bed") {
-            let head = target
-                .relative(request.facing)
-                .ok_or(BuildError::OutOfBounds)?;
-            let other = reads.get(head)?;
-            if !other.replaceable() || other.has_block_entity() || other.game_master() {
-                return Err(BuildError::Occupied(head));
-            }
-            clear_other_half(&mut reads, other, head)?;
-            let foot = self.with_properties(
-                default,
-                [
-                    ("part", "foot"),
-                    ("facing", request.facing.name()),
-                    ("occupied", "false"),
-                ],
-            )?;
-            reads.set(target, foot)?;
-            reads.set(head, self.with_properties(foot, [("part", "head")])?)?;
-            let plan = reads.finish();
-            self.validate_collision(&plan, interaction.blockers)?;
-            return Ok(plan);
-        }
-        if container(block_key) {
-            let facing = if block_key == "minecraft:hopper" {
-                if request.face.horizontal() {
-                    request.face.opposite()
-                } else {
-                    Direction::Down
-                }
-            } else if let Some(value) = request.properties.get("facing") {
-                Direction::ALL
-                    .into_iter()
-                    .find(|direction| direction.name() == value)
-                    .ok_or(BuildError::UnsupportedProperty)?
-            } else {
-                request.facing.opposite()
-            };
-            let mut replacement = self.with_properties(default, [("facing", facing.name())])?;
-            if chest(block_key) {
-                replacement = self.with_properties(
-                    replacement,
-                    [
-                        ("type", "single"),
-                        ("waterlogged", if water { "true" } else { "false" }),
-                    ],
-                )?;
-                if !request.secondary_use {
-                    let ccw = facing.counter_clockwise().ok_or(BuildError::Invalid)?;
-                    for (side, kind, other_kind) in
-                        [(ccw.opposite(), "left", "right"), (ccw, "right", "left")]
-                    {
-                        let at = target.relative(side).ok_or(BuildError::OutOfBounds)?;
-                        let neighbor = reads.get(at)?;
-                        if neighbor.key() == block_key
-                            && neighbor.property("type") == Some("single")
-                            && neighbor.property("facing") == Some(facing.name())
-                        {
-                            replacement = self.with_properties(replacement, [("type", kind)])?;
-                            reads.set(
-                                at,
-                                self.with_properties(neighbor.id(), [("type", other_kind)])?,
-                            )?;
-                            break;
-                        }
-                    }
-                }
-            }
-            if request.properties.keys().any(|key| key != "facing") {
-                return Err(BuildError::UnsupportedProperty);
-            }
-            reads.set(target, replacement)?;
-            update_neighbors_inner(&mut reads, target, true)?;
-            let plan = reads.finish();
-            self.validate_collision(&plan, interaction.blockers)?;
-            return Ok(plan);
-        }
-        if door(self.state(default)?.key()) {
-            let upper = target
-                .relative(Direction::Up)
-                .ok_or(BuildError::OutOfBounds)?;
-            if !interaction.bounds.contains(upper) {
-                return Err(BuildError::OutOfBounds);
-            }
-            let above = reads.get(upper)?;
-            if !above.replaceable() || above.has_block_entity() || above.game_master() {
-                return Err(BuildError::Occupied(upper));
-            }
-            clear_other_half(&mut reads, above, upper)?;
-            let support = reads.get(
-                target
-                    .relative(Direction::Down)
-                    .ok_or(BuildError::OutOfBounds)?,
-            )?;
-            if fire_flags(support) & 1 == 0 {
-                return Err(BuildError::UnsupportedBlock(target));
-            }
-            let left = request
-                .facing
-                .counter_clockwise()
-                .ok_or(BuildError::Invalid)?;
-            let right = left.opposite();
-            let lp = target.relative(left).ok_or(BuildError::OutOfBounds)?;
-            let rp = target.relative(right).ok_or(BuildError::OutOfBounds)?;
-            let l = reads.get(lp)?;
-            let r = reads.get(rp)?;
-            let lu = reads.get(lp.relative(Direction::Up).ok_or(BuildError::OutOfBounds)?)?;
-            let ru = reads.get(rp.relative(Direction::Up).ok_or(BuildError::OutOfBounds)?)?;
-            let balance = i32::from(full_cube(r)) + i32::from(full_cube(ru))
-                - i32::from(full_cube(l))
-                - i32::from(full_cube(lu));
-            let ld = door(l.key()) && l.property("half") == Some("lower");
-            let rd = door(r.key()) && r.property("half") == Some("lower");
-            let x = f64::from(request.clicked.x - target.x) + f64::from(request.local_hit[0]);
-            let z = f64::from(request.clicked.z - target.z) + f64::from(request.local_hit[2]);
-            let right_hinge = if (ld && !rd) || balance > 0 {
-                true
-            } else if (rd && !ld) || balance < 0 {
-                false
-            } else {
-                match request.facing {
-                    Direction::West => z < 0.5,
-                    Direction::East => z > 0.5,
-                    Direction::North => x > 0.5,
-                    Direction::South => x < 0.5,
-                    _ => false,
-                }
-            };
-            let lower = self.with_properties(
-                default,
-                [
-                    ("facing", request.facing.name()),
-                    ("hinge", if right_hinge { "right" } else { "left" }),
-                    ("half", "lower"),
-                    ("open", "false"),
-                    ("powered", "false"),
-                ],
-            )?;
-            reads.set(target, lower)?;
-            reads.set(upper, self.with_properties(lower, [("half", "upper")])?)?;
-            let plan = reads.finish();
-            self.validate_collision(&plan, interaction.blockers)?;
-            return Ok(plan);
-        }
-        if torch(block_key) {
-            let face =
-                attachment_face(&mut reads, target, request, |face| face != Direction::Down)?;
-            let replacement = if face.horizontal() {
-                self.resolve(
-                    &block_key.replace("torch", "wall_torch"),
-                    &BTreeMap::from([("facing".into(), face.name().into())]),
-                )?
-            } else {
-                default
-            };
-            reads.set(target, replacement)?;
-            update_neighbors_inner(&mut reads, target, false)?;
-            return Ok(reads.finish());
-        }
-        let top = request.face == Direction::Down
-            || (request.face.horizontal()
-                && f64::from(request.clicked.y) + f64::from(request.local_hit[1])
-                    - f64::from(target.y)
-                    > 0.5);
-        let mut replacement = match kind {
-            BlockKind::Unsupported if self.state(default)?.key() == "minecraft:snow" => {
-                let below = target
-                    .relative(Direction::Down)
-                    .ok_or(BuildError::OutOfBounds)?;
-                if !supports_snow(reads.get(below)?) {
-                    return Err(BuildError::Occupied(target));
-                }
-                if !interaction.creative && request.properties.contains_key("layers") {
-                    return Err(BuildError::UnsupportedProperty);
-                }
-                if previous.key() == "minecraft:snow" {
-                    let layers = snow_layers(previous)? + 1;
-                    self.with_properties(default, [("layers", layers.to_string().as_str())])?
-                } else {
-                    default
-                }
-            }
-            BlockKind::Simple | BlockKind::Unsupported => default,
-            BlockKind::Pillar => self.with_properties(default, [("axis", request.face.axis())])?,
-            BlockKind::Slab => {
-                let slab_type = if previous.key() == self.state(default)?.key() {
-                    "double"
-                } else if top {
-                    "top"
-                } else {
-                    "bottom"
-                };
-                self.with_properties(default, [("type", slab_type), ("waterlogged", "false")])?
-            }
-            BlockKind::Stairs => self.with_properties(
-                default,
-                [
-                    ("facing", request.facing.name()),
-                    ("half", if top { "top" } else { "bottom" }),
-                    ("waterlogged", "false"),
-                ],
-            )?,
-            BlockKind::SnowyGround => {
-                let above = reads.get(
-                    target
-                        .relative(Direction::Up)
-                        .ok_or(BuildError::OutOfBounds)?,
-                )?;
-                self.snowy_neighbor_state(default, Direction::Up, above.id())?
-            }
+        reads.set(ctx.at, id)?;
+        vanilla::after_place(&mut reads, &ctx, id)?;
+        vanilla::settle(&mut reads, ctx.at)?;
+        Ok(EditPlan {
+            target: Some(ctx.at),
+            ..reads.finish()
+        })
+    }
+
+    /// Put a lily pad or frogspawn on the water that the player looks at.
+    pub fn plan_float(
+        &self,
+        view: &impl BlockView,
+        interaction: &Interaction<'_>,
+        rotation: [f32; 2],
+        item: u32,
+    ) -> Result<Option<EditPlan>, BuildError> {
+        let Some(default) = self.item_block(item)? else {
+            return Ok(None);
         };
-        let key = self.state(default)?.key();
-        if matches!(key, "minecraft:redstone_wire" | "minecraft:repeater") {
-            let below = target
-                .relative(Direction::Down)
-                .ok_or(BuildError::OutOfBounds)?;
-            if !reads
-                .get(below)?
-                .supports_circuit(Direction::Up, self.state(default)?)
-            {
-                return Err(BuildError::Occupied(target));
-            }
-            replacement = if key == "minecraft:repeater" {
-                self.with_properties(default, [("facing", request.facing.opposite().name())])?
-            } else {
-                self.with_properties(default, Direction::HORIZONTAL.map(|d| (d.name(), "side")))?
-            };
-        } else if let Some(property) = stack_property(key) {
-            if previous.key() == key {
-                let count = stack_count(previous, property)? + 1;
-                replacement =
-                    self.with_properties(previous.id(), [(property, count.to_string().as_str())])?;
-            } else {
-                let below = target
-                    .relative(Direction::Down)
-                    .ok_or(BuildError::OutOfBounds)?;
-                let support = reads.get(below)?;
-                if property != "eggs"
-                    && fire_flags(support) & 1 == 0
-                    && !(property == "pickles"
-                        && support.collision().is_ok_and(|boxes| !boxes.is_empty()))
-                {
-                    return Err(BuildError::Occupied(target));
-                }
-                if self.state(default)?.property("facing").is_some() {
-                    replacement = self
-                        .with_properties(default, [("facing", request.facing.opposite().name())])?;
-                }
-            }
-        } else if matches!(
-            key,
-            "minecraft:anvil" | "minecraft:chipped_anvil" | "minecraft:damaged_anvil"
-        ) {
-            let facing = request
-                .facing
-                .counter_clockwise()
-                .ok_or(BuildError::Invalid)?
-                .opposite();
-            replacement = self.with_properties(default, [("facing", facing.name())])?;
-        } else if matches!(key, "minecraft:stonecutter" | "minecraft:loom")
-            || key.ends_with("_glazed_terracotta")
-            || matches!(key, "minecraft:carved_pumpkin" | "minecraft:jack_o_lantern")
+        if !floats(self.state(default)?.key()) {
+            return Ok(None);
+        }
+        let mut reads = Reads::new(self, view, interaction.bounds);
+        let Some((water, _)) = Self::bucket_hit(&mut reads, interaction, rotation, true)? else {
+            return Ok(None);
+        };
+        let at = water
+            .relative(Direction::Up)
+            .filter(|at| interaction.bounds.contains(*at))
+            .ok_or(BuildError::OutOfBounds)?;
+        let free = reads.get(at)?;
+        if !free.replaceable()
+            || !vanilla::survives(&mut reads, at, default)?
+            || self.state(default)?.solid_at(at, interaction.blockers)
         {
-            replacement =
-                self.with_properties(default, [("facing", request.facing.opposite().name())])?;
-        } else if key.ends_with("_chain")
-            || matches!(key, "minecraft:hay_block" | "minecraft:infested_deepslate")
-        {
-            replacement = self.with_properties(default, [("axis", request.face.axis())])?;
-        } else if key == "minecraft:end_rod" || key.ends_with("lightning_rod") {
-            let facing = if key == "minecraft:end_rod"
-                && clicked.key() == key
-                && clicked.property("facing") == Some(request.face.name())
-            {
-                request.face.opposite()
-            } else {
-                request.face
-            };
-            replacement = self.with_properties(default, [("facing", facing.name())])?;
-        } else if key == "minecraft:ladder" {
-            let face = attachment_face(&mut reads, target, request, Direction::horizontal)?;
-            replacement = self.with_properties(default, [("facing", face.name())])?;
-        } else if key.ends_with("lantern") && self.state(default)?.property("hanging").is_some() {
-            let face = attachment_face(&mut reads, target, request, |face| !face.horizontal())?;
-            let hanging = if face == Direction::Down {
-                "true"
-            } else {
-                "false"
-            };
-            replacement = self.with_properties(default, [("hanging", hanging)])?;
-        } else if key.ends_with("_button")
-            || matches!(key, "minecraft:grindstone" | "minecraft:lever")
-        {
-            let contact = if key == "minecraft:grindstone" {
-                request.face
-            } else {
-                attachment_face(&mut reads, target, request, |_| true)?
-            };
-            let (face, facing) = match contact {
-                Direction::Down => ("ceiling", request.facing),
-                Direction::Up => ("floor", request.facing),
-                face => ("wall", face),
-            };
-            replacement =
-                self.with_properties(default, [("face", face), ("facing", facing.name())])?;
-        } else if key.ends_with("_trapdoor") {
-            let facing = if request.face.horizontal() && target != request.clicked {
-                request.face
-            } else {
-                request.facing.opposite()
-            };
-            replacement = self.with_properties(
-                default,
-                [
-                    ("facing", facing.name()),
-                    (
-                        "half",
-                        if top || (target == request.clicked && request.face.horizontal()) {
-                            "top"
-                        } else {
-                            "bottom"
-                        },
-                    ),
-                    ("open", "false"),
-                    ("powered", "false"),
-                ],
-            )?;
-        } else if key.ends_with("_fence_gate") {
-            replacement = self.with_properties(
-                default,
-                [
-                    ("facing", request.facing.name()),
-                    ("open", "false"),
-                    ("powered", "false"),
-                ],
-            )?;
+            return Ok(None);
         }
-        if self.state(default)?.redstone_part().is_some()
-            && request.properties.keys().any(|key| {
-                matches!(
-                    key.as_str(),
-                    "power" | "powered" | "locked" | "lit" | "extended"
-                )
-            })
-        {
-            return Err(BuildError::UnsupportedProperty);
-        }
-        if request
-            .properties
-            .iter()
-            .any(|(key, value)| key == "shape" || (key == "waterlogged" && value != "false"))
-        {
-            return Err(BuildError::UnsupportedProperty);
-        }
-        replacement = self.with_properties(
-            replacement,
-            request
-                .properties
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        )?;
-        if self.state(replacement)?.kind() == BlockKind::Unsupported {
-            placing_supported(self.state(replacement)?, target)?;
-        } else {
-            mutation_supported(self.state(replacement)?, target)?;
-        }
-        let component = self.state(replacement)?;
-        if let Some(side) = component.redstone_support() {
-            let support = target.relative(side).ok_or(BuildError::OutOfBounds)?;
-            if !reads
-                .get(support)?
-                .supports_circuit(side.opposite(), component)
-            {
-                return Err(BuildError::Occupied(target));
-            }
-        }
-        if self.state(replacement)?.property("waterlogged").is_some() {
-            let wet = water && self.state(replacement)?.property("type") != Some("double");
-            replacement = self.with_properties(
-                replacement,
-                [("waterlogged", if wet { "true" } else { "false" })],
-            )?;
-        }
-        reads.set(target, replacement)?;
-        if key.ends_with("_fence") || pane(key) {
-            replacement = fence_state(&mut reads, target, replacement)?;
-            reads.set(target, replacement)?;
-        }
-        if kind == BlockKind::Stairs {
-            replacement = stairs(&mut reads, target, replacement)?;
-            reads.set(target, replacement)?;
-        }
-        update_neighbors_inner(&mut reads, target, true)?;
-        let plan = reads.finish();
-        self.validate_collision(&plan, interaction.blockers)?;
-        Ok(plan)
+        reads.set(at, default)?;
+        vanilla::settle(&mut reads, at)?;
+        Ok(Some(EditPlan {
+            target: Some(at),
+            ..reads.finish()
+        }))
     }
 
     pub fn plan_break(
@@ -984,6 +625,19 @@ impl Catalog {
         interaction: &Interaction<'_>,
         position: Position,
         held_item: Option<u32>,
+    ) -> Result<EditPlan, BuildError> {
+        self.plan_harvest(view, interaction, position, held_item, false)
+    }
+
+    /// Breaks a block. `melts` lets ice turn into water, as it does for a
+    /// player without Silk Touch outside the Nether.
+    pub fn plan_harvest(
+        &self,
+        view: &impl BlockView,
+        interaction: &Interaction<'_>,
+        position: Position,
+        held_item: Option<u32>,
+        melts: bool,
     ) -> Result<EditPlan, BuildError> {
         interaction.validate_target(position)?;
         if interaction.creative
@@ -997,11 +651,34 @@ impl Catalog {
         }
         let mut reads = Reads::new(self, view, interaction.bounds);
         let previous = reads.get(position)?;
-        breaking_supported(previous, position)?;
         if previous.is_air() {
             return Ok(reads.finish());
         }
-        let replacement = if previous.property("waterlogged") == Some("true") {
+        if matches!(
+            previous.key(),
+            "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column"
+        ) {
+            return Err(BuildError::Fluid(position));
+        }
+        if previous.game_master() && !interaction.operator {
+            return Err(BuildError::UnsupportedBlock(position));
+        }
+        let eggs = previous
+            .property("eggs")
+            .and_then(|eggs| eggs.parse::<u8>().ok())
+            .filter(|eggs| *eggs > 1 && !interaction.creative);
+        let replacement = if let Some(eggs) = eggs {
+            // Only one egg of the nest breaks.
+            self.with_properties(previous.id(), [("eggs", (eggs - 1).to_string().as_str())])?
+        } else if previous.has_fluid()
+            || melts
+                && previous.key() == "minecraft:ice"
+                && position
+                    .relative(Direction::Down)
+                    .map(|below| reads.get(below))
+                    .transpose()?
+                    .is_some_and(|below| below.solid() || below.has_fluid())
+        {
             self.resolve("minecraft:water", &BTreeMap::new())?
         } else {
             self.air()
@@ -1022,64 +699,72 @@ impl Catalog {
             let other = reads.get(pos)?;
             if previous.matches_piston_head(other) || other.matches_piston_head(previous) {
                 reads.set(pos, self.air())?;
-                update_neighbors_inner(&mut reads, pos, true)?;
+                vanilla::settle(&mut reads, pos)?;
             }
         }
-        if previous.key().ends_with("_bed") {
-            let facing = previous
-                .property("facing")
-                .and_then(Direction::parse)
-                .ok_or(BuildError::Invalid)?;
-            let is_foot = previous.property("part") == Some("foot");
-            let other = position
-                .relative(if is_foot { facing } else { facing.opposite() })
-                .ok_or(BuildError::OutOfBounds)?;
-            let half = reads.get(other)?;
-            if half.key() == previous.key()
-                && half.property("facing") == previous.property("facing")
-                && half.property("part") == Some(if is_foot { "head" } else { "foot" })
-            {
-                reads.set(other, self.air())?;
+        vanilla::settle(&mut reads, position)?;
+        Ok(reads.finish())
+    }
+
+    /// Sets the given blocks after a click on `target` and lets the neighbours
+    /// react, as they do to any other edit.
+    pub fn plan_set(
+        &self,
+        view: &impl BlockView,
+        interaction: &Interaction<'_>,
+        target: Position,
+        changes: &[(Position, StateId)],
+    ) -> Result<EditPlan, BuildError> {
+        interaction.validate_target(target)?;
+        let mut reads = Reads::new(self, view, interaction.bounds);
+        reads.get(target)?;
+        for &(position, state) in changes {
+            reads.set(position, state)?;
+        }
+        for &(position, _) in changes {
+            vanilla::settle(&mut reads, position)?;
+        }
+        Ok(reads.finish())
+    }
+
+    /// Everything that an explosion changes besides fire: the broken blocks
+    /// themselves and the neighbours that lose their support or their shape.
+    pub fn plan_blast(
+        &self,
+        view: &impl BlockView,
+        broken: &std::collections::BTreeSet<Position>,
+    ) -> Result<EditPlan, BuildError> {
+        let mut reads = Reads::new(self, view, Bounds::default());
+        reads.limit = MAX_BLAST_READS;
+        for &position in broken {
+            reads.set(position, self.air())?;
+        }
+        for &position in broken {
+            vanilla::settle(&mut reads, position)?;
+        }
+        Ok(reads.finish())
+    }
+
+    /// What everything around changed blocks turns into. With `adapt` these
+    /// blocks first take the shape that their own neighbours ask for.
+    pub fn plan_settle(
+        &self,
+        view: &impl BlockView,
+        bounds: Bounds,
+        changed: &[Position],
+        adapt: bool,
+    ) -> Result<EditPlan, BuildError> {
+        let mut reads = Reads::new(self, view, bounds);
+        reads.limit = MAX_BLAST_READS;
+        if adapt {
+            for &position in changed {
+                vanilla::adapt(&mut reads, position)?;
             }
         }
-        if chest(previous.key()) && previous.property("type") != Some("single") {
-            let facing = Direction::ALL
-                .into_iter()
-                .find(|direction| Some(direction.name()) == previous.property("facing"))
-                .ok_or(BuildError::Invalid)?;
-            let ccw = facing.counter_clockwise().ok_or(BuildError::Invalid)?;
-            let side = if previous.property("type") == Some("left") {
-                ccw.opposite()
-            } else {
-                ccw
-            };
-            let at = position.relative(side).ok_or(BuildError::OutOfBounds)?;
-            let neighbor = reads.get(at)?;
-            if neighbor.key() == previous.key()
-                && neighbor.property("facing") == previous.property("facing")
-            {
-                reads.set(
-                    at,
-                    self.with_properties(neighbor.id(), [("type", "single")])?,
-                )?;
-            }
+        for &position in changed {
+            vanilla::settle(&mut reads, position)?;
         }
-        if door(previous.key()) {
-            let other = position
-                .relative(if previous.property("half") == Some("upper") {
-                    Direction::Down
-                } else {
-                    Direction::Up
-                })
-                .ok_or(BuildError::OutOfBounds)?;
-            if reads.get(other)?.key() == previous.key() {
-                reads.set(other, self.air())?;
-            }
-        }
-        update_neighbors_inner(&mut reads, position, true)?;
-        let plan = reads.finish();
-        self.validate_collision(&plan, interaction.blockers)?;
-        Ok(plan)
+        Ok(reads.finish())
     }
 
     pub fn stair_state(
@@ -1199,12 +884,17 @@ impl Interaction<'_> {
     }
 }
 
+const MAX_READS: usize = 8192;
+const MAX_BLAST_READS: usize = 262_144;
+
 struct Reads<'a, V> {
     catalog: &'a Catalog,
     view: &'a V,
     bounds: Bounds,
     original: BTreeMap<Position, StateId>,
     changes: BTreeMap<Position, StateId>,
+    /// How many blocks one plan may look at.
+    limit: usize,
 }
 
 impl<'a, V: BlockView> Reads<'a, V> {
@@ -1215,6 +905,7 @@ impl<'a, V: BlockView> Reads<'a, V> {
             bounds,
             original: BTreeMap::new(),
             changes: BTreeMap::new(),
+            limit: MAX_READS,
         }
     }
 
@@ -1232,7 +923,7 @@ impl<'a, V: BlockView> Reads<'a, V> {
         {
             *state
         } else {
-            if self.original.len() >= 512 {
+            if self.original.len() >= self.limit {
                 return Err(BuildError::Invalid);
             }
             let value = self
@@ -1268,305 +959,127 @@ impl<'a, V: BlockView> Reads<'a, V> {
             })
             .collect();
         EditPlan {
+            target: None,
             reads: self.original.into_iter().collect(),
             changes,
         }
     }
 }
 
-fn dry(state: State<'_>, position: Position) -> Result<(), BuildError> {
-    if state.has_fluid() && state.property("waterlogged") != Some("true") {
-        return Err(BuildError::Fluid(position));
-    }
-    if state.dynamic_collision() {
-        return Err(BuildError::UnsupportedBlock(position));
-    }
-    Ok(())
+/// Lily pads and frogspawn go to the water in sight, not to the clicked face.
+fn floats(key: &str) -> bool {
+    matches!(key, "minecraft:lily_pad" | "minecraft:frogspawn")
 }
 
-fn mutation_supported(state: State<'_>, position: Position) -> Result<(), BuildError> {
-    dry(state, position)?;
-    if !state.is_air()
-        && state.key() != "minecraft:snow"
-        && (state.kind() == BlockKind::Unsupported
-            || state.has_block_entity()
-            || state.game_master())
-    {
-        return Err(BuildError::UnsupportedBlock(position));
-    }
-    Ok(())
-}
-
-fn breaking_supported(state: State<'_>, position: Position) -> Result<(), BuildError> {
-    if state.key().ends_with("_bed")
-        || state.key() == "minecraft:sweet_berry_bush"
-        || state.snow_cover()
-        || matches!(state.key(), "minecraft:enchanting_table" | "minecraft:brewing_stand")
-    {
-        return Ok(());
-    }
-    if state.property("waterlogged") != Some("true") {
-        dry(state, position)?;
-    }
-    if !state.is_air()
-        && ((state.has_block_entity() && !container(state.key()))
-            || state.game_master()
-            || (state.kind() == BlockKind::Unsupported
-                && state.interactive()
-                && state.key() != "minecraft:tnt"
-                && state.key() != "minecraft:stonecutter"
-                && !matches!(
-                    state.key(),
-                    "minecraft:redstone_wire" | "minecraft:repeater"
-                )
-                && !state.key().ends_with("_fence")
-                && !state.key().ends_with("_button")
-                && !matches!(
-                    state.key(),
-                    "minecraft:anvil"
-                        | "minecraft:chipped_anvil"
-                        | "minecraft:damaged_anvil"
-                        | "minecraft:lever"
-                        | "minecraft:grindstone"
-                )
-                && stack_property(state.key()).is_none()
-                && !hand_openable(state.key())
-                && !door(state.key())
-                && !state.key().ends_with("_trapdoor")
-                && !container(state.key())
-                && !full_cube(state)))
-    {
-        return Err(BuildError::UnsupportedBlock(position));
-    }
-    Ok(())
+/// A steady number for a cell, for the choices that vanilla leaves to chance.
+fn scatter(at: Position) -> u32 {
+    let mixed = (at.x as u32)
+        .wrapping_mul(0x9e37_79b1)
+        .wrapping_add((at.y as u32).wrapping_mul(0x85eb_ca77))
+        .wrapping_add((at.z as u32).wrapping_mul(0xc2b2_ae3d));
+    mixed ^ (mixed >> 15)
 }
 
 fn door(key: &str) -> bool {
     key.ends_with("_door")
 }
-fn chest(key: &str) -> bool {
-    matches!(key, "minecraft:chest" | "minecraft:trapped_chest")
-}
-fn container(key: &str) -> bool {
-    chest(key)
-        || matches!(
-            key,
-            "minecraft:barrel"
-                | "minecraft:hopper"
-                | "minecraft:furnace"
-                | "minecraft:blast_furnace"
-                | "minecraft:smoker"
-        )
-}
-fn torch(key: &str) -> bool {
-    matches!(
-        key,
-        "minecraft:torch"
-            | "minecraft:soul_torch"
-            | "minecraft:redstone_torch"
-            | "minecraft:copper_torch"
-    )
-}
 fn hand_openable(key: &str) -> bool {
     (door(key) || key.ends_with("_trapdoor") || key.ends_with("_fence_gate"))
         && !matches!(key, "minecraft:iron_door" | "minecraft:iron_trapdoor")
 }
-fn full_cube(state: State<'_>) -> bool {
-    state.collision().is_ok_and(|shapes| {
-        shapes
-            == [Aabb {
-                min: [0.0; 3],
-                max: [1.0; 3],
-            }]
-    })
-}
-fn placing_supported(state: State<'_>, position: Position) -> Result<(), BuildError> {
-    if door(state.key())
-        || torch(state.key())
-        || state.key().ends_with("_trapdoor")
-        || state.key().ends_with("_fence_gate")
-    {
-        return Ok(());
-    }
-    breaking_supported(state, position)
-}
-
-fn snow_layers(state: State<'_>) -> Result<u8, BuildError> {
-    state
-        .property("layers")
-        .and_then(|value| value.parse().ok())
-        .filter(|n| (1..=8).contains(n))
-        .ok_or(BuildError::Invalid)
-}
-
 fn supports_snow(state: State<'_>) -> bool {
-    match state.key() {
-        "minecraft:ice" | "minecraft:packed_ice" | "minecraft:barrier" => false,
-        "minecraft:honey_block" | "minecraft:soul_sand" | "minecraft:mud" => true,
-        "minecraft:snow" => state.property("layers") == Some("8"),
-        _ => state.collision().is_ok_and(|boxes| {
-            boxes.iter().any(|b| {
-                b.min[0] <= 0.0
-                    && b.min[2] <= 0.0
-                    && b.max[0] >= 1.0
-                    && b.max[2] >= 1.0
-                    && b.max[1] == 1.0
-            })
-        }),
-    }
+    !state.tagged("cannot_support_snow_layer")
+        && (state.tagged("support_override_snow_layer")
+            || (state.key() == "minecraft:snow" && state.property("layers") == Some("8"))
+            || state.covers_top())
 }
 
 impl State<'_> {
     pub fn supports_circuit(self, face: Direction, component: State<'_>) -> bool {
-        match face {
-            Direction::Up => {
-                fire_flags(self) & 1 != 0
-                    || (component.key() == "minecraft:redstone_wire"
-                        && self.key() == "minecraft:hopper")
-                    || (component.key() == "minecraft:redstone_torch"
-                        && (self.key().ends_with("_fence") || self.key().ends_with("_wall")))
+        match component.key() {
+            "minecraft:redstone_wire" => self.sturdy(face) || self.key() == "minecraft:hopper",
+            "minecraft:redstone_torch" => self.sturdy_center(face),
+            _ if component.redstone_part() == Some(crate::RedstonePart::Plate) => {
+                self.sturdy(face) || self.sturdy_center(face)
             }
-            Direction::Down => self.collision().is_ok_and(|boxes| {
-                boxes
-                    .iter()
-                    .any(|b| b.min == [0.0; 3] && b.max[0] == 1.0 && b.max[2] == 1.0)
-            }),
-            _ => full_cube(self) || solid_side(self, face),
+            _ => self.sturdy(face),
         }
     }
-}
 
-fn attachment_face<V: BlockView>(
-    reads: &mut Reads<'_, V>,
-    target: Position,
-    request: &Placement<'_>,
-    allowed: impl Fn(Direction) -> bool,
-) -> Result<Direction, BuildError> {
-    // When replacing vegetation the clicked cell is not the support.
-    // Fall back to the floor or an adjacent supporting wall at this target.
-    for face in [request.face, request.facing.opposite(), Direction::Up]
-        .into_iter()
-        .chain(Direction::ALL)
-    {
-        if !allowed(face) {
-            continue;
-        }
-        let support = target
-            .relative(face.opposite())
-            .ok_or(BuildError::OutOfBounds)?;
-        let state = reads.get(support)?;
-        let supported = match face {
-            Direction::Up => {
-                fire_flags(state) & 1 != 0
-                    || state.key().ends_with("_fence")
-                    || state.key().ends_with("_wall")
-            }
-            Direction::Down => {
-                solid_side(state, face)
-                    || (state.key().ends_with("_chain") && state.property("axis") == Some("y"))
-            }
-            _ => solid_side(state, face),
-        };
-        if supported {
-            return Ok(face);
-        }
+    /// Whether the block itself answers a click before an item is placed.
+    fn takes_click(self) -> bool {
+        self.interactive()
+            && !hand_openable(self.key())
+            && !self.redstone_ore()
+            && !["_fence", "_candle", "_sign", "candle_cake"]
+                .iter()
+                .any(|end| self.key().ends_with(end))
+            && !matches!(
+                self.key(),
+                "minecraft:redstone_wire"
+                    | "minecraft:iron_door"
+                    | "minecraft:iron_trapdoor"
+                    | "minecraft:tnt"
+                    | "minecraft:pumpkin"
+                    | "minecraft:candle"
+                    | "minecraft:cauldron"
+                    | "minecraft:water_cauldron"
+                    | "minecraft:lava_cauldron"
+                    | "minecraft:powder_snow_cauldron"
+                    | "minecraft:campfire"
+                    | "minecraft:soul_campfire"
+                    | "minecraft:composter"
+                    | "minecraft:jukebox"
+                    | "minecraft:lectern"
+                    | "minecraft:bee_nest"
+                    | "minecraft:beehive"
+                    | "minecraft:vault"
+                    | "minecraft:light"
+                    | "minecraft:cave_vines"
+                    | "minecraft:cave_vines_plant"
+                    | "minecraft:sweet_berry_bush"
+            )
     }
-    Err(BuildError::Occupied(target))
-}
 
-fn stack_property(key: &str) -> Option<&'static str> {
-    match key {
-        "minecraft:sea_pickle" => Some("pickles"),
-        "minecraft:turtle_egg" => Some("eggs"),
-        "minecraft:pink_petals" | "minecraft:wildflowers" => Some("flower_amount"),
-        "minecraft:leaf_litter" => Some("segment_amount"),
-        "minecraft:candle" => Some("candles"),
-        _ if key.ends_with("_candle") => Some("candles"),
-        _ => None,
+    /// Whether a body stands where this block would be solid.
+    fn solid_at(self, at: Position, blockers: &[Aabb]) -> bool {
+        let shapes = self.collision().unwrap_or(&[]);
+        shapes.iter().any(|shape| {
+            let bounds = shape.translated(at);
+            blockers.iter().any(|blocker| bounds.intersects(*blocker))
+        })
     }
-}
-
-fn stack_count(state: State<'_>, property: &str) -> Result<u8, BuildError> {
-    state
-        .property(property)
-        .and_then(|value| value.parse().ok())
-        .filter(|n| (1..=4).contains(n))
-        .ok_or(BuildError::Invalid)
-}
-
-fn clear_other_half<V: BlockView>(
-    reads: &mut Reads<'_, V>,
-    state: State<'_>,
-    position: Position,
-) -> Result<(), BuildError> {
-    if matches!(
-        state.key(),
-        "minecraft:tall_grass" | "minecraft:large_fern" | "minecraft:tall_seagrass"
-    ) {
-        let upper = state.property("half") == Some("upper");
-        let at = position
-            .relative(if upper {
-                Direction::Down
-            } else {
-                Direction::Up
-            })
-            .ok_or(BuildError::OutOfBounds)?;
-        let other = reads.get(at)?;
-        if other.key() == state.key()
-            && other.property("half") == Some(if upper { "lower" } else { "upper" })
-        {
-            let remaining = if other.has_fluid() {
-                reads.catalog.resolve("minecraft:water", &BTreeMap::new())?
-            } else {
-                reads.catalog.air()
-            };
-            reads.set(at, remaining)?;
-        }
-    }
-    Ok(())
-}
-
-fn can_replace(
-    state: State<'_>,
-    request: &Placement<'_>,
-    replacing_clicked: bool,
-) -> Result<bool, BuildError> {
-    if state.game_master() || state.has_block_entity() || state.dynamic_collision() {
-        return Ok(false);
-    }
-    if state.item() == request.item
-        && let Some(property) = stack_property(state.key())
-    {
-        return Ok(!request.secondary_use && stack_count(state, property)? < 4);
-    }
-    if state.key() == "minecraft:snow" {
-        let layers = snow_layers(state)?;
-        return Ok(if state.item() == request.item {
-            layers < 8 && (!replacing_clicked || request.face == Direction::Up)
-        } else {
-            layers == 1
-        });
-    }
-    if state.kind() == BlockKind::Slab {
-        if state.item() != request.item || state.property("type") == Some("double") {
-            return Ok(false);
-        }
-        if !replacing_clicked {
-            return Ok(true);
-        }
-        let above = request.local_hit[1] > 0.5;
-        return Ok(if state.property("type") == Some("bottom") {
-            request.face == Direction::Up || (request.face.horizontal() && above)
-        } else {
-            request.face == Direction::Down || (request.face.horizontal() && !above)
-        });
-    }
-    // A special replacement method does not make the block an invalid
-    // support. A non-mergeable hit places against the clicked face.
-    Ok(state.replaceable() && state.item() != request.item)
 }
 
 const PORTAL_MAX: i32 = 21;
+
+/// What a piston does to every state, two bits each, from `PushFacts.java`.
+const PUSH_FACTS: &[u8] = include_bytes!("../assets/push-26.3.bin");
+const _: () = assert!(PUSH_FACTS.len() == crate::LIGHT.len().div_ceil(4));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PistonReaction {
+    /// Moves both ways.
+    Moves,
+    /// Can be pushed but neither pulled nor glued.
+    Pushed,
+    /// Breaks when something is pushed into it.
+    Breaks,
+    /// Stops the piston.
+    Stops,
+}
+
+impl State<'_> {
+    pub fn piston_reaction(self) -> PistonReaction {
+        let id = self.id().0 as usize;
+        match (PUSH_FACTS[id / 4] >> (2 * (id % 4))) & 3 {
+            0 => PistonReaction::Moves,
+            1 => PistonReaction::Pushed,
+            2 => PistonReaction::Breaks,
+            _ => PistonReaction::Stops,
+        }
+    }
+}
 
 // Two bits per 26.3 state, exported by tools/block-data/generate-fire.py.
 const FIRE_FACTS: &[u8] = include_bytes!("../assets/fire-26.3.bin");
@@ -1743,86 +1256,6 @@ fn portal_frame<V: BlockView>(
     Ok(Some(interior))
 }
 
-fn update_neighbors_inner<V: BlockView>(
-    reads: &mut Reads<'_, V>,
-    position: Position,
-    _removal: bool,
-) -> Result<(), BuildError> {
-    let mut pending = VecDeque::from([position]);
-    let mut visited = BTreeSet::new();
-    while let Some(position) = pending.pop_front() {
-        if !visited.insert(position) {
-            continue;
-        }
-        for direction in Direction::ALL {
-            let neighbor = position
-                .relative(direction)
-                .ok_or(BuildError::OutOfBounds)?;
-            let state = reads.get(neighbor)?;
-            if growth::update_support(reads,neighbor,state,direction)? {
-                pending.push_back(neighbor);
-                continue;
-            }
-            if direction == Direction::Up
-                && state.key() == "minecraft:snow"
-                && !supports_snow(reads.get(position)?)
-            {
-                reads.set(neighbor, reads.catalog.air())?;
-                pending.push_back(neighbor);
-                continue;
-            }
-            if matches!(state.key(), "minecraft:fire" | "minecraft:soul_fire") {
-                let updated = fire_state(reads, neighbor)?.unwrap_or_else(|| reads.catalog.air());
-                if updated != state.id() {
-                    reads.set(neighbor, updated)?;
-                }
-            }
-            if state.key() == "minecraft:nether_portal" {
-                let changed = reads.get(position)?;
-                let along = match state.property("axis") {
-                    Some("x") => matches!(direction, Direction::East | Direction::West),
-                    _ => matches!(direction, Direction::North | Direction::South),
-                };
-                if (along || !direction.horizontal())
-                    && !matches!(
-                        changed.key(),
-                        "minecraft:nether_portal" | "minecraft:obsidian"
-                    )
-                {
-                    reads.set(neighbor, reads.catalog.air())?;
-                    pending.push_back(neighbor);
-                }
-            }
-            if direction.horizontal() && (state.key().ends_with("_fence") || pane(state.key())) {
-                let updated = fence_state(reads, neighbor, state.id())?;
-                if updated != state.id() {
-                    reads.set(neighbor, updated)?;
-                }
-            }
-            if direction.horizontal() && state.kind() == BlockKind::Stairs {
-                let updated = stairs(reads, neighbor, state.id())?;
-                if updated != state.id() {
-                    reads.set(neighbor, updated)?;
-                    pending.push_back(neighbor);
-                }
-            }
-            if state.kind() == BlockKind::SnowyGround {
-                let changed = reads.get(position)?;
-                let updated = reads.catalog.snowy_neighbor_state(
-                    state.id(),
-                    direction.opposite(),
-                    changed.id(),
-                )?;
-                if updated != state.id() {
-                    reads.set(neighbor, updated)?;
-                    pending.push_back(neighbor);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn pane(key: &str) -> bool {
     key.ends_with("_pane") || key.ends_with("_bars")
 }
@@ -1856,51 +1289,12 @@ fn fence_state<V: BlockView>(
                 .property("facing")
                 .and_then(Direction::parse)
                 .is_some_and(|facing| facing.axis() != direction.axis());
-        let excluded = neighbor.key().ends_with("_leaves")
-            || neighbor.key().ends_with("shulker_box")
-            || matches!(
-                neighbor.key(),
-                "minecraft:barrier"
-                    | "minecraft:carved_pumpkin"
-                    | "minecraft:jack_o_lantern"
-                    | "minecraft:melon"
-                    | "minecraft:pumpkin"
-            );
-        let connected = same || gate || (!excluded && solid_side(neighbor, direction.opposite()));
+        let connected = same
+            || gate
+            || (!vanilla::never_joins(neighbor) && neighbor.sturdy(direction.opposite()));
         properties.push((direction.name(), if connected { "true" } else { "false" }));
     }
     Ok(reads.catalog.with_properties(id, properties)?)
-}
-
-fn solid_side(state: State<'_>, direction: Direction) -> bool {
-    let Ok(shapes) = state.collision() else {
-        return false;
-    };
-    let (axis, horizontal_axis, vertical_axis) = match direction.axis() {
-        "x" => (0, 2, 1),
-        "y" => (1, 0, 2),
-        _ => (2, 0, 1),
-    };
-    let side = if matches!(
-        direction,
-        Direction::West | Direction::North | Direction::Down
-    ) {
-        0.0
-    } else {
-        1.0
-    };
-    (0..256).all(|cell| {
-        let horizontal = (f64::from(cell % 16) + 0.5) / 16.0;
-        let vertical = (f64::from(cell / 16) + 0.5) / 16.0;
-        shapes.iter().any(|shape| {
-            shape.min[axis] <= side
-                && shape.max[axis] >= side
-                && shape.min[vertical_axis] <= vertical
-                && shape.max[vertical_axis] >= vertical
-                && shape.min[horizontal_axis] <= horizontal
-                && shape.max[horizontal_axis] >= horizontal
-        })
-    })
 }
 
 fn stairs<V: BlockView>(
@@ -1975,6 +1369,7 @@ mod ignition_tests {
             eye: [0.5, 65.62, 2.5],
             block_range: 5.0,
             creative: false,
+            operator: false,
             bounds: Bounds::default(),
             blockers: &[],
         };
@@ -2061,11 +1456,7 @@ mod ignition_tests {
                 "stone adjacent to {key}"
             );
         }
-        for key in [
-            "minecraft:water",
-            "minecraft:comparator",
-            "minecraft:command_block",
-        ] {
+        for key in ["minecraft:water", "minecraft:command_block"] {
             let protected = catalog.resolve(key, &BTreeMap::new()).unwrap();
             let protected_view = |position| {
                 Some(if position == target {

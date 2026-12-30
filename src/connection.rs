@@ -1,3 +1,4 @@
+use crate::runtime::paper::{Click, Clicked};
 use crate::{
     Result,
     auth::{self, CipherReader, CipherWriter, VerifiedProfile},
@@ -23,6 +24,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use uuid::Uuid;
+use zerqon_plugin_api::Subscription;
 #[cfg(test)]
 use zerqon_protocol::codec::read_frame;
 use zerqon_protocol::{
@@ -184,7 +186,15 @@ pub async fn handle(mut socket: TcpStream, state: Arc<State>) -> Result<()> {
         .await;
     }
     if protocol != PROTOCOL_VERSION {
-        return login_disconnect(&mut writer, "This server requires Minecraft 26.3").await;
+        return login_disconnect(
+            &mut writer,
+            if protocol < PROTOCOL_VERSION {
+                "Outdated client! Please use 26.3"
+            } else {
+                "Outdated server! I'm still on 26.3"
+            },
+        )
+        .await;
     }
     if state.world.is_none() {
         return login_disconnect(
@@ -297,7 +307,7 @@ pub async fn handle(mut socket: TcpStream, state: Arc<State>) -> Result<()> {
         return login_disconnect(&mut writer, &PlayerError::Duplicate.to_string()).await;
     }
     let Ok(slot) = Arc::clone(&state.slots).try_acquire_owned() else {
-        return login_disconnect(&mut writer, "The server is full").await;
+        return login_disconnect(&mut writer, "The server is full!").await;
     };
     let (outbound, packets) = mpsc::channel(32);
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
@@ -660,8 +670,7 @@ struct MiningAttempt {
     block: zerqon_inventory::BlockPosition,
     expected: u32,
     held: zerqon_inventory::Slot,
-    started: Instant,
-    duration: Duration,
+    started: u64,
 }
 
 struct ReceivedPacket {
@@ -675,6 +684,23 @@ struct Meal {
     slot: usize,
     finish_tick: u64,
     mode: crate::game_mode::GameMode,
+}
+
+/// A bundle held in use: one stack falls out at once and, after half a
+/// second, another every second tick.
+struct Emptying {
+    hand: zerqon_inventory::Hand,
+    started: u64,
+    dropped: u64,
+}
+
+impl Emptying {
+    const LAST: u64 = 200;
+
+    fn due(&self, now: u64) -> u64 {
+        let passed = now.saturating_sub(self.started).min(Self::LAST - 1);
+        1 + passed.saturating_sub(10) / 2
+    }
 }
 
 struct PendingNotice {
@@ -924,18 +950,10 @@ async fn play(
         .filter(|location| state.world_in(location.dimension).is_some());
     let mut dimension = restored.map_or(Dimension::Overworld, |location| location.dimension);
     let mut world = state.world_in(dimension).unwrap_or(overworld);
-    let initial = restored
-        .map(|location| location.position())
-        .unwrap_or(Position {
-            xyz: [
-                f64::from(spawn.position[0]) + 0.5,
-                f64::from(spawn.position[1]),
-                f64::from(spawn.position[2]) + 0.5,
-            ],
-            yaw: spawn.yaw,
-            pitch: spawn.pitch,
-            on_ground: true,
-        });
+    let initial = match restored {
+        Some(location) => location.position(),
+        None => state.world_spawn().await?,
+    };
     let (game_mode, previous_game_mode) = inventory.modes()?;
     registration.initialize_game_mode(game_mode)?;
     if let Some(location) = &saved {
@@ -952,6 +970,15 @@ async fn play(
             game_mode,
             previous_game_mode,
             state.properties.online_mode,
+            {
+                use crate::runtime::rules::Rule;
+                let on = |rule| state.players.rules.enabled(rule);
+                [
+                    on(Rule::ReducedDebug),
+                    !on(Rule::Respawn),
+                    on(Rule::LimitedCrafting),
+                ]
+            },
         ))
         .await?;
     writer.send(&packets::abilities(game_mode, false)).await?;
@@ -993,6 +1020,21 @@ async fn play(
     writer
         .send(&packets::change_difficulty(state.players.difficulty().id()))
         .await?;
+    for packet in state.pace.packets() {
+        writer.send(&packet).await?;
+    }
+    for packet in state.board_greeting(profile.uuid)? {
+        writer.send(&packet).await?;
+    }
+    for packet in state
+        .open_journal(profile.uuid, registration.id(), &profile.name)
+        .await?
+    {
+        writer.send(&packet).await?;
+    }
+    if let Some(world) = state.world_in(dimension) {
+        writer.send(&world.border_packet()).await?;
+    }
     if dimension == Dimension::Overworld {
         for packet in overworld.weather_packets()? {
             writer.send(&packet).await?;
@@ -1039,6 +1081,7 @@ async fn play(
     let mut maintenance = tokio::time::interval(Duration::from_secs(1));
     let mut drawing: Option<crate::player_inventory::ranged::Draw> = None;
     let mut meal: Option<Meal> = None;
+    let mut emptying: Option<Emptying> = None;
     let mut meal_clock = tokio::time::interval(Duration::from_millis(50));
     meal_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1068,8 +1111,9 @@ async fn play(
     let mut last_bucket_use = None;
     let mut last_egg_use = None;
     let mut last_rocket_use = None;
+    let mut last_hit: Option<Instant> = None;
     let mut elytra_wear = None;
-    let mut throw_cooldowns=[0u64;3];
+    let mut throw_cooldowns = [0u64; 3];
     let boundary_notice = false;
     let rate_start = Instant::now();
     let packet_count = 0u32;
@@ -1173,7 +1217,22 @@ async fn play(
                 }
                 continue;
             },
-            _=meal_clock.tick(), if meal.is_some() || drawing.is_some()=>{
+            _=meal_clock.tick(), if meal.is_some() || drawing.is_some() || emptying.is_some()=>{
+                if let Some(bundle) = &mut emptying {
+                    let now = state.tick.load(std::sync::atomic::Ordering::Acquire);
+                    let held = registration.health()? > 0.0 && inventory.held_bundle(bundle.hand)?;
+                    if held && bundle.dropped < bundle.due(now) {
+                        bundle.dropped += 1;
+                        let hand = bundle.hand;
+                        let result = state.empty_bundle(profile.uuid,registration.id(),inventory,hand).await;
+                        item_response(result,&state,inventory,&mut writer).await?;
+                    }
+                    if !held || now >= bundle.started + Emptying::LAST {
+                        emptying = None;
+                        state.players.set_use_flags(profile.uuid,registration.id(),0)?;
+                    }
+                    continue;
+                }
                 if let Some(draw) = &mut drawing {
                     use crate::player_inventory::ranged::DrawState;
                     let status = draw.status(&state, inventory)?;
@@ -1199,7 +1258,7 @@ async fn play(
                 }
                 continue;
             },
-            _=shutdown.changed()=>{writer.send(&disconnect(32,"Server stopping")).await?;return Ok(());},
+            _=shutdown.changed()=>{writer.send(&disconnect(32,"Server closed")).await?;return Ok(());},
             _=disconnected.changed()=>{
                 tracing::debug!(
                     player = %profile.name, joining, streaming = play.streaming,
@@ -1227,7 +1286,7 @@ async fn play(
                 result?;
                 join = None;
                 tracing::info!(player=%profile.name,"Player joined");
-                state.players.broadcast(packets::system_chat(&crate::chat::joined(&profile.name)).into())?;
+                state.announce_session(profile.uuid, &crate::chat::joined(&profile.name))?;
                 play.stream_epoch = play.stream_epoch.checked_add(1).ok_or("chunk stream epoch exhausted")?;
                 play.stream = Some(stream_chunks(chunk_sender.clone(), play.stream_epoch, play.center, &play.desired, &play.loaded));
                 play.streaming = true;
@@ -1237,8 +1296,8 @@ async fn play(
                 let replies = result?;
                 command = None;
                 match replies {
-                    Ok(replies) => for reply in replies { writer.send(&packets::system_chat(&reply)).await?; },
-                    Err(error) => writer.send(&packets::system_chat(&format!("Command failed: {error}"))).await?,
+                    Ok(replies) => for reply in replies { writer.send(&crate::answers::answer(&reply)?).await?; },
+                    Err(error) => writer.send(&crate::answers::refusal(&error.to_string())).await?,
                 }
                 continue;
             },
@@ -1270,7 +1329,7 @@ async fn play(
                         elytra_wear = None;
                     } else if tick >= deadline {
                         elytra_wear = Some(tick.saturating_add(20));
-                        if inventory.modes()?.0 == crate::game_mode::GameMode::Survival {
+                        if inventory.modes()?.0.mortal() {
                             let result = inventory.wear_elytra().await.map_err(Into::into);
                             item_response(result, &state, inventory, &mut writer).await?;
                         }
@@ -1293,7 +1352,7 @@ async fn play(
                     }
                 }
                 if play.outstanding.is_some_and(|(_,sent)|sent.elapsed()>Duration::from_secs(30)){return Err("keepalive timeout".into());}
-                let idle = state.properties.player_idle_timeout_minutes;
+                let idle = state.idle_minutes();
                 if idle > 0 && play.last_action.elapsed() >= Duration::from_secs(u64::from(idle) * 60) && !state.is_operator(profile.uuid) {
                     kick(&mut writer, &profile.name, "You have been idle for too long!").await?;
                     return Ok(());
@@ -1338,22 +1397,26 @@ async fn play(
             && (ordered_work_pending || !deferred.is_empty())
             && matches!(
                 id,
-                1 | 7
+                1 | 3
+                    | 7
                     | 8
                     | 12
                     | 17
                     | 18
                     | 19
+                    | 20
                     | 26
                     | 30
                     | 31
                     | 32
                     | 33
+                    | 39
                     | 40
                     | 41
                     | 42
                     | 43
                     | 49
+                    | 53
                     | 54
                     | 57
                     | 66
@@ -1377,7 +1440,10 @@ async fn play(
         if !matches!(id, 0 | 28 | 33 | 11 | 13 | 44 | 6) {
             play.last_action = Instant::now();
         }
+        let mode = inventory.modes()?.0;
+        let spectator = mode == crate::game_mode::GameMode::Spectator;
         let can_interact = play.teleport_confirmed
+            && !spectator
             && sequence > play.last_ack_sequence
             && !wake_events.has_changed()?
             && registration.can_interact()?;
@@ -1390,11 +1456,22 @@ async fn play(
         };
         let edit = |action| state.edit_block(profile.uuid, registration.id(), inventory, action);
         if drawing.as_ref().is_some_and(|draw| {
-            !can_interact || matches!(id, 12 | 18 | 19 | 57)
+            !can_interact
+                || matches!(id, 12 | 18 | 19 | 57)
                 || (id == 54 && draw.hand == zerqon_inventory::Hand::Main)
         }) {
             drawing = None;
-            state.players.set_use_flags(profile.uuid, registration.id(), 0)?;
+            state
+                .players
+                .set_use_flags(profile.uuid, registration.id(), 0)?;
+        }
+        if emptying.as_ref().is_some_and(|bundle| {
+            !can_interact || id == 54 && bundle.hand == zerqon_inventory::Hand::Main
+        }) {
+            emptying = None;
+            state
+                .players
+                .set_use_flags(profile.uuid, registration.id(), 0)?;
         }
         match id {
             15 => {
@@ -1410,13 +1487,24 @@ async fn play(
                 } else {
                     Vec::new()
                 };
-                let packet = packets::commands::suggestions(
-                    request,
-                    input,
-                    &names,
-                    level,
-                    |prefix, limit| state.players.suggest_names(prefix, limit),
-                );
+                if suggestion_requests <= 32
+                    && let Some(values) = output
+                        .wait(
+                            &mut play,
+                            state.paper_suggestions(profile.uuid, registration.id(), input),
+                        )
+                        .await?
+                {
+                    let start = input.rfind(' ').map_or(0, |space| space + 1);
+                    writer
+                        .send(&packets::commands::answer(request, input, start, &values))
+                        .await?;
+                    continue;
+                }
+                let packet =
+                    packets::commands::suggestions(request, input, &names, level, |prefix| {
+                        state.known_names(prefix)
+                    });
                 writer.send(&packet).await?;
             }
             42 => {
@@ -1429,8 +1517,13 @@ async fn play(
                 if entity == registration.id() && action == 0 {
                     crate::runtime::daylight::wake(&state, profile.uuid, entity).await?;
                 }
-                if entity == registration.id() && action == 6 && can_interact && !play.flying
-                    && state.players.start_gliding(profile.uuid, registration.id())?
+                if entity == registration.id()
+                    && action == 6
+                    && can_interact
+                    && !play.flying
+                    && state
+                        .players
+                        .start_gliding(profile.uuid, registration.id())?
                 {
                     let tick = state.tick.load(std::sync::atomic::Ordering::Acquire);
                     elytra_wear = Some(tick.saturating_add(20));
@@ -1442,6 +1535,9 @@ async fn play(
                     return Err("invalid player input".into());
                 }
                 registration.set_movement_input(flags)?;
+                if spectator && flags & 32 != 0 {
+                    state.players.set_camera(profile.uuid, None)?;
+                }
             }
             26 => {
                 let target = get_varint(&mut view)?;
@@ -1479,34 +1575,46 @@ async fn play(
                 if !(0..=2).contains(&action) || !view.is_empty() {
                     return Err("invalid client command".into());
                 }
+                if action == 1 {
+                    state.tell_counts(profile.uuid)?;
+                }
                 if action != 0 || registration.health()? > 0.0 {
                     continue;
                 }
+                // The tick may not have seen this death yet. Its items belong
+                // here, not at the respawn point.
+                output
+                    .wait(
+                        &mut play,
+                        state.settle_deaths(Some((profile.uuid, registration.id()))),
+                    )
+                    .await??;
                 state
                     .close_inventory(profile.uuid, registration.id(), inventory)
                     .await?;
-                let (position, before_change) = {
+                let (respawn, before_change) = {
                     let _gameplay = state.gameplay.write().await;
-                    let position = respawn_point(&state, inventory).await?;
-                    let before_change = if dimension != Dimension::Overworld {
+                    let respawn = respawn_point(&state, inventory, true).await?;
+                    let before_change = if dimension != respawn.dimension {
                         state.players.change_dimension(
                             profile.uuid,
                             registration.id(),
-                            Dimension::Overworld,
-                            position,
+                            respawn.dimension,
+                            respawn.position,
                             output.outbound,
                         )?
                     } else {
                         output.outbound.len()
                     };
-                    if !registration.respawn(position)? {
+                    if !registration.respawn(respawn.position)? {
                         continue;
                     }
-                    (position, before_change)
+                    (respawn, before_change)
                 };
                 output.finish_previous_dimension(before_change).await?;
-                dimension = Dimension::Overworld;
-                world = overworld;
+                let position = respawn.position;
+                dimension = respawn.dimension;
+                world = state.world_in(dimension).ok_or("world unavailable")?;
                 arrive(
                     &state,
                     &mut writer,
@@ -1519,16 +1627,34 @@ async fn play(
                 )
                 .await?;
                 play.last_ack_sequence = sequence;
+                if respawn.lost {
+                    writer.send(&packets::game_event(0, 0.0)).await?;
+                }
+                let bed = inventory.respawn_place()?.is_some() && !respawn.lost;
+                state
+                    .paper_respawned(profile.uuid, registration.id(), dimension, position, bed)
+                    .await;
             }
             40 => {
                 let requested = zerqon_protocol::decode_player_abilities(view)?;
                 let (mode, _) = inventory.modes()?;
-                if can_interact {
-                    play.flying = requested && mode == crate::game_mode::GameMode::Creative;
+                if can_interact || spectator {
+                    play.flying = spectator || requested && mode.flies();
                 }
                 writer.send(&packets::abilities(mode, play.flying)).await?;
             }
-            17 | 18 | 19 | 49 | 54 | 57 => {
+            3 => {
+                let slot = get_varint(&mut view)?;
+                let item = get_varint(&mut view)?;
+                if !view.is_empty() || item < -1 {
+                    return Err("invalid bundle selection".into());
+                }
+                if can_interact {
+                    inventory.choose_from_bundle(slot, item)?;
+                }
+            }
+            47 | 48 | 51 => state.journal_packet(profile.uuid, id, view)?,
+            17 | 18 | 19 | 20 | 39 | 49 | 53 | 54 | 57 => {
                 play.inventory_count += 1;
                 if play.inventory_count > 64 {
                     if play.inventory_count == 65 {
@@ -1550,6 +1676,36 @@ async fn play(
                 if id != 54 {
                     if view.len() > 65536 {
                         return Err("Inventory packet exceeds limit".into());
+                    }
+                    let at_lectern = output
+                        .wait(
+                            &mut play,
+                            state.lectern_packet(
+                                profile.uuid,
+                                registration.id(),
+                                inventory,
+                                id,
+                                view,
+                                can_interact,
+                            ),
+                        )
+                        .await?;
+                    match at_lectern {
+                        Ok(false) => {}
+                        Ok(true) => continue,
+                        Err(error) => {
+                            item_response(Err(error), &state, inventory, &mut writer).await?;
+                            continue;
+                        }
+                    }
+                    if output
+                        .wait(
+                            &mut play,
+                            state.paper_menu_packet(profile.uuid, registration.id(), id, view),
+                        )
+                        .await??
+                    {
+                        continue;
                     }
                     let result = state
                         .inventory_packet(
@@ -1597,6 +1753,22 @@ async fn play(
                         zerqon_inventory::Hand::Main,
                         true,
                     )?;
+                    // The same click has already been told as a hit on a block or entity.
+                    let known = last_hit
+                        .is_some_and(|hit: Instant| hit.elapsed() < Duration::from_millis(300));
+                    if !known && play.mining.is_none() {
+                        output
+                            .wait(
+                                &mut play,
+                                state.paper_air_click(
+                                    profile.uuid,
+                                    registration.id(),
+                                    ("left_click_air", zerqon_inventory::Hand::Main),
+                                    None,
+                                ),
+                            )
+                            .await??;
+                    }
                 }
             }
             67 => {
@@ -1611,67 +1783,207 @@ async fn play(
                 if sequence < 0 || !view.is_empty() || !yaw.is_finite() || !pitch.is_finite() {
                     return Err("invalid use-item packet".into());
                 }
-                if drawing.is_some() {
+                if drawing.is_some() || emptying.is_some() {
                     play.inventory_count += 1;
-                    block_response(&state, profile.uuid, registration.id(), sequence as u32, Ok(()))?;
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        sequence as u32,
+                        Ok(()),
+                    )?;
                     continue;
                 }
-                if can_interact && meal.is_none() && play.inventory_count<64
-                    && (state.players.shield_raised(profile.uuid,registration.id())?
-                        || state.players.raise_shield(profile.uuid,registration.id(),hand)?) {
-                    play.inventory_count+=1;
-                    block_response(&state,profile.uuid,registration.id(),sequence as u32,Ok(()))?;
+                if can_interact
+                    && meal.is_none()
+                    && play.inventory_count < 64
+                    && (state
+                        .players
+                        .shield_raised(profile.uuid, registration.id())?
+                        || state
+                            .players
+                            .raise_shield(profile.uuid, registration.id(), hand)?)
+                {
+                    play.inventory_count += 1;
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        sequence as u32,
+                        Ok(()),
+                    )?;
                     continue;
                 }
                 play.inventory_count += 1;
-                if can_interact && play.inventory_count <= 64 && meal.is_none()
+                if can_interact
+                    && play.inventory_count <= 64
+                    && inventory.held_stack(hand)?.is_some()
+                    && output
+                        .wait(
+                            &mut play,
+                            state.paper_air_click(
+                                profile.uuid,
+                                registration.id(),
+                                ("right_click_air", hand),
+                                Some([yaw, pitch]),
+                            ),
+                        )
+                        .await??
+                        == Click::Refused
+                {
+                    let refused = Err("A plugin refused this interaction".into());
+                    item_response(refused, &state, inventory, &mut writer).await?;
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        sequence as u32,
+                        Ok(()),
+                    )?;
+                    continue;
+                }
+                if can_interact
+                    && play.inventory_count <= 64
+                    && meal.is_none()
+                    && state.has_subscriber(Subscription::BlockInteract)
+                    && let Some(stack) = inventory.held_stack(hand)?
+                    && let item = inventory.item_key(&stack)?
+                    && (matches!(
+                        item.as_str(),
+                        "minecraft:bucket"
+                            | "minecraft:water_bucket"
+                            | "minecraft:lava_bucket"
+                            | "minecraft:sulfur_cube_bucket"
+                    ) || zerqon_entities::MobKind::from_spawn_egg(&item).is_some())
+                {
+                    let allowed = output
+                        .wait(
+                            &mut play,
+                            state.aimed_use_allowed(
+                                profile.uuid,
+                                registration.id(),
+                                [yaw, pitch],
+                                item,
+                            ),
+                        )
+                        .await??;
+                    if !allowed {
+                        let refused = Err("A plugin refused this interaction".into());
+                        item_response(refused, &state, inventory, &mut writer).await?;
+                        block_response(
+                            &state,
+                            profile.uuid,
+                            registration.id(),
+                            sequence as u32,
+                            Ok(()),
+                        )?;
+                        continue;
+                    }
+                }
+                if can_interact
+                    && play.inventory_count <= 64
+                    && let Some(stack) = inventory.held_stack(hand)?
+                    && inventory.item_key(&stack)? == "minecraft:written_book"
+                {
+                    state.open_written_book(profile.uuid, hand, &stack)?;
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        sequence as u32,
+                        Ok(()),
+                    )?;
+                    continue;
+                }
+                if can_interact
+                    && play.inventory_count <= 64
+                    && meal.is_none()
                     && let Some(stack) = inventory.held_stack(hand)?
                     && inventory.item_key(&stack)? == "minecraft:firework_rocket"
                     && let Some(mobs) = state.mobs_in(dimension)
                 {
-                    let result = if last_rocket_use == Some(sequence as u32) || !state.players.gliding(profile.uuid)? {
+                    let result = if last_rocket_use == Some(sequence as u32)
+                        || !state.players.gliding(profile.uuid)?
+                    {
                         Ok(())
                     } else {
                         last_rocket_use = Some(sequence as u32);
-                        let launched = output.wait(&mut play, mobs.launch_firework(
-                            (profile.uuid, registration.id()), inventory, hand, stack, None, state.properties.pvp
-                        )).await?;
-                        if matches!(launched,Ok(true)) {
-                            state.players.swing(profile.uuid,registration.id(),hand,false)?;
+                        let launched = output
+                            .wait(
+                                &mut play,
+                                mobs.launch_firework(
+                                    (profile.uuid, registration.id()),
+                                    inventory,
+                                    hand,
+                                    stack,
+                                    None,
+                                    state.properties.pvp,
+                                ),
+                            )
+                            .await?;
+                        if matches!(launched, Ok(true)) {
+                            state
+                                .players
+                                .swing(profile.uuid, registration.id(), hand, false)?;
                         }
                         launched.map(|_| ())
                     };
-                    block_response(&state, profile.uuid, registration.id(), sequence as u32, result)?;
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        sequence as u32,
+                        result,
+                    )?;
                     continue;
                 }
                 if can_interact
                     && play.inventory_count <= 64
                     && meal.is_none()
-                    && !state.players.shield_raised(profile.uuid, registration.id())?
+                    && !state
+                        .players
+                        .shield_raised(profile.uuid, registration.id())?
                     && let Some(draw) = inventory.draw_weapon(
-                        hand, state.tick.load(std::sync::atomic::Ordering::Acquire), [yaw, pitch],
+                        hand,
+                        state.tick.load(std::sync::atomic::Ordering::Acquire),
+                        [yaw, pitch],
                     )?
                 {
                     if draw.loaded() {
-                        let result = output.wait(&mut play, draw.finish(&state, inventory)).await?;
+                        let result = output
+                            .wait(&mut play, draw.finish(&state, inventory))
+                            .await?;
                         item_response(result, &state, inventory, &mut writer).await?;
                     } else {
-                        let flags = if hand == zerqon_inventory::Hand::Main { 1 } else { 3 };
-                        state.players.set_use_flags(profile.uuid, registration.id(), flags)?;
+                        let flags = if hand == zerqon_inventory::Hand::Main {
+                            1
+                        } else {
+                            3
+                        };
+                        state
+                            .players
+                            .set_use_flags(profile.uuid, registration.id(), flags)?;
                         drawing = Some(draw);
                         meal_clock.reset();
                     }
-                    block_response(&state, profile.uuid, registration.id(), sequence as u32, Ok(()))?;
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        sequence as u32,
+                        Ok(()),
+                    )?;
                     continue;
                 }
                 if can_interact
                     && play.inventory_count <= 64
                     && meal.is_none()
                     && let Some(stack) = inventory.held_stack(hand)?
-                    && let Some(kind)=crate::players::throwables::Kind::from_key(&inventory.item_key(&stack)?)
+                    && let Some(kind) =
+                        crate::players::throwables::Kind::from_key(&inventory.item_key(&stack)?)
                 {
                     let tick = state.tick.load(std::sync::atomic::Ordering::Acquire);
-                    let (group,delay)=kind.cooldown();
+                    let (group, delay) = kind.cooldown();
                     if tick >= throw_cooldowns[group] {
                         let launched = output
                             .wait(
@@ -1687,7 +1999,7 @@ async fn play(
                             )
                             .await?;
                         if matches!(launched, Ok(true)) {
-                            throw_cooldowns[group]=tick.saturating_add(delay);
+                            throw_cooldowns[group] = tick.saturating_add(delay);
                             state
                                 .players
                                 .swing(profile.uuid, registration.id(), hand, false)?;
@@ -1708,21 +2020,38 @@ async fn play(
                     && play.inventory_count <= 64
                     && meal.is_none()
                     && let Some(stack) = inventory.held_stack(hand)?
-                    && zerqon_entities::MobKind::from_spawn_egg(&inventory.item_key(&stack)?).is_some()
+                    && zerqon_entities::MobKind::from_spawn_egg(&inventory.item_key(&stack)?)
+                        .is_some()
                     && let Some(mobs) = state.mobs_in(dimension)
                 {
                     let result = if last_egg_use == Some(sequence as u32) {
                         Ok(false)
                     } else {
                         last_egg_use = Some(sequence as u32);
-                        output.wait(&mut play,mobs.use_spawn_egg(
-                            (profile.uuid,registration.id()),hand,inventory,crate::mobs::EggTarget::Liquid([yaw,pitch])
-                        )).await?
+                        output
+                            .wait(
+                                &mut play,
+                                mobs.use_spawn_egg(
+                                    (profile.uuid, registration.id()),
+                                    hand,
+                                    inventory,
+                                    crate::mobs::EggTarget::Liquid([yaw, pitch]),
+                                ),
+                            )
+                            .await?
                     };
                     if matches!(result, Ok(true)) {
-                        state.players.swing(profile.uuid,registration.id(),hand,false)?;
+                        state
+                            .players
+                            .swing(profile.uuid, registration.id(), hand, false)?;
                     }
-                    block_response(&state,profile.uuid,registration.id(),sequence as u32,result.map(|_|()))?;
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        sequence as u32,
+                        result.map(|_| ()),
+                    )?;
                     continue;
                 }
                 if can_interact
@@ -1832,7 +2161,11 @@ async fn play(
                     && let Some(item) = inventory.held_stack(hand)?
                     && matches!(
                         inventory.item_key(&item)?.as_str(),
-                        "minecraft:bucket" | "minecraft:water_bucket" | "minecraft:lava_bucket"
+                        "minecraft:bucket"
+                            | "minecraft:water_bucket"
+                            | "minecraft:lava_bucket"
+                            | "minecraft:lily_pad"
+                            | "minecraft:frogspawn"
                     )
                 {
                     let result = output
@@ -1853,6 +2186,24 @@ async fn play(
                         result,
                     )?;
                     continue;
+                }
+                if can_interact
+                    && play.inventory_count <= 64
+                    && meal.is_none()
+                    && inventory.held_bundle(hand)?
+                {
+                    let main = hand == zerqon_inventory::Hand::Main;
+                    state.players.set_use_flags(
+                        profile.uuid,
+                        registration.id(),
+                        if main { 1 } else { 3 },
+                    )?;
+                    emptying = Some(Emptying {
+                        hand,
+                        started: state.tick.load(std::sync::atomic::Ordering::Acquire),
+                        dropped: 0,
+                    });
+                    meal_clock.reset_immediately();
                 }
                 if can_interact
                     && play.inventory_count <= 64
@@ -1902,41 +2253,116 @@ async fn play(
                 let request = zerqon_inventory::decode_use_on(view)?;
                 let sequence = request.sequence;
                 play.inventory_count += 1;
+                let reachable = play.inventory_count <= 64
+                    && can_interact
+                    && play.loaded.contains(&(
+                        request.block.x.div_euclid(16),
+                        request.block.z.div_euclid(16),
+                    ));
+                if reachable && state.spawn_protects(profile.uuid, dimension, request.block)? {
+                    let refused = Err("The spawn is protected".into());
+                    item_response(refused, &state, inventory, &mut writer).await?;
+                    block_response(&state, profile.uuid, registration.id(), sequence, Ok(()))?;
+                    continue;
+                }
+                if reachable
+                    && output
+                        .wait(
+                            &mut play,
+                            state.paper_click(
+                                profile.uuid,
+                                registration.id(),
+                                Clicked::use_on(&request),
+                            ),
+                        )
+                        .await??
+                        == Click::Refused
+                {
+                    let refused = Err("A plugin refused this interaction".into());
+                    item_response(refused, &state, inventory, &mut writer).await?;
+                    block_response(&state, profile.uuid, registration.id(), sequence, Ok(()))?;
+                    continue;
+                }
+                if reachable && state.has_subscriber(Subscription::BlockInteract) {
+                    let item = inventory
+                        .held_stack(request.hand)?
+                        .map(|stack| inventory.item_key(&stack))
+                        .transpose()?;
+                    let block = [request.block.x, request.block.y, request.block.z];
+                    let allowed = output
+                        .wait(
+                            &mut play,
+                            state.interaction_allowed(profile.uuid, registration.id(), block, item),
+                        )
+                        .await??;
+                    if !allowed {
+                        // The client already removed the item it tried to place.
+                        let refused = Err("A plugin refused this interaction".into());
+                        item_response(refused, &state, inventory, &mut writer).await?;
+                        block_response(&state, profile.uuid, registration.id(), sequence, Ok(()))?;
+                        continue;
+                    }
+                }
                 let result = if play.inventory_count > 64 {
                     Err("Block interactions are rate limited".into())
                 } else if !can_interact {
                     Err("Wait for teleport confirmation".into())
-                } else if !play.loaded.contains(&(
-                    request.block.x.div_euclid(16),
-                    request.block.z.div_euclid(16),
-                )) {
+                } else if !reachable {
                     Err("Block is outside the loaded terrain".into())
-                } else if let Some(stack) = inventory.held_stack(request.hand)?
+                } else if mode.builds()
+                    && let Some(stack) = inventory.held_stack(request.hand)?
                     && inventory.item_key(&stack)? == "minecraft:firework_rocket"
                     && let Some(mobs) = state.mobs_in(dimension)
                 {
                     // While gliding the client follows the block click with
                     // UseItem. Only that packet may consume a boost rocket.
-                    if last_rocket_use == Some(sequence) || meal.is_some() || drawing.is_some()
-                        || state.players.gliding(profile.uuid)? || state.players.shield_raised(profile.uuid,registration.id())?
+                    if last_rocket_use == Some(sequence)
+                        || meal.is_some()
+                        || drawing.is_some()
+                        || state.players.gliding(profile.uuid)?
+                        || state
+                            .players
+                            .shield_raised(profile.uuid, registration.id())?
                     {
                         Ok(())
                     } else {
                         last_rocket_use = Some(sequence);
                         let hand = request.hand;
-                        match output.wait(&mut play, mobs.launch_firework(
-                            (profile.uuid, registration.id()),inventory,hand,stack,Some(request.clone()),state.properties.pvp
-                        )).await? {
+                        match output
+                            .wait(
+                                &mut play,
+                                mobs.launch_firework(
+                                    (profile.uuid, registration.id()),
+                                    inventory,
+                                    hand,
+                                    stack,
+                                    Some(request.clone()),
+                                    state.properties.pvp,
+                                ),
+                            )
+                            .await?
+                        {
                             Ok(true) => {
-                                state.players.swing(profile.uuid,registration.id(),hand,false)?;
+                                state.players.swing(
+                                    profile.uuid,
+                                    registration.id(),
+                                    hand,
+                                    false,
+                                )?;
                                 Ok(())
                             }
-                            Ok(false) => output.wait(&mut play, edit(BlockInteraction::Place(request))).await?,
+                            Ok(false) => {
+                                output
+                                    .wait(&mut play, edit(BlockInteraction::Place(request)))
+                                    .await?
+                            }
                             Err(error) => Err(error),
                         }
                     }
-                } else if let Some(stack) = inventory.held_stack(request.hand)?
-                    && zerqon_entities::MobKind::from_spawn_egg(&inventory.item_key(&stack)?).is_some()
+                } else if mode.builds()
+                    && let Some(stack) = inventory.held_stack(request.hand)?
+                    && zerqon_entities::MobKind::from_spawn_egg(&inventory.item_key(&stack)?)
+                        .is_some()
                     && let Some(mobs) = state.mobs_in(dimension)
                 {
                     if last_egg_use == Some(sequence) || meal.is_some() || drawing.is_some() {
@@ -1944,14 +2370,32 @@ async fn play(
                     } else {
                         last_egg_use = Some(sequence);
                         let hand = request.hand;
-                        match output.wait(&mut play, mobs.use_spawn_egg(
-                            (profile.uuid, registration.id()),hand,inventory,crate::mobs::EggTarget::Block(request.clone())
-                        )).await? {
+                        match output
+                            .wait(
+                                &mut play,
+                                mobs.use_spawn_egg(
+                                    (profile.uuid, registration.id()),
+                                    hand,
+                                    inventory,
+                                    crate::mobs::EggTarget::Block(request.clone()),
+                                ),
+                            )
+                            .await?
+                        {
                             Ok(true) => {
-                                state.players.swing(profile.uuid,registration.id(),hand,false)?;
+                                state.players.swing(
+                                    profile.uuid,
+                                    registration.id(),
+                                    hand,
+                                    false,
+                                )?;
                                 Ok(())
                             }
-                            Ok(false) => output.wait(&mut play, edit(BlockInteraction::Place(request))).await?,
+                            Ok(false) => {
+                                output
+                                    .wait(&mut play, edit(BlockInteraction::Place(request)))
+                                    .await?
+                            }
                             Err(error) => Err(error),
                         }
                     }
@@ -1963,19 +2407,37 @@ async fn play(
                 block_response(&state, profile.uuid, registration.id(), sequence, result)?;
             }
             1 => {
+                last_hit = Some(Instant::now());
                 let target = get_varint(&mut view)?;
                 if target <= 0 || !view.is_empty() {
                     return Err("invalid attack packet".into());
                 }
-                if can_interact && drawing.is_none() && !state.players.shield_raised(profile.uuid,registration.id())? {
+                if spectator {
+                    state.watch_id(profile.uuid, target)?;
+                    continue;
+                }
+                if can_interact
+                    && drawing.is_none()
+                    && !state
+                        .players
+                        .shield_raised(profile.uuid, registration.id())?
+                {
+                    let damage = state
+                        .players
+                        .attribute(profile.uuid, crate::attributes::ATTACK_DAMAGE)?;
+                    if !output
+                        .wait(
+                            &mut play,
+                            state.paper_attack_allowed(profile.uuid, target, damage as f32),
+                        )
+                        .await??
+                    {
+                        continue;
+                    }
                     // Eating commits the item, health and absorption together
                     // under the writer. A concurrent hit must fall entirely
                     // before or after that commit, never inside it.
                     let combat_guard = state.gameplay.read().await;
-                    let held = match inventory.held_stack(zerqon_inventory::Hand::Main)? {
-                        Some(stack) => Some(inventory.item_key(&stack)?),
-                        None => None,
-                    };
                     state.players.swing(
                         profile.uuid,
                         registration.id(),
@@ -1989,8 +2451,12 @@ async fn play(
                     let pvp_hit = state.players.attack_player(
                         (profile.uuid, registration.id()),
                         target,
-                        crate::mobs::weapon(held.as_deref()),
-                        state.properties.pvp && state.players.rules.enabled(crate::runtime::rules::Rule::Pvp),
+                        state.properties.pvp
+                            && !state.players.allies(profile.uuid, target)
+                            && state
+                                .players
+                                .rules
+                                .enabled(crate::runtime::rules::Rule::Pvp),
                         &terrain,
                     )?;
                     // Mob combat and wear acquire their own gameplay readers.
@@ -1999,7 +2465,7 @@ async fn play(
                         Some(landed) => landed,
                         None => match state.mobs_in(state.dimension_of(profile.uuid)) {
                             Some(mobs) => {
-                                mobs.attack(profile.uuid, registration.id(), target, held, terrain)
+                                mobs.attack(profile.uuid, registration.id(), target, terrain)
                                     .await?
                             }
                             None => false,
@@ -2011,6 +2477,33 @@ async fn play(
                             .await?;
                     }
                 }
+            }
+            5 => {
+                let wanted = get_varint(&mut view)?;
+                if !view.is_empty() {
+                    return Err("invalid game mode request".into());
+                }
+                // The menu of F3+F4 does the same as the command.
+                let line = format!("gamemode {wanted}");
+                let source = crate::runtime::CommandSource::Player {
+                    uuid: profile.uuid,
+                    session_id: registration.id(),
+                    name: &profile.name,
+                };
+                let lines = output
+                    .wait(&mut play, state.command(source, &line))
+                    .await?
+                    .unwrap_or_else(|error| vec![error.to_string()]);
+                for line in lines {
+                    writer.send(&packets::system_chat(&line)).await?;
+                }
+            }
+            64 => {
+                let target = Uuid::from_bytes(take(&mut view, 16)?.try_into()?);
+                if !view.is_empty() {
+                    return Err("invalid spectator teleport".into());
+                }
+                state.jump_to(profile.uuid, target)?;
             }
             0 => {
                 let acknowledgement = zerqon_protocol::decode_teleport_ack(view)?;
@@ -2049,11 +2542,27 @@ async fn play(
                     kick(&mut writer, &profile.name, "Kicked for spamming").await?;
                     return Ok(());
                 }
+                if !output
+                    .wait(
+                        &mut play,
+                        state.chat_allowed(profile.uuid, registration.id(), &profile.name, message),
+                    )
+                    .await?
+                {
+                    continue;
+                }
                 let line = crate::chat::player_line(&profile.name, message);
                 tracing::info!("[Chat] {line}");
-                state
-                    .players
-                    .broadcast(packets::system_chat(&line).into())?;
+                let packet = match state.players.board()?.decorated(&profile.name) {
+                    Some(name) => crate::rich_text::system_chat(
+                        &serde_json::json!(
+                            {"text": "<", "extra": [name, format!("> {message}")]}
+                        ),
+                        false,
+                    )?,
+                    None => packets::system_chat(&line),
+                };
+                state.players.broadcast(packet.into())?;
             }
             7 | 8 => {
                 let input = zerqon_protocol::decode_command(view, id == 8)?;
@@ -2249,22 +2758,62 @@ async fn play(
                 use zerqon_inventory::PlayerAction;
                 let request = zerqon_inventory::decode_player_action(view)?;
                 let action = request.action;
-                if action == PlayerAction::ReleaseUseItem && let Some(draw) = drawing.take() {
-                    state.players.set_use_flags(profile.uuid, registration.id(), 0)?;
+                if matches!(
+                    action,
+                    PlayerAction::ReleaseUseItem
+                        | PlayerAction::DropAllItems
+                        | PlayerAction::DropItem
+                        | PlayerAction::SwapItemWithOffhand
+                ) && emptying.take().is_some()
+                {
+                    state
+                        .players
+                        .set_use_flags(profile.uuid, registration.id(), 0)?;
+                }
+                if action == PlayerAction::ReleaseUseItem
+                    && let Some(draw) = drawing.take()
+                {
+                    state
+                        .players
+                        .set_use_flags(profile.uuid, registration.id(), 0)?;
                     if can_interact {
-                        let result = output.wait(&mut play, draw.finish(&state, inventory)).await?;
+                        let result = output
+                            .wait(&mut play, draw.finish(&state, inventory))
+                            .await?;
                         item_response(result, &state, inventory, &mut writer).await?;
                     }
-                    block_response(&state, profile.uuid, registration.id(), request.sequence, Ok(()))?;
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        request.sequence,
+                        Ok(()),
+                    )?;
                     continue;
                 }
-                if matches!(action, PlayerAction::DropAllItems | PlayerAction::DropItem | PlayerAction::SwapItemWithOffhand)
-                    && drawing.take().is_some()
+                if matches!(
+                    action,
+                    PlayerAction::DropAllItems
+                        | PlayerAction::DropItem
+                        | PlayerAction::SwapItemWithOffhand
+                ) && drawing.take().is_some()
                 {
-                    state.players.set_use_flags(profile.uuid, registration.id(), 0)?;
+                    state
+                        .players
+                        .set_use_flags(profile.uuid, registration.id(), 0)?;
                 }
-                if action==PlayerAction::ReleaseUseItem && state.players.release_shield(profile.uuid,registration.id())?{
-                    block_response(&state,profile.uuid,registration.id(),request.sequence,Ok(()))?;
+                if action == PlayerAction::ReleaseUseItem
+                    && state
+                        .players
+                        .release_shield(profile.uuid, registration.id())?
+                {
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        request.sequence,
+                        Ok(()),
+                    )?;
                     continue;
                 }
                 if action == PlayerAction::ReleaseUseItem
@@ -2301,7 +2850,13 @@ async fn play(
                 }
                 if action == PlayerAction::ReleaseUseItem {
                     // A crossbow can finish charging before the release arrives.
-                    block_response(&state, profile.uuid, registration.id(), request.sequence, Ok(()))?;
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        request.sequence,
+                        Ok(()),
+                    )?;
                     continue;
                 }
                 if matches!(
@@ -2313,14 +2868,24 @@ async fn play(
                     play.inventory_count += 1;
                     if play.inventory_count <= 64 {
                         if action != PlayerAction::SwapItemWithOffhand {
-                            let result = if can_interact {
-                                state
-                                    .drop_selected(
+                            let all = action == PlayerAction::DropAllItems;
+                            let held = inventory.held_stack(zerqon_inventory::Hand::Main)?;
+                            let allowed = output
+                                .wait(
+                                    &mut play,
+                                    state.paper_drop_allowed(
                                         profile.uuid,
                                         registration.id(),
-                                        inventory,
-                                        action == PlayerAction::DropAllItems,
-                                    )
+                                        &held,
+                                        all,
+                                    ),
+                                )
+                                .await??;
+                            let result = if !allowed {
+                                Err("A plugin refused to drop this item".into())
+                            } else if can_interact {
+                                state
+                                    .drop_selected(profile.uuid, registration.id(), inventory, all)
                                     .await
                             } else {
                                 Err("Wait for teleport confirmation before dropping items".into())
@@ -2357,6 +2922,7 @@ async fn play(
                 ) {
                     let sequence = request.sequence;
                     let target = request.block;
+                    last_hit = Some(Instant::now());
                     play.inventory_count += 1;
                     let result = if play.inventory_count > 64 {
                         Err("Block interactions are rate limited".into())
@@ -2370,10 +2936,30 @@ async fn play(
                     } else if (play.position.0 - f64::from(target.x) - 0.5).powi(2)
                         + (play.position.1 + 1.62 - f64::from(target.y) - 0.5).powi(2)
                         + (play.position.2 - f64::from(target.z) - 0.5).powi(2)
-                        > 36.0
+                        > state.players.block_reach(profile.uuid)?.powi(2)
                     {
                         play.mining = None;
                         Err("Block is outside interaction range".into())
+                    } else if action == PlayerAction::StartDestroyBlock
+                        && state.spawn_protects(profile.uuid, dimension, target)?
+                    {
+                        play.mining = None;
+                        Err("The spawn is protected".into())
+                    } else if action == PlayerAction::StartDestroyBlock
+                        && output
+                            .wait(
+                                &mut play,
+                                state.paper_click(
+                                    profile.uuid,
+                                    registration.id(),
+                                    Clicked::hit(&request),
+                                ),
+                            )
+                            .await??
+                            == Click::Refused
+                    {
+                        play.mining = None;
+                        Err("A plugin refused this interaction".into())
                     } else if action == PlayerAction::StartDestroyBlock
                         && inventory.modes()?.0 == crate::game_mode::GameMode::Creative
                     {
@@ -2400,8 +2986,14 @@ async fn play(
                                 .await?;
                             let held = inventory.held_stack(zerqon_inventory::Hand::Main)?;
                             let rules = state.blocks.as_ref().ok_or("Block catalog unavailable")?;
-                            let mining = inventory.mining_profile(
+                            if matches!(
                                 rules.state(zerqon_blocks::StateId(expected))?.key(),
+                                "minecraft:note_block" | "minecraft:dragon_egg"
+                            ) {
+                                edit(BlockInteraction::Punch(request)).await?;
+                            }
+                            let mining = inventory.mining_profile(
+                                rules.state(zerqon_blocks::StateId(expected))?,
                                 &held,
                             )?;
                             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
@@ -2411,7 +3003,7 @@ async fn play(
                         .await;
                         match start {
                             Ok((expected, held, mining)) => {
-                                if mining.ticks == 0 {
+                                if mining.progress >= 1.0 {
                                     output
                                         .wait(
                                             &mut play,
@@ -2419,26 +3011,24 @@ async fn play(
                                                 request,
                                                 expected,
                                                 held,
+                                                loot: true,
                                             }),
                                         )
                                         .await?
                                 } else {
-                                    let airborne =
-                                        if state.players.snapshot_of(profile.uuid)?.is_some_and(
-                                            |p| p.id == registration.id() && p.position.on_ground,
-                                        ) {
-                                            1
-                                        } else {
-                                            5
-                                        };
+                                    state.dig_started(
+                                        profile.uuid,
+                                        registration.id(),
+                                        [position.x, position.y, position.z],
+                                        mining.progress,
+                                    )?;
                                     play.mining = Some(MiningAttempt {
                                         block: position,
                                         expected,
                                         held,
-                                        started: Instant::now(),
-                                        duration: Duration::from_millis(
-                                            u64::from(mining.ticks) * 50 * airborne,
-                                        ),
+                                        started: state
+                                            .tick
+                                            .load(std::sync::atomic::Ordering::Acquire),
                                     });
                                     Ok(())
                                 }
@@ -2448,11 +3038,11 @@ async fn play(
                     } else if action == PlayerAction::StopDestroyBlock
                         && inventory.modes()?.0 != crate::game_mode::GameMode::Creative
                     {
+                        state.dig_stopped(profile.uuid)?;
                         match play.mining.take() {
                             Some(attempt)
                                 if attempt.block == request.block
-                                    && attempt.started.elapsed() + Duration::from_millis(100)
-                                        >= attempt.duration =>
+                                    && dug(&state, inventory, &attempt)? =>
                             {
                                 output
                                     .wait(
@@ -2461,6 +3051,7 @@ async fn play(
                                             request,
                                             expected: attempt.expected,
                                             held: attempt.held,
+                                            loot: true,
                                         }),
                                     )
                                     .await?
@@ -2469,6 +3060,7 @@ async fn play(
                         }
                     } else {
                         if action == PlayerAction::AbortDestroyBlock {
+                            state.dig_stopped(profile.uuid)?;
                             play.mining = None;
                         }
                         Ok(())
@@ -2493,9 +3085,46 @@ async fn play(
                     block_response(&state, profile.uuid, registration.id(), sequence, result)?;
                 }
             }
+            24 => {
+                play.inventory_count += 1;
+                if can_interact && play.inventory_count <= 64 {
+                    let result = output
+                        .wait(
+                            &mut play,
+                            state.book_written(profile.uuid, registration.id(), view),
+                        )
+                        .await?;
+                    item_response(result, &state, inventory, &mut writer).await?;
+                }
+            }
+            62 => {
+                output
+                    .wait(
+                        &mut play,
+                        state.sign_written(profile.uuid, registration.id(), view),
+                    )
+                    .await??;
+            }
+            22 if state.paper_active() => {
+                output
+                    .wait(
+                        &mut play,
+                        state.paper_message(profile.uuid, registration.id(), view),
+                    )
+                    .await??;
+            }
             _ => {}
         }
     }
+}
+
+/// The original server accepts a block once seven tenths of it are mined,
+/// so that a late packet does not bring the block back.
+fn dug(state: &State, inventory: &InventoryHandle, attempt: &MiningAttempt) -> Result<bool> {
+    let rules = state.blocks.as_ref().ok_or("Block catalog unavailable")?;
+    let block = rules.state(zerqon_blocks::StateId(attempt.expected))?;
+    let mining = inventory.mining_profile(block, &attempt.held)?;
+    Ok(mining.progress * state.dig_ticks(attempt.started) as f32 >= 0.7)
 }
 
 async fn leave_dimension(state: &State, uuid: Uuid, id: i32, inventory: &InventoryHandle) {
@@ -2570,13 +3199,23 @@ async fn portal_check(
     }
     let inventory = output.inventory;
     let (mode, _) = inventory.modes()?;
-    let wait = if kind == PortalKind::Nether {
-        use crate::runtime::rules::Rule;
-        if !state.players.rules.enabled(Rule::Nether){return Ok(None)}
-        u64::from(state.players.rules.get(if mode==crate::game_mode::GameMode::Creative {Rule::CreativeDelay}else{Rule::PortalDelay}))
-    } else {
-        0
-    };
+    let wait =
+        if kind == PortalKind::Nether {
+            use crate::runtime::rules::Rule;
+            if !state.players.rules.enabled(Rule::Nether) {
+                return Ok(None);
+            }
+            u64::try_from(state.players.rules.get(
+                if mode == crate::game_mode::GameMode::Creative {
+                    Rule::CreativeDelay
+                } else {
+                    Rule::PortalDelay
+                },
+            ))
+            .unwrap_or(0)
+        } else {
+            0
+        };
     let tick = state.tick.load(std::sync::atomic::Ordering::Acquire);
     if tick.saturating_sub(play.portal.since) < wait {
         return Ok(None);
@@ -2590,34 +3229,56 @@ async fn portal_check(
     };
     output
         .wait(play, async {
-            let respawn = respawn_point(state, inventory).await?;
+            let respawn = respawn_point(state, inventory, false).await?;
+            let respawn = (respawn.dimension, respawn.position);
             crate::portals::destination(state, dimension, kind, current, respawn).await
         })
         .await?
 }
 
-async fn respawn_point(state: &State, inventory: &InventoryHandle) -> Result<Position> {
-    let overworld = state.world.as_ref().ok_or("world unavailable")?;
-    let spawn = overworld.spawn();
-    let fallback = Position {
-        xyz: [
-            f64::from(spawn.position[0]) + 0.5,
-            f64::from(spawn.position[1]),
-            f64::from(spawn.position[2]) + 0.5,
-        ],
-        yaw: spawn.yaw,
-        pitch: spawn.pitch,
-        on_ground: true,
+struct Respawn {
+    dimension: Dimension,
+    position: Position,
+    /// The bed or the anchor is gone, blocked or empty.
+    lost: bool,
+}
+
+/// Where the player comes back. `spend` takes the charge of an anchor.
+async fn respawn_point(state: &State, inventory: &InventoryHandle, spend: bool) -> Result<Respawn> {
+    let (Some(place), Some(rules)) = (inventory.respawn_place()?, &state.blocks) else {
+        return Ok(Respawn {
+            dimension: Dimension::Overworld,
+            position: state.world_spawn().await?,
+            lost: false,
+        });
     };
-    Ok(
-        if let (Some((head,forced)), Some(rules)) = (inventory.respawn_bed()?, &state.blocks) {
-            if forced{
-                Position{xyz:[f64::from(head[0])+0.5,f64::from(head[1]),f64::from(head[2])+0.5],..fallback}
-            }else{overworld.bed_exit(head, rules).await?.unwrap_or(fallback)}
-        } else {
-            fallback
+    let lost = Respawn {
+        dimension: Dimension::Overworld,
+        position: state.world_spawn().await?,
+        lost: true,
+    };
+    let Some(world) = state.world_in(place.dimension) else {
+        return Ok(lost);
+    };
+    let found = if place.forced {
+        let [x, y, z] = place.position.map(f64::from);
+        Some(Position {
+            xyz: [x + 0.5, y, z + 0.5],
+            ..lost.position
+        })
+    } else if place.dimension == Dimension::Overworld {
+        world.bed_exit(place.position, rules).await?
+    } else {
+        world.anchor_exit(place.position, rules, spend).await?
+    };
+    Ok(match found {
+        Some(position) => Respawn {
+            dimension: place.dimension,
+            position,
+            lost: false,
         },
-    )
+        None => lost,
+    })
 }
 
 /// Puts the client into `dimension` at `position` after a death or a portal trip.
@@ -2691,8 +3352,13 @@ async fn arrive(
         ))
         .await?;
     writer.send(&packets::game_event(13, 0.0)).await?;
+    if let Some(world) = state.world_in(dimension) {
+        writer.send(&world.border_packet()).await?;
+    }
     if dimension == Dimension::Overworld {
-        writer.send(&overworld.time_packet()?).await?;
+        writer
+            .send(&overworld.time_packet_of(inventory.uuid())?)
+            .await?;
         writer
             .send(&packets::change_difficulty(state.players.difficulty().id()))
             .await?;
@@ -2712,15 +3378,15 @@ async fn arrive(
 
 async fn verify_motion(
     state: &State,
-    world: &World,
+    world: &Arc<World>,
     play: &mut PlayState,
     profile: &VerifiedProfile,
     inventory: &InventoryHandle,
     current: [f64; 3],
     next: Position,
 ) -> Result<bool> {
-    use crate::movement::{Outcome, support};
-    let survival = inventory.modes()?.0 == crate::game_mode::GameMode::Survival;
+    use crate::movement::{Outcome, caught, support};
+    let survival = inventory.modes()?.0.mortal();
     if survival && !next.on_ground && current != next.xyz && state.players.gliding(profile.uuid)? {
         play.motion.reset();
         return Ok(false);
@@ -2730,25 +3396,24 @@ async fn verify_motion(
         next.xyz,
         next.on_ground,
         survival,
-        state.properties.allow_flight,
+        state.properties.allow_flight
+            || !state
+                .players
+                .rules
+                .enabled(crate::runtime::rules::Rule::MovementCheck),
     );
     let Some(blocks) = &state.blocks else {
         return Ok(false);
     };
     match outcome {
         Outcome::NeedsSupport => {
-            let ground = support(world, blocks, next.xyz, 0.5).await;
-            if let Outcome::Landed { damage } = play.motion.settle(ground) {
-                let message = format!("{} fell from a high place", profile.name);
-                if state
-                    .players
-                    .damage(profile.uuid, damage, &message, "minecraft:fall", false)?
-                {
-                    tracing::info!("[Chat] {message}");
-                    state
-                        .players
-                        .broadcast(packets::system_chat(&message).into())?;
-                }
+            // The top of a fence is a block and a half high.
+            let ground = support(world, blocks, next.xyz, 0.6).await;
+            if let Outcome::Landed { height } = play.motion.settle(ground)
+                && let Some((at, block)) = ground.under
+            {
+                let who = (profile.uuid, profile.name.as_str());
+                state.landed(world, who, at, block, height).await?;
             }
             Ok(false)
         }
@@ -2756,7 +3421,12 @@ async fn verify_motion(
             let around = support(world, blocks, next.xyz, 2.0).await;
             Ok(!around.ground && !around.fluid)
         }
-        Outcome::Moved | Outcome::Landed { .. } => Ok(false),
+        Outcome::Moved | Outcome::Landed { .. } => {
+            if play.motion.fall_distance() > 0.0 && caught(world, blocks, next.xyz).await {
+                play.motion.catch();
+            }
+            Ok(false)
+        }
     }
 }
 

@@ -5,7 +5,9 @@ use uuid::Uuid;
 use zerqon_blocks::{Aabb, Catalog, Position, StateId};
 use zerqon_world::{Chunk, MIN_Y, WORLD_HEIGHT};
 
-const RADIUS: f64 = 8.0;
+/// How far TNT, an explosion of power 4, reaches.
+#[cfg(test)]
+pub(crate) const TNT_REACH: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BlastEffect {
@@ -13,9 +15,11 @@ pub(crate) struct BlastEffect {
     pub impulse: [f64; 3],
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct BlastView {
     chunks: BTreeMap<(i32, i32), Arc<Chunk>>,
     blocks: Arc<Catalog>,
+    reach: f64,
 }
 
 pub struct PreparedBlast {
@@ -60,13 +64,11 @@ impl BlastDamage {
         }
     }
 
-    pub async fn prepare(&self, center: [f64; 3]) -> Result<PreparedBlast> {
-        self.prepare_with_tnt(center, false).await
-    }
-
-    pub(crate) async fn prepare_with_tnt(
+    /// `reach` is twice the power of the explosion.
+    pub(crate) async fn prepare_reaching(
         &self,
         center: [f64; 3],
+        reach: f64,
         has_tnt: bool,
     ) -> Result<PreparedBlast> {
         if center
@@ -77,20 +79,20 @@ impl BlastDamage {
         }
         let _gameplay = Arc::clone(&self.gameplay).read_owned().await;
         self.world.check_available()?;
-        let players = self.players.blast_targets(center)?;
+        let players = self.players.blast_targets(center, reach)?;
         let mobs = self
             .mobs
             .as_ref()
-            .map(|mobs| mobs.blast_targets(center))
+            .map(|mobs| mobs.blast_targets(center, reach))
             .transpose()?
             .unwrap_or_default();
         let view = if !has_tnt && players.is_empty() && mobs.is_empty() {
             None
         } else {
-            let min_x = ((center[0] - RADIUS - 1.0).floor() as i32).div_euclid(16);
-            let max_x = ((center[0] + RADIUS + 1.0).floor() as i32).div_euclid(16);
-            let min_z = ((center[2] - RADIUS - 1.0).floor() as i32).div_euclid(16);
-            let max_z = ((center[2] + RADIUS + 1.0).floor() as i32).div_euclid(16);
+            let min_x = ((center[0] - reach - 1.0).floor() as i32).div_euclid(16);
+            let max_x = ((center[0] + reach + 1.0).floor() as i32).div_euclid(16);
+            let min_z = ((center[2] - reach - 1.0).floor() as i32).div_euclid(16);
+            let max_z = ((center[2] + reach + 1.0).floor() as i32).div_euclid(16);
             let mut chunks = BTreeMap::new();
             for x in min_x..=max_x {
                 for z in min_z..=max_z {
@@ -106,6 +108,7 @@ impl BlastDamage {
             Some(Arc::new(BlastView {
                 chunks,
                 blocks: Arc::clone(&self.blocks),
+                reach,
             }))
         };
         Ok(PreparedBlast {
@@ -136,13 +139,13 @@ impl BlastDamage {
     }
 }
 
-pub(crate) fn within_blast(center: [f64; 3], feet: [f64; 3]) -> bool {
+pub(crate) fn within_blast(center: [f64; 3], feet: [f64; 3], reach: f64) -> bool {
     center
         .iter()
         .zip(feet)
         .map(|(a, b)| (a - b).powi(2))
         .sum::<f64>()
-        <= RADIUS * RADIUS
+        <= reach * reach
 }
 
 impl BlastView {
@@ -153,7 +156,7 @@ impl BlastView {
         dimensions: [f64; 2],
         eye_height: f64,
     ) -> Option<BlastEffect> {
-        if !within_blast(center, feet) {
+        if !within_blast(center, feet, self.reach) {
             return None;
         }
         let half = dimensions[0] * 0.5;
@@ -162,7 +165,9 @@ impl BlastView {
             max: [feet[0] + half, feet[1] + dimensions[1], feet[2] + half],
         };
         let exposure = seen_percent(bounds, |sample| self.clear_ray(sample, center));
-        Some(effect_from_exposure(center, feet, eye_height, exposure))
+        Some(effect_from_exposure(
+            center, feet, eye_height, exposure, self.reach,
+        ))
     }
 
     fn clear_ray(&self, start: [f64; 3], end: [f64; 3]) -> bool {
@@ -240,6 +245,7 @@ fn effect_from_exposure(
     feet: [f64; 3],
     eye_height: f64,
     exposure: f32,
+    reach: f64,
 ) -> BlastEffect {
     let distance = center
         .iter()
@@ -247,9 +253,9 @@ fn effect_from_exposure(
         .map(|(a, b)| (a - b).powi(2))
         .sum::<f64>()
         .sqrt()
-        / RADIUS;
+        / reach;
     let impact = (1.0 - distance).max(0.0) * f64::from(exposure);
-    let damage = ((impact * impact + impact) / 2.0 * 7.0 * RADIUS + 1.0) as f32;
+    let damage = ((impact * impact + impact) / 2.0 * 7.0 * reach + 1.0) as f32;
     let mut direction = std::array::from_fn::<_, 3, _>(|axis| feet[axis] - center[axis]);
     direction[1] += eye_height;
     let length = direction
@@ -326,17 +332,17 @@ mod tests {
     fn exposure_damage_and_knockback_obey_radius_and_partial_cover() {
         let center = [0.0, 64.0, 0.0];
         let feet = [4.0, 64.0, 0.0];
-        let open = effect_from_exposure(center, feet, 1.62, 1.0);
-        let shielded = effect_from_exposure(center, feet, 1.62, 0.0);
+        let open = effect_from_exposure(center, feet, 1.62, 1.0, TNT_REACH);
+        let shielded = effect_from_exposure(center, feet, 1.62, 0.0, TNT_REACH);
         assert_eq!(open.damage, 22.0);
         assert_eq!(
-            effect_from_exposure(center, [7.0, 64.0, 0.0], 1.62, 1.0).damage,
+            effect_from_exposure(center, [7.0, 64.0, 0.0], 1.62, 1.0, TNT_REACH).damage,
             4.9375
         );
         assert_eq!(shielded.damage, 1.0);
         assert_eq!(shielded.impulse, [0.0; 3]);
         assert!(open.impulse[0] > 0.0 && open.impulse[1] > 0.0);
-        assert!(!within_blast(center, [8.001, 64.0, 0.0]));
+        assert!(!within_blast(center, [8.001, 64.0, 0.0], TNT_REACH));
         let bounds = Aabb {
             min: [0.0; 3],
             max: [1.0; 3],
@@ -383,6 +389,7 @@ mod tests {
         let mut view = BlastView {
             chunks,
             blocks: Arc::clone(&blocks),
+            reach: TNT_REACH,
         };
         let center = [0.0, 64.0, 0.0];
         let feet = [4.0, 64.0, 0.0];
@@ -451,9 +458,11 @@ mod tests {
         for receiver in &mut receivers {
             while receiver.try_recv().is_ok() {}
         }
-        let targets = players.blast_targets(center).unwrap();
+        let targets = players.blast_targets(center, TNT_REACH).unwrap();
         assert_eq!(targets.len(), 1);
-        players.apply_blast(center, &view, &targets).unwrap();
+        players
+            .apply_blast(center, &Arc::new(view.clone()), &targets)
+            .unwrap();
         assert_eq!(handles[0].health().unwrap(), 0.0);
         assert_eq!(handles[1].health().unwrap(), 20.0);
         assert!(
@@ -496,7 +505,9 @@ mod tests {
             !observer_packets.iter().any(|packet| packet[0] == 70),
             "respawn must not remove TAB identity"
         );
-        players.apply_blast(center, &view, &targets).unwrap();
+        players
+            .apply_blast(center, &Arc::new(view.clone()), &targets)
+            .unwrap();
         assert_eq!(
             handles[0].health().unwrap(),
             20.0,

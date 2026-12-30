@@ -94,7 +94,16 @@ impl Mobs {
         if targets.is_empty() {
             return Ok(());
         }
-        let edits = targets.iter().map(|(_, edit)| *edit).collect();
+        // Without griefing the grass stays, but the wool grows all the same.
+        let griefs = self
+            .players
+            .rules()
+            .enabled(crate::runtime::rules::Rule::MobGriefing);
+        let edits = targets
+            .iter()
+            .filter(|_| griefs)
+            .map(|(_, edit)| *edit)
+            .collect();
         match self.world.edit_blocks_if(edits).await {
             Err(error)
                 if error

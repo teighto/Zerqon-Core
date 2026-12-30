@@ -163,7 +163,9 @@ impl World {
                     };
                     let base = writes.get(&below).map_or(previous, |&(_, next)| next);
                     let support = blocks.state(StateId(base))?;
+                    // Like FallingBlock.isFree: plants and snow layers give way.
                     if !support.is_air()
+                        && !support.replaceable()
                         && !matches!(
                             support.key(),
                             "minecraft:water"
@@ -191,7 +193,13 @@ impl World {
             .await;
         let result = match planned {
             Ok(v) if v.is_empty() => return Ok(()),
-            Ok(v) => self.edit_blocks_if(v).await,
+            Ok(v) => {
+                let places = v.iter().map(|edit| edit.0).collect();
+                match self.edit_blocks_if(v).await {
+                    Ok(_) => state.settle(self, places, false).await,
+                    Err(error) => Err(error),
+                }
+            }
             Err(e) => Err(e),
         };
         if let Err(e) = result {

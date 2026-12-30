@@ -24,6 +24,7 @@ fn context() -> Interaction<'static> {
         eye: [0.5, 2.62, 2.5],
         block_range: 5.0,
         creative: true,
+        operator: false,
         bounds: Bounds::default(),
         blockers: &[],
     }
@@ -45,7 +46,7 @@ fn creative_stone_placement_uses_authoritative_item_and_preserves_preconditions(
         clicked,
         face: Direction::Up,
         local_hit: [0.5, 1.0, 0.5],
-        facing: Direction::North,
+        look: [Direction::North.yaw(), 0.0],
         item: catalog().item_id("minecraft:stone").unwrap(),
         secondary_use: false,
         properties: &properties,
@@ -137,7 +138,7 @@ fn logs_follow_the_clicked_face_axis() {
             clicked,
             face,
             local_hit: [0.5; 3],
-            facing: Direction::North,
+            look: [Direction::North.yaw(), 0.0],
             item: catalog().item_id("minecraft:oak_log").unwrap(),
             secondary_use: false,
             properties: &properties,
@@ -200,7 +201,7 @@ fn slab_side_hit_boundary_and_same_slab_merge_match_vanilla() {
             clicked,
             face,
             local_hit: [0.5, y, 0.5],
-            facing: Direction::North,
+            look: [Direction::North.yaw(), 0.0],
             item: catalog().item_id("minecraft:oak_slab").unwrap(),
             secondary_use: false,
             properties: &properties,
@@ -236,7 +237,7 @@ fn placing_and_breaking_stairs_recalculates_existing_neighbors() {
         clicked: floor,
         face: Direction::Up,
         local_hit: [0.5, 1.0, 0.5],
-        facing: Direction::West,
+        look: [Direction::West.yaw(), 0.0],
         item: catalog().item_id("minecraft:stone_stairs").unwrap(),
         secondary_use: false,
         properties: &properties,
@@ -275,7 +276,7 @@ fn stone_request(properties: &BTreeMap<String, String>) -> Placement<'_> {
         clicked: Position::new(0, 0, 0),
         face: Direction::Up,
         local_hit: [0.5, 1.0, 0.5],
-        facing: Direction::North,
+        look: [Direction::North.yaw(), 0.0],
         item: catalog().item_id("minecraft:stone").unwrap(),
         secondary_use: false,
         properties,
@@ -390,17 +391,12 @@ fn slab_collision_allows_touching_but_rejects_intersection_with_the_placed_half(
 #[test]
 fn unsupported_items_and_interactive_targets_preserve_ordinary_neighbor_building() {
     let properties = BTreeMap::new();
-    for key in ["minecraft:oak_sign", "minecraft:water_bucket"] {
-        let mut request = stone_request(&properties);
-        request.item = catalog().item_id(key).unwrap();
-        assert!(
-            matches!(
-                catalog().plan_placement(&floor, &context(), &request),
-                Err(BuildError::UnsupportedItem | BuildError::UnsupportedBlock(_))
-            ),
-            "{key}"
-        );
-    }
+    let mut bucket = stone_request(&properties);
+    bucket.item = catalog().item_id("minecraft:water_bucket").unwrap();
+    assert!(matches!(
+        catalog().plan_placement(&floor, &context(), &bucket),
+        Err(BuildError::UnsupportedItem)
+    ));
     let request = stone_request(&properties);
     for key in [
         "minecraft:water",
@@ -464,7 +460,7 @@ fn creative_tool_restrictions_preserve_survival_planning() {
 }
 
 #[test]
-fn supported_item_properties_override_orientation_but_cannot_enable_fluid_effects() {
+fn item_properties_override_orientation_and_unknown_ones_are_ignored() {
     let mut properties = BTreeMap::from([("axis".into(), "x".into())]);
     let mut request = stone_request(&properties);
     request.item = catalog().item_id("minecraft:oak_log").unwrap();
@@ -478,13 +474,16 @@ fn supported_item_properties_override_orientation_but_cannot_enable_fluid_effect
             .property("axis"),
         Some("x")
     );
-    properties = BTreeMap::from([("waterlogged".into(), "true".into())]);
+    properties = BTreeMap::from([("no_such_property".into(), "true".into())]);
     request = stone_request(&properties);
     request.item = catalog().item_id("minecraft:oak_slab").unwrap();
-    assert!(matches!(
-        catalog().plan_placement(&floor, &context(), &request),
-        Err(BuildError::UnsupportedProperty)
-    ));
+    assert!(
+        !catalog()
+            .plan_placement(&floor, &context(), &request)
+            .unwrap()
+            .changes()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -557,7 +556,7 @@ fn secondary_stair_changes_update_fence_connections() {
         clicked: floor,
         face: Direction::Up,
         local_hit: [0.5, 1.0, 0.5],
-        facing: Direction::West,
+        look: [Direction::West.yaw(), 0.0],
         item: catalog().item_id("minecraft:stone_stairs").unwrap(),
         secondary_use: false,
         properties: &properties,

@@ -61,7 +61,7 @@ pub fn parse_seed(text: &str) -> Option<u64> {
     Some(i64::from(hash) as u64)
 }
 
-pub const DEFAULT_PROPERTIES: &str = "server-ip=127.0.0.1\nserver-port=25565\nmotd=Zerqon 26.3\nmax-players=20\nonline-mode=true\ngamemode=creative\nview-distance=4\nnetwork-compression-threshold=256\nlevel-name=world\nlevel-type=normal\nlevel-seed=\nwhite-list=false\nenforce-whitelist=false\nop-permission-level=4\nallow-flight=false\nallow-nether=true\nplayer-idle-timeout=0\ndifficulty=easy\npvp=true\n";
+pub const DEFAULT_PROPERTIES: &str = "server-ip=127.0.0.1\nserver-port=25565\nmotd=Zerqon 26.3\nmax-players=20\nonline-mode=true\ngamemode=creative\nview-distance=4\nnetwork-compression-threshold=256\nlevel-name=world\nlevel-type=normal\nlevel-seed=\nwhite-list=false\nenforce-whitelist=false\nop-permission-level=4\nallow-flight=false\nallow-nether=true\nplayer-idle-timeout=0\nspawn-protection=16\ndifficulty=easy\npvp=true\n";
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const PROPERTY_KEYS: &[&str] = &[
     "server-ip",
@@ -81,6 +81,7 @@ const PROPERTY_KEYS: &[&str] = &[
     "allow-flight",
     "allow-nether",
     "player-idle-timeout",
+    "spawn-protection",
     "difficulty",
     "pvp",
 ];
@@ -318,6 +319,8 @@ pub struct Properties {
     pub allow_flight: bool,
     pub allow_nether: bool,
     pub player_idle_timeout_minutes: u32,
+    /// How far from the spawn point only operators build. Zero turns it off.
+    pub spawn_protection: i32,
     pub difficulty: Difficulty,
     pub pvp: bool,
     pub unknown_keys: Vec<String>,
@@ -449,15 +452,11 @@ impl Properties {
                 2_097_151,
             )?),
         };
-        let game_mode = match get("gamemode", "creative") {
-            "creative" => GameMode::Creative,
-            "survival" => GameMode::Survival,
-            _ => {
-                return Err(ConfigError::Invalid(
-                    "gamemode must be creative or survival".into(),
-                ));
-            }
-        };
+        let game_mode = GameMode::parse(get("gamemode", "creative")).ok_or_else(|| {
+            ConfigError::Invalid(
+                "gamemode must be survival, creative, adventure or spectator".into(),
+            )
+        })?;
         let difficulty = Difficulty::parse(get("difficulty", "easy")).ok_or_else(|| {
             ConfigError::Invalid("difficulty must be peaceful, easy, normal or hard".into())
         })?;
@@ -489,6 +488,7 @@ impl Properties {
             allow_flight: flag("allow-flight", "false")?,
             allow_nether: flag("allow-nether", "true")?,
             player_idle_timeout_minutes: number("player-idle-timeout", "0", 0, 1_000_000)? as u32,
+            spawn_protection: number("spawn-protection", "16", 0, 30_000_000)? as i32,
             difficulty,
             pvp: flag("pvp", "true")?,
             unknown_keys,
@@ -1141,6 +1141,8 @@ mod tests {
         for (name, expected) in [
             ("creative", GameMode::Creative),
             ("survival", GameMode::Survival),
+            ("adventure", GameMode::Adventure),
+            ("spectator", GameMode::Spectator),
         ] {
             assert_eq!(
                 Properties::parse(&format!("gamemode={name}\n"))
@@ -1149,7 +1151,7 @@ mod tests {
                 expected
             );
         }
-        for invalid in ["spectator", "adventure", "unknown", "CREATIVE", "0", ""] {
+        for invalid in ["builder", "unknown", "CREATIVE", ""] {
             assert!(
                 Properties::parse(&format!("gamemode={invalid}\n")).is_err(),
                 "{invalid}"

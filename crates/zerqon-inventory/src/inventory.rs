@@ -2,10 +2,17 @@ use crate::{
     ClickMode, ClickRequest, CraftingMatch, CraftingRecipes, CraftingRemainders,
     CreativeSlotRequest, ItemCatalog, ItemError, ItemStack, Slot,
 };
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
+mod bundle;
+mod placing;
 mod stonecutter;
 mod workstation;
+pub use bundle::Rustle;
+pub use placing::Placing;
 
 pub const MENU_SLOT_COUNT: usize = 46;
 
@@ -44,8 +51,6 @@ pub enum InventoryError {
     InvalidButton,
     #[error("invalid quick-craft sequence")]
     InvalidDragSequence,
-    #[error("item-specific inventory behavior is not implemented")]
-    UnsupportedItemBehavior,
     #[error("item dropping is unavailable")]
     DroppingUnavailable,
     #[error("invalid changed-slot prediction")]
@@ -79,6 +84,9 @@ struct DragState {
     slots: BTreeSet<usize>,
 }
 
+const BOX_SLOTS: usize = 27;
+const CRAFTER_SLOTS: usize = 9;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotAccess {
     Brewing,
@@ -88,6 +96,8 @@ enum SlotAccess {
     Generic,
     PersonalCrafting,
     Container { top: usize, crafting: bool },
+    ShulkerBox,
+    Crafter(u16),
     Cooking,
 }
 
@@ -109,6 +119,8 @@ impl SlotAccess {
             Self::Workstation(kind) => kind.top() + 36,
             Self::Brewing => 41,
             Self::Container { top, .. } => top + 36,
+            Self::ShulkerBox => BOX_SLOTS + 36,
+            Self::Crafter(_) => CRAFTER_SLOTS + 36,
             Self::Stonecutter => 38,
             Self::Cooking | Self::Anvil => 39,
             _ => MENU_SLOT_COUNT,
@@ -119,6 +131,8 @@ impl SlotAccess {
             Self::Workstation(kind) => kind.top(),
             Self::Brewing => 5,
             Self::Container { top, .. } => top,
+            Self::ShulkerBox => BOX_SLOTS,
+            Self::Crafter(_) => CRAFTER_SLOTS,
             Self::Stonecutter => 2,
             Self::Cooking | Self::Anvil => 3,
             _ => 9,
@@ -130,7 +144,12 @@ impl SlotAccess {
     fn offhand(self) -> usize {
         match self {
             Self::Workstation(_) | Self::Brewing => self.end(),
-            Self::Container { .. } | Self::Cooking | Self::Anvil | Self::Stonecutter => self.end(),
+            Self::Container { .. }
+            | Self::ShulkerBox
+            | Self::Crafter(_)
+            | Self::Cooking
+            | Self::Anvil
+            | Self::Stonecutter => self.end(),
             _ => 45,
         }
     }
@@ -149,7 +168,7 @@ impl SlotAccess {
                 Self::Generic => index >= 9,
                 Self::PersonalCrafting => index >= 1,
                 Self::Container { crafting, .. } => !crafting || index != 0,
-                Self::Cooking => true,
+                Self::Cooking | Self::ShulkerBox | Self::Crafter(_) => true,
                 Self::Anvil => index != 2,
                 Self::Stonecutter => index != 1,
             }
@@ -163,6 +182,10 @@ pub enum MenuLayout {
     Anvil,
     Stonecutter,
     Storage,
+    /// Takes everything but other shulker boxes.
+    ShulkerBox,
+    /// The bits of closed slots, which take nothing.
+    Crafter(u16),
     Crafting,
     Cooking,
 }
@@ -191,7 +214,25 @@ pub struct PlayerInventory {
     selected: u8,
     state_id: u16,
     drag: Option<DragState>,
+    /// The menu slot of a bundle and the item chosen in it.
+    chosen: Option<(usize, usize)>,
+    rustle: Option<Rustle>,
+    /// Without it every recipe can be used.
+    unlocked: Option<Arc<BTreeSet<String>>>,
+    made: Vec<Made>,
     access: SlotAccess,
+}
+
+/// What a player took from a crafting grid or a working station.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    pub recipe: String,
+    /// Whether the recipe has no page in the recipe book.
+    pub special: bool,
+    pub output: ItemStack,
+    /// How often it was made.
+    pub times: u32,
+    pub used: Vec<ItemStack>,
 }
 
 impl Default for PlayerInventory {
@@ -202,6 +243,10 @@ impl Default for PlayerInventory {
             selected: 0,
             state_id: 0,
             drag: None,
+            chosen: None,
+            rustle: None,
+            unlocked: None,
+            made: Vec::new(),
             access: SlotAccess::Generic,
         }
     }
@@ -227,6 +272,8 @@ impl PlayerInventory {
             || (stonecutter && contents.len() != 1)
             || (layout == MenuLayout::Cooking && contents.len() != 3)
             || (layout == MenuLayout::Brewing && contents.len() != 5)
+            || (layout == MenuLayout::ShulkerBox && contents.len() != BOX_SLOTS)
+            || (matches!(layout, MenuLayout::Crafter(_)) && contents.len() != CRAFTER_SLOTS)
             || (layout == MenuLayout::Storage
                 && contents.len() != 5
                 && (!(9..=54).contains(&contents.len()) || !contents.len().is_multiple_of(9)))
@@ -250,6 +297,10 @@ impl PlayerInventory {
             selected: self.selected,
             state_id: self.state_id,
             drag: view.drag.clone(),
+            chosen: self.chosen,
+            rustle: None,
+            unlocked: self.unlocked.clone(),
+            made: Vec::new(),
             access: if let MenuLayout::Workstation(kind) = layout {
                 SlotAccess::Workstation(kind)
             } else if layout == MenuLayout::Brewing {
@@ -260,6 +311,10 @@ impl PlayerInventory {
                 SlotAccess::Stonecutter
             } else if layout == MenuLayout::Cooking {
                 SlotAccess::Cooking
+            } else if layout == MenuLayout::ShulkerBox {
+                SlotAccess::ShulkerBox
+            } else if let MenuLayout::Crafter(closed) = layout {
+                SlotAccess::Crafter(closed)
             } else {
                 SlotAccess::Container { top, crafting }
             },
@@ -272,6 +327,9 @@ impl PlayerInventory {
         self.slots[45] = projected.slots[projected.access.offhand()].clone();
         self.cursor = projected.cursor.clone();
         self.drag = None;
+        self.chosen = projected.chosen;
+        self.rustle = projected.rustle;
+        self.made.extend(projected.made.iter().cloned());
     }
 
     pub fn menu_contents(
@@ -286,7 +344,12 @@ impl PlayerInventory {
         if layout == MenuLayout::Crafting {
             projected.update_crafting(catalog, recipes)?;
         }
-        Ok(projected.slots[..projected.access.end()].to_vec())
+        let mut slots = projected.slots[..projected.access.end()].to_vec();
+        if matches!(layout, MenuLayout::Crafter(_)) {
+            let found = recipes.find_match_grid(contents, 3, catalog)?;
+            slots.push(found.map(|found| found.output));
+        }
+        Ok(slots)
     }
 
     pub fn click_menu(
@@ -465,7 +528,10 @@ impl PlayerInventory {
         if !(0..=32767).contains(&request.state_id) {
             return Err(InventoryError::InvalidStateId);
         }
-        let access = if matches!(self.access, SlotAccess::Container { .. }) {
+        let access = if matches!(
+            self.access,
+            SlotAccess::Container { .. } | SlotAccess::ShulkerBox | SlotAccess::Crafter(_)
+        ) {
             self.access
         } else {
             SlotAccess::PersonalCrafting
@@ -571,6 +637,7 @@ impl PlayerInventory {
         }
         next.slots[0] = None;
         next.drag = None;
+        next.chosen = None;
         Ok(self.commit(next, drops))
     }
 
@@ -598,10 +665,32 @@ impl PlayerInventory {
         recipes: &CraftingRecipes,
     ) -> Result<(), InventoryError> {
         self.validate_real_contents(catalog)?;
-        self.slots[0] = recipes
-            .find_match_grid(&self.crafting_grid(), self.access.grid(), catalog)?
+        self.slots[0] = self
+            .craftable(catalog, recipes)?
             .map(|matched| matched.output);
         Ok(())
+    }
+
+    fn craftable(
+        &self,
+        catalog: &ItemCatalog,
+        recipes: &CraftingRecipes,
+    ) -> Result<Option<CraftingMatch>, InventoryError> {
+        let found = recipes.find_match_grid(&self.crafting_grid(), self.access.grid(), catalog)?;
+        Ok(found.filter(|found| {
+            let known = self.unlocked.as_ref();
+            found.special || known.is_none_or(|known| known.contains(&found.recipe_id))
+        }))
+    }
+
+    /// Limits crafting to the recipes that a player has unlocked.
+    pub fn limit_crafting(&mut self, unlocked: Option<Arc<BTreeSet<String>>>) {
+        self.unlocked = unlocked;
+    }
+
+    /// Everything that was made since the last call.
+    pub fn take_made(&mut self) -> Vec<Made> {
+        std::mem::take(&mut self.made)
     }
 
     fn craft_result_action(
@@ -613,9 +702,7 @@ impl PlayerInventory {
         remainders: &CraftingRemainders,
         drops: &mut Vec<ItemStack>,
     ) -> Result<(), InventoryError> {
-        let Some(first) =
-            recipes.find_match_grid(&self.crafting_grid(), self.access.grid(), catalog)?
-        else {
+        let Some(first) = self.craftable(catalog, recipes)? else {
             return Ok(());
         };
         if request.mode == ClickMode::Clone {
@@ -636,16 +723,14 @@ impl PlayerInventory {
         let repeating = request.mode == ClickMode::QuickMove
             || (request.mode == ClickMode::Throw && request.button == 1);
         let mut crafted = 0;
-        while let Some(matched) =
-            recipes.find_match_grid(&self.crafting_grid(), self.access.grid(), catalog)?
-        {
+        let used: Vec<_> = self.crafting_grid().into_iter().flatten().collect();
+        while let Some(matched) = self.craftable(catalog, recipes)? {
             if !catalog.same_kind(&first.output, &matched.output)? {
                 break;
             }
             let mut leftover = None;
             match request.mode {
                 ClickMode::Pickup => {
-                    generic_slot(catalog, &self.cursor)?;
                     let count = if let Some(cursor) = &self.cursor {
                         if !catalog.same_kind(cursor, &matched.output)? {
                             break;
@@ -701,6 +786,15 @@ impl PlayerInventory {
                 break;
             }
         }
+        if crafted > 0 {
+            self.made.push(Made {
+                recipe: first.recipe_id,
+                special: first.special,
+                output: first.output,
+                times: crafted as u32,
+                used,
+            });
+        }
         Ok(())
     }
 
@@ -718,7 +812,8 @@ impl PlayerInventory {
                 .take()
                 .ok_or(ItemError::Invalid("missing consumed crafting input"))?;
             self.slots[slot] = quantity(&input, input.count() - 1)?;
-            let Some(remainder) = remainders.get(input.item()) else {
+            let kept = matched.kept.get(&index);
+            let Some(remainder) = kept.or_else(|| remainders.get(input.item())) else {
                 continue;
             };
             catalog.validate_stack(remainder)?;
@@ -1015,8 +1110,9 @@ impl PlayerInventory {
             return Ok(());
         }
         let index = interactive_index(slot, access)?;
-        generic_slot(catalog, &self.cursor)?;
-        generic_slot(catalog, &self.slots[index])?;
+        if self.bundle_click(catalog, index, button, access)? {
+            return Ok(());
+        }
         if access == SlotAccess::Cooking
             && index == 2
             && let (Some(target), Some(cursor)) = (&self.slots[index], &self.cursor)
@@ -1083,20 +1179,6 @@ impl PlayerInventory {
         let Some(stack) = self.slots[source].clone() else {
             return Ok(());
         };
-        let supported = if source <= 8
-            || matches!(
-                access,
-                SlotAccess::Container { .. } | SlotAccess::Anvil | SlotAccess::Stonecutter
-            )
-            || (access == SlotAccess::PersonalCrafting && catalog.armor(stack.item()).is_some())
-        {
-            catalog.supports_generic_click(&stack)?
-        } else {
-            catalog.supports_generic_quick_move(&stack)?
-        };
-        if !supported {
-            return Err(InventoryError::UnsupportedItemBehavior);
-        }
         if access == SlotAccess::PersonalCrafting
             && source >= 9
             && let Some(armor) = catalog.armor(stack.item())
@@ -1104,6 +1186,15 @@ impl PlayerInventory {
         {
             self.slots[armor.slot.index()] = Some(stack.with_count(1)?);
             self.slots[source] = quantity(&stack, stack.count() - 1)?;
+            return Ok(());
+        }
+        // Shields go to the other hand.
+        if matches!(access, SlotAccess::PersonalCrafting | SlotAccess::Generic)
+            && (9..45).contains(&source)
+            && self.slots[45].is_none()
+            && catalog.item(stack.item())?.key == "minecraft:shield"
+        {
+            self.slots.swap(source, 45);
             return Ok(());
         }
         let destinations: Vec<_> = match access {
@@ -1115,6 +1206,17 @@ impl PlayerInventory {
                     vec![0, 1]
                 }
             }
+            SlotAccess::ShulkerBox if source < BOX_SLOTS => {
+                (BOX_SLOTS..BOX_SLOTS + 36).rev().collect()
+            }
+            SlotAccess::ShulkerBox if catalog.fits_inside(&stack) => (0..BOX_SLOTS).collect(),
+            SlotAccess::ShulkerBox => return Ok(()),
+            SlotAccess::Crafter(_) if source < CRAFTER_SLOTS => {
+                (CRAFTER_SLOTS..CRAFTER_SLOTS + 36).rev().collect()
+            }
+            SlotAccess::Crafter(closed) => (0..CRAFTER_SLOTS)
+                .filter(|slot| closed & 1 << slot == 0)
+                .collect(),
             SlotAccess::Container {
                 top,
                 crafting: false,
@@ -1188,6 +1290,12 @@ impl PlayerInventory {
         {
             return Ok(());
         }
+        if matches!(access, SlotAccess::ShulkerBox | SlotAccess::Crafter(_))
+            && let Some(held) = &self.slots[target]
+            && slot_limit(catalog, access, source, held)? == 0
+        {
+            return Ok(());
+        }
         if access == SlotAccess::Cooking && source < 3 {
             let held = self.slots[target].clone();
             let current = self.slots[source].clone();
@@ -1226,7 +1334,6 @@ impl PlayerInventory {
         let Some(stack) = self.slots[source].clone() else {
             return Ok(());
         };
-        generic_slot(catalog, &Some(stack.clone()))?;
         let destinations: Vec<usize> = if source < 3 {
             if source == 2 {
                 (3..39).rev().collect()
@@ -1333,7 +1440,6 @@ impl PlayerInventory {
             .cursor
             .clone()
             .ok_or(InventoryError::InvalidDragSequence)?;
-        generic_slot(catalog, &Some(cursor.clone()))?;
         match stage {
             0 => {
                 if self.drag.is_some() {
@@ -1350,7 +1456,6 @@ impl PlayerInventory {
                 } else {
                     interactive_index(slot, access)?
                 };
-                generic_slot(catalog, &self.slots[index])?;
                 let maximum = slot_limit(catalog, access, index, &cursor)?;
                 let eligible = !access.result(index)
                     && maximum > 0
@@ -1396,7 +1501,6 @@ impl PlayerInventory {
                 for index in drag.slots {
                     let maximum = slot_limit(catalog, access, index, &cursor)?;
                     let target = &self.slots[index];
-                    generic_slot(catalog, target)?;
                     if let Some(target) = target
                         && !catalog.same_kind(target, &cursor)?
                     {
@@ -1429,7 +1533,6 @@ impl PlayerInventory {
         let Some(cursor) = self.cursor.clone() else {
             return Ok(());
         };
-        generic_slot(catalog, &Some(cursor.clone()))?;
         if self.slots[index].is_some() {
             return Ok(());
         }
@@ -1438,6 +1541,8 @@ impl PlayerInventory {
             && !matches!(
                 access,
                 SlotAccess::Container { .. }
+                    | SlotAccess::ShulkerBox
+                    | SlotAccess::Crafter(_)
                     | SlotAccess::Cooking
                     | SlotAccess::Anvil
                     | SlotAccess::Stonecutter
@@ -1480,7 +1585,6 @@ impl PlayerInventory {
                 {
                     continue;
                 }
-                generic_slot(catalog, &Some(target.clone()))?;
                 let amount = target.count().min(maximum - carried);
                 self.slots[index] = quantity(&target, target.count() - amount)?;
                 carried += amount;
@@ -1507,9 +1611,18 @@ fn slot_limit(
     if access == SlotAccess::Brewing && index < 3 {
         return Ok(1);
     }
+    if access == SlotAccess::ShulkerBox && index < BOX_SLOTS && !catalog.fits_inside(stack) {
+        return Ok(0);
+    }
+    if let SlotAccess::Crafter(closed) = access
+        && index < CRAFTER_SLOTS
+        && closed & 1 << index != 0
+    {
+        return Ok(0);
+    }
     if matches!(
         access,
-        SlotAccess::Workstation(crate::Workstation::Enchanting)
+        SlotAccess::Workstation(crate::Workstation::Enchanting | crate::Workstation::Beacon)
     ) && index == 0
     {
         return Ok(1);
@@ -1555,15 +1668,6 @@ fn interactive_index(slot: i16, access: SlotAccess) -> Result<usize, InventoryEr
 fn validate_slot(catalog: &ItemCatalog, slot: &Slot) -> Result<(), InventoryError> {
     if let Some(stack) = slot {
         catalog.validate_stack(stack)?;
-    }
-    Ok(())
-}
-
-fn generic_slot(catalog: &ItemCatalog, slot: &Slot) -> Result<(), InventoryError> {
-    if let Some(stack) = slot
-        && !catalog.supports_generic_click(stack)?
-    {
-        return Err(InventoryError::UnsupportedItemBehavior);
     }
     Ok(())
 }

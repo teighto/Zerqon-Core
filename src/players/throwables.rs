@@ -4,6 +4,7 @@ mod impacts;
 mod orbs;
 use super::*;
 use impacts::Impact;
+pub(crate) use impacts::event as level_event;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -67,6 +68,7 @@ use zerqon_protocol::codec::{put_string, put_varint};
 
 type Point = [f64; 3];
 type Session = (Uuid, i32);
+const NOBODY: Session = (Uuid::nil(), 0);
 type Cell = (Dimension, i32, i32);
 type Nearby = HashMap<Cell, Vec<(Session, Point)>>;
 
@@ -101,7 +103,7 @@ impl Players {
     ) -> std::result::Result<Option<Source>, PlayerError> {
         let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
         Ok(inner.get(&uuid).and_then(|p| {
-            let (_, eye) = p.combat_pose(id)?;
+            let (_, eye, _) = p.combat_pose(id)?;
             p.travel.is_none().then_some(Source {
                 revision: p.spawn_revision,
                 dimension: p.dimension,
@@ -140,6 +142,53 @@ impl Throwables {
             orbs: Default::default(),
             clouds: Default::default(),
         }
+    }
+
+    pub(crate) fn drop_experience(
+        &self,
+        dimension: Dimension,
+        position: Point,
+        amount: u32,
+    ) -> Result<()> {
+        self.orbs.spawn(&self.ids, dimension, position, amount)
+    }
+
+    /// Something thrown by a block. It has no owner to protect or follow.
+    pub(crate) fn dispense(
+        &self,
+        state: &State,
+        object: Kind,
+        item: ItemStack,
+        dimension: Dimension,
+        position: Point,
+        velocity: Point,
+    ) -> Result<()> {
+        let kind = state
+            .data
+            .as_ref()
+            .and_then(|data| data.entity_type(object.entity()))
+            .ok_or("unknown projectile type")?;
+        self.active
+            .lock()
+            .map_err(|_| "projectile queue poisoned")?
+            .push(Flight {
+                object,
+                item,
+                owner: NOBODY,
+                origin: Source {
+                    revision: 0,
+                    dimension,
+                    eye: position,
+                },
+                kind,
+                id: self.ids.next()?,
+                uuid: Uuid::new_v4(),
+                position,
+                velocity,
+                age: 0,
+                viewers: HashSet::new(),
+            });
+        Ok(())
     }
 
     pub async fn launch(
@@ -385,10 +434,10 @@ impl Flight {
         let (uuid, owner) = self.owner;
         let dimension = self.origin.dimension;
         if self.age >= 200
-            || !state
-                .players
-                .throw_source(uuid, owner)?
-                .is_some_and(|s| s.revision == self.origin.revision && s.dimension == dimension)
+            || (self.owner != NOBODY
+                && !state.players.throw_source(uuid, owner)?.is_some_and(|s| {
+                    s.revision == self.origin.revision && s.dimension == dimension
+                }))
         {
             return Ok(false);
         }
@@ -587,9 +636,7 @@ impl Flight {
             .players
             .damage(uuid, 5., &death, "minecraft:ender_pearl", false)?
         {
-            state
-                .players
-                .broadcast(crate::packets::system_chat(&death).into())?;
+            state.players.announce_death(&death)?;
         }
         Ok(())
     }

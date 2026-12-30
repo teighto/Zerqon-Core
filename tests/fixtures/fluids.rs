@@ -36,7 +36,7 @@ async fn survival_bucket_spreads_washes_one_torch_clears_its_light_and_drains() 
         let source = [2, 64, 0];
         let torch = [7, 64, 0];
         server
-            .confirmed("setblock 7 64 0 torch", "Block set at")
+            .confirmed("setblock 7 64 0 torch", "Changed the block at")
             .await;
         server.command("give River water_bucket");
         assert_eq!(client.sync().await.hands[0], held("minecraft:water_bucket"));
@@ -128,7 +128,7 @@ async fn restart_resumes_a_lava_fall_and_water_solidifies_its_source() {
         let obsidian = id("minecraft:obsidian").0;
         let mut server = Server::start_in_mode(directory.path(), "survival");
         server
-            .confirmed("setblock 6 66 0 lava", "Block set at")
+            .confirmed("setblock 6 66 0 lava", "Changed the block at")
             .await;
         server.confirmed("save-all", "Saved the game").await;
         assert!(
@@ -163,7 +163,7 @@ async fn restart_resumes_a_lava_fall_and_water_solidifies_its_source() {
         );
         assert!(!client.block_updates.contains_key(&[10, 64, 0]));
         server
-            .confirmed("setblock 6 66 1 water", "Block set at")
+            .confirmed("setblock 6 66 1 water", "Changed the block at")
             .await;
         timeout(Duration::from_secs(8), async {
             while client.block_updates.get(&[6, 66, 0]) != Some(&(obsidian as i32)) {

@@ -1,6 +1,7 @@
 package io.github.teighto.zerqon.paper;
 
 import io.papermc.paper.threadedregions.scheduler.AsyncScheduler;
+import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
 import io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler;
 import io.papermc.paper.threadedregions.scheduler.RegionScheduler;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
@@ -16,10 +17,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import org.bukkit.World;
+import org.bukkit.entity.Entity;
 import org.bukkit.plugin.Plugin;
 
 /** Paper's single synchronous execution domain and a bounded, isolated async pool. */
-final class PaperSchedulers implements GlobalRegionScheduler, RegionScheduler, AutoCloseable {
+public final class PaperSchedulers implements GlobalRegionScheduler, RegionScheduler, AutoCloseable {
     private final PaperBridge bridge;
     private final Set<Task> tasks = new LinkedHashSet<>();
     private final Set<Plugin> enabled = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -33,6 +35,8 @@ final class PaperSchedulers implements GlobalRegionScheduler, RegionScheduler, A
         pool.setRemoveOnCancelPolicy(true);
         pool.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
     }
+
+    java.util.concurrent.Executor background() { return pool; }
 
     void enable(Plugin owner) {
         bridge.checkThread();
@@ -138,6 +142,24 @@ final class PaperSchedulers implements GlobalRegionScheduler, RegionScheduler, A
         @Override public void cancelTasks(Plugin plugin) { cancel(plugin, true); }
     };
 
+    /** Tasks that follow an entity. They stop, and call the other action, once the entity is gone. */
+    EntityScheduler entity(Entity entity) {
+        return new EntityScheduler() {
+            private Consumer<ScheduledTask> guard(Consumer<ScheduledTask> action, Runnable retired) {
+                Objects.requireNonNull(action);
+                return task -> {
+                    if (entity.isValid()) { action.accept(task); return; }
+                    task.cancel();
+                    if (retired != null) retired.run();
+                };
+            }
+            @Override public boolean execute(Plugin plugin, Runnable run, Runnable retired, long delay) { return runDelayed(plugin, task -> run.run(), retired, Math.max(1, delay)) != null; }
+            @Override public ScheduledTask run(Plugin plugin, Consumer<ScheduledTask> action, Runnable retired) { return runDelayed(plugin, action, retired, 1); }
+            @Override public ScheduledTask runDelayed(Plugin plugin, Consumer<ScheduledTask> action, Runnable retired, long delay) { return submit(plugin, guard(action, retired), positive(delay), 0, null); }
+            @Override public ScheduledTask runAtFixedRate(Plugin plugin, Consumer<ScheduledTask> action, Runnable retired, long delay, long period) { return submit(plugin, guard(action, retired), positive(delay), positive(period), null); }
+        };
+    }
+
     private void cancel(Plugin plugin, boolean async) {
         Objects.requireNonNull(plugin);
         synchronized (tasks) {
@@ -200,7 +222,7 @@ final class PaperSchedulers implements GlobalRegionScheduler, RegionScheduler, A
                         action.accept(this);
                     } finally { thread.setContextClassLoader(PaperSchedulers.class.getClassLoader()); }
                 } else {
-                    PaperBridge.context(owner, () -> { action.accept(this); return null; });
+                    bridge.context(owner, () -> { action.accept(this); return null; });
                     if (isRepeatingTask()) due = Math.addExact(tick, period);
                 }
                 success = true;

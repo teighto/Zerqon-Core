@@ -47,8 +47,12 @@ SUPPORTED_COMPONENTS = frozenset((
     "minecraft:stored_enchantments", "minecraft:custom_data", "minecraft:block_state",
     "minecraft:potion_contents", "minecraft:bucket_entity_data", "minecraft:charged_projectiles",
     "minecraft:fireworks", "minecraft:firework_explosion", "minecraft:painting/variant",
-    "minecraft:banner_patterns", "minecraft:tooltip_display",
+    "minecraft:banner_patterns", "minecraft:trim", "minecraft:tooltip_display",
     "minecraft:ominous_bottle_amplifier", "minecraft:suspicious_stew_effects",
+    "minecraft:dyed_color", "minecraft:custom_model_data", "minecraft:profile",
+    "minecraft:written_book_content", "minecraft:writable_book_content", "minecraft:container",
+    "minecraft:bundle_contents", "minecraft:base_color", "minecraft:pot_decorations",
+    "minecraft:attribute_modifiers",
 ))
 
 

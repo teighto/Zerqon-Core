@@ -81,7 +81,7 @@ impl Denial {
             Self::IpBanned(reason) => {
                 format!("Your IP address is banned from this server.\nReason: {reason}")
             }
-            Self::NotWhitelisted => "You are not white-listed on this server!".into(),
+            Self::NotWhitelisted => "You are not whitelisted on this server!".into(),
         }
     }
 }
@@ -216,6 +216,18 @@ impl AccessLists {
         source: &str,
         reason: Option<&str>,
     ) -> Result<bool, AccessError> {
+        self.ban_until(uuid, name, source, reason, None)
+    }
+
+    /// `expires` is in seconds since 1970; without it the ban lasts forever.
+    pub fn ban_until(
+        &mut self,
+        uuid: Uuid,
+        name: &str,
+        source: &str,
+        reason: Option<&str>,
+        expires: Option<i64>,
+    ) -> Result<bool, AccessError> {
         let previous = persist_entry(
             &self.directory.join("banned-players.json"),
             &mut self.players,
@@ -225,7 +237,10 @@ impl AccessLists {
                 name: name.into(),
                 created: now_text(),
                 source: source.into(),
-                expires: forever(),
+                expires: expires.map_or_else(forever, |seconds| {
+                    let seconds = u64::try_from(seconds).unwrap_or(0);
+                    format_time(UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                }),
                 reason: reason.map_or_else(default_reason, str::to_owned),
             }),
         )?;

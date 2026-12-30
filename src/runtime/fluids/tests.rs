@@ -4,6 +4,7 @@ struct TestWorld {
     blocks: Catalog,
     chunks: BTreeMap<Column, Arc<Chunk>>,
     work: Schedule,
+    renews: [bool; 2],
 }
 
 impl TestWorld {
@@ -24,6 +25,7 @@ impl TestWorld {
             blocks,
             chunks: BTreeMap::from([((0, 0), Arc::new(Chunk::flat(0, 0, palette)))]),
             work: Schedule::default(),
+            renews: [true, false],
         }
     }
 
@@ -59,6 +61,7 @@ impl TestWorld {
             blocks: &self.blocks,
             chunks: &self.chunks,
             dimension,
+            renews: self.renews,
             edits: Edits::new(),
         }
         .plan(&self.work.take(), kind)
@@ -205,6 +208,24 @@ fn water_replenishes_between_sources_and_reacts_when_a_wall_opens() {
     scene.set([7, 64, 8], "minecraft:air", None);
     scene.step(Kind::Water, Dimension::Overworld);
     assert_eq!(scene.cell([7, 64, 8]).property("level"), Some("1"));
+}
+
+#[test]
+fn game_rules_decide_which_sources_renew() {
+    for (name, kind) in [
+        ("minecraft:water", Kind::Water),
+        ("minecraft:lava", Kind::Lava),
+    ] {
+        for renews in [true, false] {
+            let mut scene = TestWorld::new();
+            scene.renews = [renews; 2];
+            scene.set([7, 64, 7], name, None);
+            scene.set([9, 64, 7], name, None);
+            scene.step(kind, Dimension::Overworld);
+            let level = scene.cell([8, 64, 7]).property("level").map(str::to_owned);
+            assert_eq!(level.as_deref() == Some("0"), renews, "{name} {level:?}");
+        }
+    }
 }
 
 #[test]

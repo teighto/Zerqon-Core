@@ -147,11 +147,34 @@ impl Authenticator {
             return Err(AuthError::InvalidProfile);
         }
         let bytes = response.bytes().await.map_err(|_| AuthError::Unavailable)?;
-        let profile = parse_profile(&bytes, name)?;
+        let profile = parse_profile(&bytes, Some(name))?;
         Ok(Some((profile.uuid, profile.name)))
+    }
+    /// The name and the skin that belong to an account.
+    pub async fn profile(&self, uuid: Uuid) -> Result<Option<VerifiedProfile>, AuthError> {
+        let endpoint = format!("{PROFILE_ENDPOINT}{}", uuid.simple());
+        let response = self
+            .client
+            .get(endpoint)
+            .query(&[("unsigned", "false")])
+            .send()
+            .await
+            .map_err(|_| AuthError::Unavailable)?;
+        match response.status() {
+            reqwest::StatusCode::OK => {}
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NO_CONTENT => return Ok(None),
+            _ => return Err(AuthError::Unavailable),
+        }
+        let length = response.content_length();
+        if length.is_some_and(|length| length > MAX_PROFILE_BYTES as u64) {
+            return Err(AuthError::InvalidProfile);
+        }
+        let bytes = response.bytes().await.map_err(|_| AuthError::Unavailable)?;
+        parse_profile(&bytes, None).map(Some)
     }
 }
 
+const PROFILE_ENDPOINT: &str = "https://sessionserver.mojang.com/session/minecraft/profile/";
 const LOOKUP_ENDPOINT: &str = "https://api.minecraftservices.com/minecraft/profile/lookup/name/";
 
 pub fn fresh_verify_token() -> Result<[u8; 4], AuthError> {
@@ -227,10 +250,10 @@ async fn request_profile(
         }
         bytes.extend_from_slice(&chunk);
     }
-    parse_profile(&bytes, name)
+    parse_profile(&bytes, Some(name))
 }
 
-fn parse_profile(bytes: &[u8], requested_name: &str) -> Result<VerifiedProfile, AuthError> {
+fn parse_profile(bytes: &[u8], requested_name: Option<&str>) -> Result<VerifiedProfile, AuthError> {
     #[derive(Deserialize)]
     struct Response {
         id: String,
@@ -244,7 +267,7 @@ fn parse_profile(bytes: &[u8], requested_name: &str) -> Result<VerifiedProfile, 
     let response: Response =
         serde_json::from_slice(bytes).map_err(|_| AuthError::InvalidProfile)?;
     if !valid_username(&response.name)
-        || !response.name.eq_ignore_ascii_case(requested_name)
+        || requested_name.is_some_and(|name| !response.name.eq_ignore_ascii_case(name))
         || response.id.len() != 32
         || !response.id.bytes().all(|byte| byte.is_ascii_hexdigit())
         || response.properties.len() > 32
@@ -476,14 +499,14 @@ mod tests {
     #[test]
     fn session_profile_uses_only_matching_authoritative_identity() {
         let body = br#"{"id":"069a79f444e94726a5befca90e38aaf5","name":"Notch","properties":[{"name":"textures","value":"encoded","signature":"signature"}]}"#;
-        let profile = parse_profile(body, "notch").unwrap();
+        let profile = parse_profile(body, Some("notch")).unwrap();
         assert_eq!(
             profile.uuid.to_string(),
             "069a79f4-44e9-4726-a5be-fca90e38aaf5"
         );
         assert_eq!(profile.name, "Notch");
         assert_eq!(profile.properties[0].value, "encoded");
-        assert!(parse_profile(body, "Impostor").is_err());
+        assert!(parse_profile(body, Some("Impostor")).is_err());
         for bad in [
             br#"{"id":"00000000000000000000000000000000","name":"Notch"}"#.as_slice(),
             br#"{"id":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch"}"#,
@@ -491,7 +514,7 @@ mod tests {
             br#"{"id":"069a79f444e94726a5befca90e38aaf5","name":"Bad Name"}"#,
             b"not json",
         ] {
-            assert!(parse_profile(bad, "Notch").is_err());
+            assert!(parse_profile(bad, Some("Notch")).is_err());
         }
     }
 

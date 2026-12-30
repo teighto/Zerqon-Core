@@ -17,6 +17,10 @@ fn index(inventory: &PlayerInventory, hand: Hand) -> usize {
 }
 
 impl Rod {
+    pub fn stack(&self) -> &ItemStack {
+        &self.stack
+    }
+
     fn matches(&self, inventory: &SessionInventory) -> bool {
         inventory.0.record.menu.is_none()
             && self.slot == index(inventory, self.hand)
@@ -75,7 +79,7 @@ impl InventoryHandle {
         &self,
         rod: Rod,
         revision: u64,
-        fish: Option<&'static str>,
+        catch: Option<ItemStack>,
         wear: u32,
     ) -> Result<(), InventoryServiceError> {
         let (uuid, id) = (self.session.uuid, self.session.id);
@@ -93,29 +97,24 @@ impl InventoryHandle {
                     {
                         return Ok(false);
                     }
-                    if let Some(key) = fish {
-                        let item =
-                            catalog
-                                .item_id(key)
-                                .ok_or(InventoryServiceError::Unavailable(
-                                    "fish missing from registry",
-                                ))?;
-                        // This is a single item, so a failed insert changed no slots.
-                        match grant(inventory, catalog, item, 1) {
-                            Err(InventoryServiceError::Limit(_)) => return Ok(true),
-                            outcome => outcome?,
+                    // This is a single stack, so a failed insert changed no slots.
+                    let full = match &catch {
+                        Some(stack) => {
+                            let count = u32::from(stack.count());
+                            grant_part(inventory, catalog, stack.with_count(1)?, count)? > 0
                         }
-                    }
-                    if inventory.0.record.game_mode == GameMode::Survival {
+                        None => false,
+                    };
+                    if inventory.0.record.game_mode.mortal() {
                         let worn = crate::ignition_item::wear_item(catalog, &rod.stack, wear)?;
                         inventory.set_slot(catalog, rod.slot as i16, worn)?;
                     }
-                    Ok(false)
+                    Ok(full)
                 },
             )
             .await?;
         if full {
-            let message = crate::packets::system_chat("Inventory full. The fish got away.");
+            let message = crate::packets::system_chat("Inventory full. The catch got away.");
             self.service
                 .players
                 .dispatch_batches(vec![(uuid, id, vec![message.into()])])?;

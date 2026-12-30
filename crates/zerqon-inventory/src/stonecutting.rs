@@ -105,6 +105,11 @@ impl StonecuttingBook {
             .map(|(key, _)| key.as_str())
     }
 
+    pub(crate) fn name(&self, input: &Slot, selected: Option<usize>) -> Option<&str> {
+        let recipes = self.by_input.get(&input.as_ref()?.item())?;
+        Some(&recipes.get(selected?)?.0)
+    }
+
     pub fn output(&self, input: &Slot, selected: Option<usize>) -> Option<&ItemStack> {
         let recipes = self.by_input.get(&input.as_ref()?.item())?;
         Some(&recipes.get(selected?)?.1)

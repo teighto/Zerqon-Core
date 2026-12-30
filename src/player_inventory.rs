@@ -1,4 +1,5 @@
 use crate::{
+    attributes::{self as a, Sheet},
     crafting_data::CraftingData,
     game_mode::GameMode,
     lifecycle::{JobGuard, Lifecycle, RegistrationError},
@@ -19,9 +20,9 @@ use std::{
 use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 use zerqon_inventory::{
-    CreativeSlotRequest, DecodeLimits, InventoryPolicy, ItemCatalog, ItemId, ItemStack,
-    PlayerInventory, ValidatedPatch, decode_carried_slot, decode_click, decode_creative_slot,
-    encode_content_body, encode_held_slot_body, encode_server_stack,
+    CreativeSlotRequest, DecodeLimits, InventoryPolicy, ItemCatalog, ItemId, ItemStack, Modifier,
+    Operation, PlayerInventory, ValidatedPatch, decode_carried_slot, decode_click,
+    decode_creative_slot, encode_content_body, encode_held_slot_body, encode_server_stack,
 };
 
 pub const MAX_INVENTORY_SYNC_BYTES: usize = 256 * 1024;
@@ -93,6 +94,26 @@ struct Session {
     generation: AtomicU64,
     rate: Mutex<MutationRate>,
     activity: Arc<InventoryActivity>,
+}
+
+/// Changes that a Bukkit plugin made to a player in one callback.
+#[derive(Default)]
+pub(crate) struct PluginChange {
+    pub slots: std::collections::BTreeMap<usize, zerqon_inventory::Slot>,
+    pub ender: std::collections::BTreeMap<usize, zerqon_inventory::Slot>,
+    pub held: Option<u8>,
+    pub experience: Option<u32>,
+}
+
+/// Bukkit counts the hotbar first, then the backpack, boots to helmet and the
+/// other hand. The window begins with crafting and has the armor the other way.
+fn window_slot(slot: usize) -> usize {
+    match slot {
+        0..=8 => 36 + slot,
+        36..=39 => 8 - (slot - 36),
+        40 => 45,
+        slot => slot,
+    }
 }
 
 #[derive(Clone)]
@@ -371,6 +392,7 @@ pub struct InventoryHandle {
 pub(crate) struct Equipment {
     packet: Bytes,
     armor: crate::players::ArmorStats,
+    attributes: crate::attributes::Sheet,
     food_mask: u64,
 }
 
@@ -386,7 +408,7 @@ fn publish_equipment(
     id: i32,
     equipment: Equipment,
 ) -> Result<(), crate::players::PlayerError> {
-    players.set_armor(uuid, id, equipment.armor)?;
+    players.set_armor(uuid, id, equipment.armor, equipment.attributes)?;
     players.set_equipment(uuid, id, equipment.packet)
 }
 
@@ -669,6 +691,32 @@ impl MixedInventoryLease {
                 policy,
                 &crafting.recipes,
             )?,
+            20 => {
+                let mut rest = body;
+                let mut number = || {
+                    zerqon_protocol::codec::get_varint(&mut rest)
+                        .map_err(zerqon_inventory::ItemError::from)
+                };
+                let (slot, id) = (number()?, number()?);
+                let &[open] = rest else {
+                    return Err(zerqon_inventory::InventoryError::InvalidButton.into());
+                };
+                if let Some(menu) = &mut record.menu
+                    && menu.id == id
+                    && matches!(menu.layout(), zerqon_inventory::MenuLayout::Crafter(_))
+                    && let Ok(slot) = usize::try_from(slot)
+                    && menu.contents.get(slot).is_some_and(Option::is_none)
+                {
+                    let bit = 1 << slot;
+                    menu.closed = if open == 0 {
+                        menu.closed | bit
+                    } else {
+                        menu.closed & !bit
+                    };
+                    record.inventory.advance_state_id();
+                }
+                return Ok(Vec::new());
+            }
             19 => {
                 let mut remaining = body;
                 let id = zerqon_protocol::codec::get_varint(&mut remaining)
@@ -685,6 +733,80 @@ impl MixedInventoryLease {
             }
         };
         Ok(result.drops)
+    }
+    /// A click on a recipe in the recipe book.
+    pub(crate) fn place_recipe(
+        &self,
+        record: &mut PlayerRecord,
+        mut body: &[u8],
+        can_interact: bool,
+        known: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Vec<ItemStack>, InventoryServiceError> {
+        use zerqon_inventory::{InventoryError, ItemError, MenuLayout, MenuSlots, Placing};
+        use zerqon_protocol::codec::get_varint;
+        let service = self.service();
+        let crafting = &service.crafting;
+        let container = get_varint(&mut body).map_err(ItemError::from)?;
+        let page = get_varint(&mut body).map_err(ItemError::from)?;
+        let &[all] = body else {
+            return Err(InventoryError::InvalidButton.into());
+        };
+        let creative = record.game_mode == GameMode::Creative;
+        let policy = InventoryPolicy {
+            creative,
+            can_interact,
+            allow_drops: true,
+        };
+        if container != record.menu.as_ref().map_or(0, |menu| menu.id) {
+            return Err(InventoryError::WrongContainer.into());
+        }
+        let book = &crafting.book;
+        let Some(recipe) = book
+            .page(page)
+            .filter(|name| known.is_some_and(|known| known.contains(*name)))
+            .and_then(|name| book.get(name))
+        else {
+            // The client may still show a recipe that was just taken away.
+            return Ok(Vec::new());
+        };
+        let (menu, recipes) = match &mut record.menu {
+            None => (None, &crafting.recipes),
+            Some(menu) => {
+                let layout = menu.layout();
+                let recipes = match (layout, menu.cooking_kind()) {
+                    (MenuLayout::Crafting, _) => &crafting.table_recipes,
+                    (MenuLayout::Cooking, Some(kind)) => crafting.cooking.recipes(kind),
+                    _ => return Err(InventoryError::WrongContainer.into()),
+                };
+                let contents = if layout == MenuLayout::Crafting {
+                    &mut record.table
+                } else {
+                    &mut menu.contents
+                };
+                let slots = MenuSlots {
+                    contents,
+                    view: &mut menu.view,
+                    layout,
+                };
+                (Some(slots), recipes)
+            }
+        };
+        let (placing, effects) = record.inventory.place_recipe(
+            menu,
+            &service.catalog,
+            recipe,
+            all != 0,
+            policy,
+            recipes,
+        )?;
+        if placing == Placing::Ghost
+            && let Some(packet) = book.ghost_packet(container, page)
+        {
+            service
+                .players
+                .send_to(self.session().uuid, packet.into())?;
+        }
+        Ok(effects.drops)
     }
     pub(crate) fn catalog(&self) -> &ItemCatalog {
         &self.service().catalog
@@ -724,8 +846,11 @@ impl MixedInventoryLease {
                 .as_ref()
                 .and_then(|player| player.0.record.menu.as_ref())
                 .is_some_and(|menu| {
-                    matches!(menu.kind, crate::menus::MenuKind::Storage { .. })
-                        && menu.positions().contains(&position)
+                    matches!(
+                        menu.kind,
+                        crate::menus::MenuKind::Storage { .. }
+                            | crate::menus::MenuKind::EnderChest { .. }
+                    ) && menu.positions().contains(&position)
                 })
             {
                 count += 1;
@@ -826,11 +951,14 @@ impl<'lease> MixedPlayerGuard<'lease> {
             || durable.record.inventory.cursor() != current.record.inventory.cursor()
             || durable.record.inventory.selected() != current.record.inventory.selected()
             || durable.record.table != current.record.table
+            || durable.record.ender != current.record.ender
             || durable.record.location != current.record.location
             || durable.record.experience != current.record.experience
             || durable.record.enchantment_seed != current.record.enchantment_seed
             || durable.record.respawn_bed != current.record.respawn_bed
             || durable.record.forced_spawn != current.record.forced_spawn
+            || durable.record.respawn_dimension != current.record.respawn_dimension
+            || durable.record.attributes != current.record.attributes.lasting()
         {
             return Err(crate::managed_tasks::CleanupError(
                 "mixed player snapshot diverged from the locked session".into(),
@@ -1346,6 +1474,10 @@ impl InventoryService {
                         changed = true;
                         slot_changed = true;
                     }
+                    if menu.closed != source.closed {
+                        menu.closed = source.closed;
+                        changed = true;
+                    }
                     if menu.cooking != source.cooking {
                         menu.cooking = source.cooking.clone();
                         changed = true;
@@ -1418,7 +1550,7 @@ impl InventoryService {
             .lock()
             .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?;
         let mut result = Vec::new();
-        for player in players {
+        for player in players.iter().filter(|player| !player.spectator) {
             let Some(session) = sessions
                 .get(&player.uuid)
                 .filter(|s| s.id == player.id && !s.closed.load(Ordering::Acquire))
@@ -1626,17 +1758,31 @@ impl InventoryService {
         Ok(sound)
     }
 
-    pub(crate) async fn wear_shield(self:&Arc<Self>,uuid:Uuid,id:i32,slot:u8,cost:u32)->Result<bool,InventoryServiceError>{
-        let session=self.session_of(uuid,id)?;
-        let (batch,broke)=self.change_with_result(session,None,move|inv,catalog|{
-            let Some(stack)=inv.slots()[slot as usize].as_ref() else{return Ok(false)};
-            if catalog.item(stack.item())?.key!="minecraft:shield" || inv.0.record.game_mode==GameMode::Creative{return Ok(false)}
-            let worn=crate::ignition_item::wear_item(catalog,stack,cost)?;
-            let broken=worn.is_none();
-            inv.set_slot(catalog,i16::from(slot),worn)?;
-            Ok(broken)
-        }).await?;
-        self.players.dispatch_batches(vec![(uuid,id,batch)])?;
+    pub(crate) async fn wear_shield(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+        slot: u8,
+        cost: u32,
+    ) -> Result<bool, InventoryServiceError> {
+        let session = self.session_of(uuid, id)?;
+        let (batch, broke) = self
+            .change_with_result(session, None, move |inv, catalog| {
+                let Some(stack) = inv.slots()[slot as usize].as_ref() else {
+                    return Ok(false);
+                };
+                if catalog.item(stack.item())?.key != "minecraft:shield"
+                    || inv.0.record.game_mode == GameMode::Creative
+                {
+                    return Ok(false);
+                }
+                let worn = crate::ignition_item::wear_item(catalog, stack, cost)?;
+                let broken = worn.is_none();
+                inv.set_slot(catalog, i16::from(slot), worn)?;
+                Ok(broken)
+            })
+            .await?;
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
         Ok(broke)
     }
 
@@ -1724,49 +1870,254 @@ impl InventoryService {
         Ok(broken)
     }
 
-    pub(crate) async fn enchant_main_hand(self:&Arc<Self>,uuid:Uuid,id:i32,key:String,level:u8)->Result<(),InventoryServiceError>{
-        let session=self.session_of(uuid,id)?;
-        let batch=self.change(session,move|inv,catalog|{
-            let index=36+usize::from(inv.selected());
-            let stack=inv.slots()[index].as_ref().ok_or(InventoryServiceError::Unavailable("Hold an item in your hand"))?;
-            let next=catalog.enchant_held(stack,&key,level)?;
-            inv.set_slot(catalog,index as i16,Some(next))?;
-            Ok(())
-        }).await?;
-        self.players.dispatch_batches(vec![(uuid,id,batch)])?;
+    pub(crate) async fn enchant_main_hand(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+        key: String,
+        level: u8,
+    ) -> Result<(), InventoryServiceError> {
+        let session = self.session_of(uuid, id)?;
+        let batch = self
+            .change(session, move |inv, catalog| {
+                let index = 36 + usize::from(inv.selected());
+                let stack =
+                    inv.slots()[index]
+                        .as_ref()
+                        .ok_or(InventoryServiceError::Unavailable(
+                            "Hold an item in your hand",
+                        ))?;
+                let next = catalog.enchant_held(stack, &key, level)?;
+                inv.set_slot(catalog, index as i16, Some(next))?;
+                Ok(())
+            })
+            .await?;
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
         Ok(())
     }
 
-    pub(crate) async fn experience_command(self:&Arc<Self>,uuid:Uuid,id:i32,action:&str,levels:bool,value:i32)->Result<u32,InventoryServiceError>{
-        let session=self.session_of(uuid,id)?;
-        if action=="query"{
-            let guard=session.inventory.lock().map_err(|_|InventoryServiceError::Unavailable("inventory lock poisoned"))?;
-            let total=guard.as_ref().ok_or(InventoryServiceError::Unavailable("inventory is loading"))?.0.record.experience;
-            return Ok(if levels{crate::menus::experience_level(total)}else{crate::menus::experience_points(total)})
+    pub(crate) async fn experience_command(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+        action: &str,
+        levels: bool,
+        value: i32,
+    ) -> Result<u32, InventoryServiceError> {
+        let session = self.session_of(uuid, id)?;
+        if action == "query" {
+            let guard = session
+                .inventory
+                .lock()
+                .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
+            let total = guard
+                .as_ref()
+                .ok_or(InventoryServiceError::Unavailable("inventory is loading"))?
+                .0
+                .record
+                .experience;
+            return Ok(if levels {
+                crate::menus::experience_level(total)
+            } else {
+                crate::menus::experience_points(total)
+            });
         }
-        let add=action=="add";
-        let (batch,n)=self.change_with_result(session,None,move|inv,_|{
-            let current=inv.0.record.experience;
-            let mut next=if levels {crate::menus::experience_level(current)} else {current};
-            next=if add{next.saturating_add_signed(value)}else{u32::try_from(value).map_err(|_|InventoryServiceError::Limit("negative experience"))?};
-            let total=if levels{
-                crate::menus::at_level(current,next)
-            }else if add{Some(next)}else{crate::menus::set_points(current,next)};
-            inv.0.record.experience=total.filter(|n|*n<=i32::MAX as u32).ok_or(InventoryServiceError::Limit("experience exceeds level or protocol limit"))?;
-            Ok(next)
-        }).await?;
-        self.players.dispatch_batches(vec![(uuid,id,batch)])?;
+        let add = action == "add";
+        let (batch, n) = self
+            .change_with_result(session, None, move |inv, _| {
+                let current = inv.0.record.experience;
+                let mut next = if levels {
+                    crate::menus::experience_level(current)
+                } else {
+                    current
+                };
+                next = if add {
+                    next.saturating_add_signed(value)
+                } else {
+                    u32::try_from(value)
+                        .map_err(|_| InventoryServiceError::Limit("negative experience"))?
+                };
+                let total = if levels {
+                    crate::menus::at_level(current, next)
+                } else if add {
+                    Some(next)
+                } else {
+                    crate::menus::set_points(current, next)
+                };
+                inv.0.record.experience =
+                    total
+                        .filter(|n| *n <= i32::MAX as u32)
+                        .ok_or(InventoryServiceError::Limit(
+                            "experience exceeds level or protocol limit",
+                        ))?;
+                Ok(next)
+            })
+            .await?;
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
         Ok(n)
     }
 
-    pub(crate) async fn set_spawnpoint(self:&Arc<Self>,uuid:Uuid,id:i32,pos:[i32;3])->Result<(),InventoryServiceError>{
-        let session=self.session_of(uuid,id)?;
-        let batch=self.change(session,move|inv,_|{
-            inv.0.record.respawn_bed=Some(pos);
-            inv.0.record.forced_spawn=true;
-            Ok(())
-        }).await?;
-        self.players.dispatch_batches(vec![(uuid,id,batch)])?;
+    pub(crate) async fn change_attributes<R: Send + 'static>(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+        edit: impl FnOnce(&mut crate::attributes::Changes) -> R + Send + 'static,
+    ) -> Result<R, InventoryServiceError> {
+        let session = self.session_of(uuid, id)?;
+        let (batch, result) = self
+            .change_with_result(session, None, move |player, _| {
+                let changes = &mut player.0.record.attributes;
+                let result = edit(changes);
+                if !changes.valid() {
+                    return Err(InventoryServiceError::Limit("invalid attributes"));
+                }
+                Ok(result)
+            })
+            .await?;
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
+        Ok(result)
+    }
+
+    pub(crate) async fn set_spawnpoint(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+        dimension: zerqon_world::Dimension,
+        pos: [i32; 3],
+        forced: bool,
+    ) -> Result<(), InventoryServiceError> {
+        let session = self.session_of(uuid, id)?;
+        let batch = self
+            .change(session, move |inv, _| {
+                inv.0.record.respawn_bed = Some(pos);
+                inv.0.record.forced_spawn = forced;
+                inv.0.record.respawn_dimension = dimension;
+                Ok(())
+            })
+            .await?;
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
+        Ok(())
+    }
+
+    /// The 41 slots in the order Bukkit numbers them, and the held one.
+    pub(crate) fn plugin_slots(
+        &self,
+        uuid: Uuid,
+    ) -> Result<(Vec<zerqon_inventory::Slot>, u8), InventoryServiceError> {
+        self.read_player(uuid, |player| {
+            let slots = player.slots();
+            let picked = (0..41)
+                .map(|slot| slots[window_slot(slot)].clone())
+                .collect();
+            (picked, player.selected())
+        })
+    }
+
+    /// Takes one item from a hand if it still holds the expected stack.
+    pub(crate) async fn spend_held(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+        hand: zerqon_inventory::Hand,
+        expected: zerqon_inventory::ItemStack,
+    ) -> Result<(), InventoryServiceError> {
+        let batch = self
+            .change(self.session_of(uuid, id)?, move |player, catalog| {
+                let slot = match hand {
+                    zerqon_inventory::Hand::Main => 36 + i16::from(player.selected()),
+                    zerqon_inventory::Hand::Off => 45,
+                };
+                if player.slots()[slot as usize].as_ref() == Some(&expected) {
+                    let rest = (expected.count() > 1)
+                        .then(|| expected.with_count(expected.count() - 1))
+                        .transpose()?;
+                    player.set_slot(catalog, slot, rest)?;
+                }
+                Ok(())
+            })
+            .await?;
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
+        Ok(())
+    }
+
+    pub(crate) fn plugin_ender_chest(
+        &self,
+        uuid: Uuid,
+    ) -> Result<Vec<zerqon_inventory::Slot>, InventoryServiceError> {
+        self.read_player(uuid, |player| player.0.record.ender.clone())
+    }
+
+    pub(crate) fn plugin_experience(&self, uuid: Uuid) -> Result<u32, InventoryServiceError> {
+        self.read_player(uuid, |player| player.0.record.experience)
+    }
+
+    fn read_player<T>(
+        &self,
+        uuid: Uuid,
+        read: impl FnOnce(&SessionInventory) -> T,
+    ) -> Result<T, InventoryServiceError> {
+        let session = self
+            .sessions
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("session lock poisoned"))?
+            .get(&uuid)
+            .cloned()
+            .ok_or(InventoryServiceError::Unavailable(
+                "player is not connected",
+            ))?;
+        let player = session
+            .inventory
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
+        player
+            .as_ref()
+            .map(read)
+            .ok_or(InventoryServiceError::Unavailable("inventory is loading"))
+    }
+
+    /// Writes slots by their Bukkit number, selects a hotbar slot and sets the
+    /// experience as one change, which the client receives together.
+    pub(crate) async fn plugin_change(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+        change: PluginChange,
+    ) -> Result<(), InventoryServiceError> {
+        let batch = self
+            .change(self.session_of(uuid, id)?, move |player, catalog| {
+                for (slot, stack) in change.slots {
+                    if slot > 40 {
+                        return Err(InventoryServiceError::Limit("unknown inventory slot"));
+                    }
+                    player.set_slot(catalog, window_slot(slot) as i16, stack)?;
+                }
+                let record = &mut player.0.record;
+                for (slot, stack) in change.ender {
+                    let place = record
+                        .ender
+                        .get_mut(slot)
+                        .ok_or(InventoryServiceError::Limit("unknown ender chest slot"))?;
+                    if let Some(menu) = &mut record.menu
+                        && matches!(menu.kind, crate::menus::MenuKind::EnderChest { .. })
+                    {
+                        menu.contents[slot].clone_from(&stack);
+                    }
+                    *place = stack;
+                }
+                if let Some(held) = change.held {
+                    player.select_hotbar(i16::from(held))?;
+                }
+                if let Some(experience) = change.experience {
+                    player.0.record.experience = experience;
+                }
+                Ok(())
+            })
+            .await?;
+        let mut batch: Vec<bytes::Bytes> = batch.into_iter().collect();
+        if let Some(held) = change.held {
+            batch.push(vec![107, held].into());
+        }
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
         Ok(())
     }
 
@@ -1881,6 +2232,23 @@ impl InventoryService {
         self.players.dispatch_batches(vec![(uuid, id, batch)])?;
         Ok(())
     }
+    /// Puts items into the inventory. The answer is how many found no place.
+    pub(crate) async fn give_stack(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        id: i32,
+        stack: ItemStack,
+        count: u32,
+    ) -> Result<u32, InventoryServiceError> {
+        let session = self.session_of(uuid, id)?;
+        let (batch, left) = self
+            .change_with_result(session, None, move |inventory, catalog| {
+                grant_part(inventory, catalog, stack, count)
+            })
+            .await?;
+        self.players.dispatch_batches(vec![(uuid, id, batch)])?;
+        Ok(left)
+    }
     async fn change<F>(
         self: &Arc<Self>,
         session: Arc<Session>,
@@ -1926,14 +2294,16 @@ impl InventoryService {
                 return Err(InventoryServiceError::Unavailable("inventory changed before rollback"));
             }
             let result = operation(&mut candidate,&catalog)?;
+            candidate.0.record.keep_ender_chest();
             let (packets,equipment)=record_packets(session.id,&candidate.0.record,&catalog,&crafting)?;
             let generation=session.generation.load(Ordering::Relaxed).checked_add(1).ok_or(InventoryServiceError::Limit("session generation exhausted"))?;
             let previous=current.as_ref().ok_or(InventoryServiceError::Unavailable("inventory is loading"))?;
             if previous.slots()!=candidate.slots()||previous.cursor()!=candidate.cursor()||previous.selected()!=candidate.selected()
                 || previous.0.record.table != candidate.0.record.table
+                || previous.0.record.ender != candidate.0.record.ender
                 || previous.0.record.experience != candidate.0.record.experience
                 || previous.0.record.enchantment_seed != candidate.0.record.enchantment_seed
-                || previous.0.record.respawn_bed != candidate.0.record.respawn_bed || previous.0.record.forced_spawn != candidate.0.record.forced_spawn
+                || previous.0.record.respawn_bed != candidate.0.record.respawn_bed || previous.0.record.forced_spawn != candidate.0.record.forced_spawn || previous.0.record.respawn_dimension != candidate.0.record.respawn_dimension
                 || previous.0.record.location != candidate.0.record.location || previous.0.record.game_mode != candidate.0.record.game_mode || previous.0.record.previous_game_mode != candidate.0.record.previous_game_mode {
                 // A failed operation must be reversible even on the last allowed write.
                 if undo.is_none() {
@@ -1951,19 +2321,34 @@ impl InventoryService {
         }).await
     }
 }
+/// The bed, the anchor or the point of a command where a player comes back.
+#[derive(Clone, Copy, Debug)]
+pub struct RespawnPlace {
+    pub dimension: zerqon_world::Dimension,
+    pub position: [i32; 3],
+    pub forced: bool,
+}
+
 impl InventoryHandle {
-    pub fn respawn_bed(&self) -> Result<Option<([i32; 3],bool)>, InventoryServiceError> {
+    pub(crate) fn uuid(&self) -> Uuid {
+        self.session.uuid
+    }
+    pub fn respawn_place(&self) -> Result<Option<RespawnPlace>, InventoryServiceError> {
         let guard = self
             .session
             .inventory
             .lock()
             .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
-        let record=&guard
+        let record = &guard
             .as_ref()
             .ok_or(InventoryServiceError::Unavailable("inventory is loading"))?
             .0
             .record;
-        Ok(record.respawn_bed.map(|pos|(pos,record.forced_spawn)))
+        Ok(record.respawn_bed.map(|position| RespawnPlace {
+            dimension: record.respawn_dimension,
+            position,
+            forced: record.forced_spawn,
+        }))
     }
     pub fn saved_location(
         &self,
@@ -2154,7 +2539,7 @@ impl InventoryHandle {
                         Ok(_) | Err(zerqon_inventory::InventoryError::DroppingUnavailable) => {}
                         Err(error) => return Err(error.into()),
                     }
-                    let equipment = equipment(session.id, &candidate, &catalog)?;
+                    let equipment = equipment(session.id, &candidate.0.record, &catalog)?;
                     let generation = session
                         .generation
                         .load(Ordering::Relaxed)
@@ -2200,6 +2585,26 @@ impl InventoryHandle {
         ))
     }
 
+    /// The player scrolled to an item inside a bundle.
+    pub fn choose_from_bundle(&self, slot: i32, item: i32) -> Result<(), InventoryServiceError> {
+        ensure_open(&self.session)?;
+        let mut current = self
+            .session
+            .inventory
+            .lock()
+            .map_err(|_| InventoryServiceError::Unavailable("inventory lock poisoned"))?;
+        current
+            .as_mut()
+            .ok_or(InventoryServiceError::Unavailable("inventory is loading"))?
+            .choose_from_bundle(slot, item);
+        Ok(())
+    }
+
+    pub fn held_bundle(&self, hand: zerqon_inventory::Hand) -> Result<bool, InventoryServiceError> {
+        let held = self.held_stack(hand)?;
+        Ok(held.is_some_and(|stack| self.service.catalog.is_bundle(&stack)))
+    }
+
     pub fn held_stack(
         &self,
         hand: zerqon_inventory::Hand,
@@ -2218,6 +2623,12 @@ impl InventoryHandle {
             zerqon_inventory::Hand::Off => current.slots()[45].clone(),
         })
     }
+    /// One item of a kind without anything special.
+    pub(crate) fn plain_item(&self, name: &str) -> Result<ItemStack, InventoryServiceError> {
+        let id = self.service.catalog.item_id(name);
+        let id = id.ok_or(InventoryServiceError::Unavailable("unknown item"))?;
+        Ok(ItemStack::new(id, 1, Default::default())?)
+    }
     pub fn item_key(
         &self,
         stack: &zerqon_inventory::ItemStack,
@@ -2226,10 +2637,14 @@ impl InventoryHandle {
     }
     pub fn mining_profile(
         &self,
-        block: &str,
+        block: zerqon_blocks::State<'_>,
         held: &zerqon_inventory::Slot,
     ) -> crate::Result<crate::mining::Profile> {
-        crate::mining::profile(block, held, &self.service.catalog)
+        let digger = self
+            .service
+            .players
+            .digger(self.session.uuid, self.session.id)?;
+        crate::mining::profile(block, held, &self.service.catalog, digger)
     }
     pub fn armor_in_hand(
         &self,
@@ -2555,7 +2970,7 @@ fn record_packets(
     )?);
     let mut held = vec![107];
     held.extend(encode_held_slot_body(inventory.selected())?);
-    let equipment = equipment(id, inventory, catalog)?;
+    let equipment = equipment(id, record, catalog)?;
     if content.len() + held.len() + equipment.packet.len() > MAX_INVENTORY_SYNC_BYTES {
         return Err(InventoryServiceError::Limit(
             "combined inventory snapshot exceeds 256 KiB",
@@ -2600,6 +3015,13 @@ fn record_packets(
                     && contents.as_ref().is_some_and(|slots| slots[3].is_none()),
             )),
             zerqon_inventory::Workstation::Grindstone => None,
+            zerqon_inventory::Workstation::Beacon => {
+                for (index, effect) in (1..).zip(menu.powers) {
+                    let value = effect.map_or(0, |id| i16::from(id) + 1);
+                    batch.push(crate::menus::property_packet(menu.id, index, value).into());
+                }
+                Some(i16::from(power))
+            }
         };
         if let Some(value) = property {
             batch.push(crate::menus::property_packet(menu.id, 0, value).into());
@@ -2633,6 +3055,16 @@ fn record_packets(
         }
     }
     if let Some(menu) = &record.menu
+        && let zerqon_inventory::MenuLayout::Crafter(closed) = menu.layout()
+    {
+        for slot in 0..9 {
+            let value = i16::from(closed & 1 << slot != 0);
+            batch.push(crate::menus::property_packet(menu.id, slot, value).into());
+        }
+        let powered = i16::from(menu.powered);
+        batch.push(crate::menus::property_packet(menu.id, 9, powered).into());
+    }
+    if let Some(menu) = &record.menu
         && let Some(progress) = &menu.cooking
     {
         let values = if menu.layout() == zerqon_inventory::MenuLayout::Brewing {
@@ -2660,12 +3092,6 @@ fn record_packets(
         }
     }
     batch.push(crate::menus::experience_packet(record.experience).into());
-    let held = inventory
-        .selected_stack()
-        .as_ref()
-        .map(|stack| catalog.item(stack.item()).map(|item| item.key.as_str()))
-        .transpose()?;
-    batch.push(crate::combat::attributes(id, record.game_mode, held).into());
     batch.push(equipment.packet.clone());
     if batch.iter().map(Bytes::len).sum::<usize>() > MAX_INVENTORY_SYNC_BYTES {
         return Err(InventoryServiceError::Limit(
@@ -2675,11 +3101,73 @@ fn record_packets(
     Ok((batch.into(), equipment))
 }
 
+/// Enchantments that change an attribute: the name, where they count, the
+/// attribute and the amount of a level.
+type Enchanted = (&'static str, &'static str, u8, Operation, fn(f64) -> f64);
+const ENCHANTED: [Enchanted; 8] = {
+    use Operation::{AddMultipliedBase, AddMultipliedTotal, AddValue};
+    [
+        (
+            "efficiency",
+            "mainhand",
+            a::MINING_EFFICIENCY,
+            AddValue,
+            |level| level * level + 1.0,
+        ),
+        (
+            "sweeping_edge",
+            "mainhand",
+            a::SWEEPING,
+            AddValue,
+            |level| level / (level + 1.0),
+        ),
+        (
+            "depth_strider",
+            "feet",
+            a::WATER_MOVEMENT,
+            AddValue,
+            |level| level / 3.0,
+        ),
+        (
+            "swift_sneak",
+            "legs",
+            a::SNEAKING_SPEED,
+            AddValue,
+            |level| 0.15 * level,
+        ),
+        ("respiration", "head", a::OXYGEN_BONUS, AddValue, |level| {
+            level
+        }),
+        (
+            "aqua_affinity",
+            "head",
+            a::SUBMERGED_MINING,
+            AddMultipliedTotal,
+            |level| 4.0 * level,
+        ),
+        (
+            "blast_protection",
+            "armor",
+            a::BLAST_RESISTANCE,
+            AddValue,
+            |level| 0.15 * level,
+        ),
+        (
+            "fire_protection",
+            "armor",
+            a::BURNING_TIME,
+            AddMultipliedBase,
+            |level| -0.15 * level,
+        ),
+    ]
+};
+
 fn equipment(
     id: i32,
-    inventory: &PlayerInventory,
+    record: &PlayerRecord,
     catalog: &ItemCatalog,
 ) -> Result<Equipment, InventoryServiceError> {
+    let inventory = &record.inventory;
     let mut packet = vec![104];
     zerqon_protocol::codec::put_varint(id, &mut packet);
     packet.push(0x80);
@@ -2694,25 +3182,41 @@ fn equipment(
     if let Some(chest) = &inventory.slots()[6]
         && catalog.item(chest.item())?.key == "minecraft:elytra"
     {
-        let damage = catalog.effective_component(chest, "minecraft:damage")?.and_then(|v| v.as_u64()).unwrap_or(0);
-        let maximum = catalog.effective_component(chest, "minecraft:max_damage")?.and_then(|v| v.as_u64()).unwrap_or(432);
+        let damage = catalog
+            .effective_component(chest, "minecraft:damage")?
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let maximum = catalog
+            .effective_component(chest, "minecraft:max_damage")?
+            .and_then(|v| v.as_u64())
+            .unwrap_or(432);
         armor.elytra = damage.saturating_add(1) < maximum;
     }
-    let enchantments=catalog.component_id("minecraft:enchantments");
-    let level=|stack:&ItemStack,name:&str|{
-        if let Some(zerqon_inventory::ComponentValue::Enchantments(values))=enchantments.and_then(|id|stack.patch().added().get(&id)){
+    let enchantments = catalog.component_id("minecraft:enchantments");
+    let level = |stack: &ItemStack, name: &str| {
+        if let Some(zerqon_inventory::ComponentValue::Enchantments(values)) =
+            enchantments.and_then(|id| stack.patch().added().get(&id))
+        {
             values.get(name).copied().unwrap_or_default()
-        }else{0}
+        } else {
+            0
+        }
     };
-    for (hand,slot) in [36+inventory.selected(),45].into_iter().enumerate(){
-        if let Some(stack)=&inventory.slots()[usize::from(slot)]{
-            let key=&catalog.item(stack.item())?.key;
-            if key=="minecraft:shield" {armor.shield_slots[hand]=Some(slot);}
-            if hand==0{
-                armor.axe=key.ends_with("_axe");
-                armor.sharpness=level(stack,"minecraft:sharpness");
-                armor.fire_aspect=level(stack,"minecraft:fire_aspect");
-                armor.knockback=level(stack,"minecraft:knockback").min(10);
+    for (hand, slot) in [36 + inventory.selected(), 45].into_iter().enumerate() {
+        if let Some(stack) = &inventory.slots()[usize::from(slot)] {
+            let key = &catalog.item(stack.item())?.key;
+            if key == "minecraft:shield" {
+                armor.shield_slots[hand] = Some(slot);
+            }
+            if hand == 0 {
+                armor.axe = key.ends_with("_axe");
+                armor.sword = key.ends_with("_sword");
+                armor.sharpness = level(stack, "minecraft:sharpness");
+                armor.smite = level(stack, "minecraft:smite");
+                armor.bane = level(stack, "minecraft:bane_of_arthropods");
+                armor.looting = level(stack, "minecraft:looting");
+                armor.fire_aspect = level(stack, "minecraft:fire_aspect");
+                armor.knockback = level(stack, "minecraft:knockback").min(10);
             }
         }
     }
@@ -2721,15 +3225,21 @@ fn equipment(
             && let Some(piece) = catalog.armor(stack.item())
             && piece.slot.index() == index
         {
-            armor.defense += piece.defense;
-            armor.protection=armor.protection.saturating_add(level(stack,"minecraft:protection"));
-            armor.fire_protection=armor.fire_protection.saturating_add(level(stack,"minecraft:fire_protection").saturating_mul(2));
-            armor.blast_protection=armor.blast_protection.saturating_add(level(stack,"minecraft:blast_protection").saturating_mul(2));
-            armor.projectile_protection=armor.projectile_protection.saturating_add(level(stack,"minecraft:projectile_protection").saturating_mul(2));
-            if index==8{armor.feather_falling=level(stack,"minecraft:feather_falling").saturating_mul(3);}
-            if index==5{armor.respiration=level(stack,"minecraft:respiration");}
-            armor.toughness += piece.toughness;
-            armor.knockback_resistance += piece.knockback_resistance;
+            armor.protection = armor
+                .protection
+                .saturating_add(level(stack, "minecraft:protection"));
+            armor.fire_protection = armor
+                .fire_protection
+                .saturating_add(level(stack, "minecraft:fire_protection").saturating_mul(2));
+            armor.blast_protection = armor
+                .blast_protection
+                .saturating_add(level(stack, "minecraft:blast_protection").saturating_mul(2));
+            armor.projectile_protection = armor
+                .projectile_protection
+                .saturating_add(level(stack, "minecraft:projectile_protection").saturating_mul(2));
+            if index == 8 {
+                armor.feather_falling = level(stack, "minecraft:feather_falling").saturating_mul(3);
+            }
             armor.worn |= piece.wears && catalog.item(stack.item())?.max_damage.is_some();
             armor.freeze_immune |= matches!(
                 catalog.item(stack.item())?.key.as_str(),
@@ -2738,6 +3248,39 @@ fn equipment(
                     | "minecraft:leather_chestplate"
                     | "minecraft:leather_helmet"
             );
+        }
+    }
+    let creative = record.game_mode == GameMode::Creative;
+    let mut attributes = Sheet::new(&record.attributes, creative);
+    for (slot, index) in [
+        ("mainhand", 36 + usize::from(inventory.selected())),
+        ("offhand", 45),
+        ("feet", 8),
+        ("legs", 7),
+        ("chest", 6),
+        ("head", 5),
+    ] {
+        let Some(stack) = &inventory.slots()[index] else {
+            continue;
+        };
+        // Armor in the hands changes nothing.
+        let fits = catalog
+            .armor(stack.item())
+            .is_none_or(|piece| piece.slot.index() == index);
+        for item in catalog.attribute_modifiers(stack) {
+            if fits
+                && item.applies(slot)
+                && let Some(attribute) = zerqon_inventory::attribute_id(&item.attribute)
+            {
+                attributes.add(attribute, item.modifier());
+            }
+        }
+        for (name, place, attribute, operation, amount) in ENCHANTED {
+            let level = f64::from(level(stack, &format!("minecraft:{name}")));
+            if level > 0.0 && (place == slot || place == "armor" && index < 9) {
+                let id = format!("minecraft:enchantment.{name}/{slot}");
+                attributes.add(attribute, Modifier::new(id, amount(level), operation));
+            }
         }
     }
     let mut food_mask = 0;
@@ -2755,6 +3298,7 @@ fn equipment(
     Ok(Equipment {
         packet: packet.into(),
         armor,
+        attributes,
         food_mask,
     })
 }
@@ -2775,6 +3319,21 @@ fn grant_stack(
     seed: ItemStack,
     count: u32,
 ) -> Result<(), InventoryServiceError> {
+    match grant_part(inventory, catalog, seed, count)? {
+        0 => Ok(()),
+        _ => Err(InventoryServiceError::Limit(
+            "inventory is full; no items were given",
+        )),
+    }
+}
+
+/// Gives what fits and tells how many items are left.
+fn grant_part(
+    inventory: &mut PlayerInventory,
+    catalog: &ItemCatalog,
+    seed: ItemStack,
+    count: u32,
+) -> Result<u32, InventoryServiceError> {
     catalog.validate_stack(&seed)?;
     let maximum = catalog.effective_max_stack(&seed)?;
     let mut remaining = count;
@@ -2807,7 +3366,7 @@ fn grant_stack(
             remaining -= u32::from(amount);
         }
         if remaining == 0 {
-            return Ok(());
+            return Ok(0);
         }
     }
     for index in (36..45).chain(9..36) {
@@ -2827,13 +3386,11 @@ fn grant_stack(
             )?;
             remaining -= u32::from(amount);
             if remaining == 0 {
-                return Ok(());
+                return Ok(0);
             }
         }
     }
-    Err(InventoryServiceError::Limit(
-        "inventory is full; no items were given",
-    ))
+    Ok(remaining)
 }
 
 #[cfg(test)]
@@ -2888,6 +3445,7 @@ mod tests {
 
     fn test_crafting_data() -> Arc<CraftingData> {
         Arc::new(CraftingData {
+            book: Default::default(),
             recipes: zerqon_inventory::CraftingRecipes::default(),
             table_recipes: zerqon_inventory::CraftingRecipes::default(),
             remainders: zerqon_inventory::CraftingRemainders::default(),
@@ -3199,10 +3757,14 @@ mod tests {
                     contents: vec![],
                     cooking: None,
                     menu_type: 1,
-                    title: "Crafting".into(),
+                    title: "container.crafting".into(),
+                    name: None,
                     rename: None,
                     offer: None,
                     offer_host: None,
+                    closed: 0,
+                    powered: false,
+                    powers: [None; 2],
                 });
                 Ok(())
             })
@@ -3226,17 +3788,20 @@ mod tests {
                 .map(|(kind, _)| kind)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(targets(), vec![MobKind::Pig, MobKind::Cow, MobKind::Sheep, MobKind::Rabbit]);
+        assert_eq!(
+            targets(),
+            vec![MobKind::Pig, MobKind::Cow, MobKind::Sheep, MobKind::Rabbit]
+        );
         assert_eq!(service.open_menus().unwrap(), vec![(uuid, player.id())]);
         release_tx.send(()).unwrap();
         task.await.unwrap().unwrap();
-        assert_eq!(targets(), vec![MobKind::Pig,MobKind::Rabbit]);
+        assert_eq!(targets(), vec![MobKind::Pig, MobKind::Rabbit]);
         handle.close_and_drain().await.unwrap();
         assert!(targets().is_empty());
         assert!(service.open_menus().unwrap().is_empty());
         drop(handle);
         let restored = service.open(uuid, player.id()).await.unwrap();
-        assert_eq!(targets(), vec![MobKind::Pig,MobKind::Rabbit]);
+        assert_eq!(targets(), vec![MobKind::Pig, MobKind::Rabbit]);
         restored.close_and_drain().await.unwrap();
     }
 
@@ -3303,7 +3868,7 @@ mod tests {
         }
         let mut measurements = [Vec::new(), Vec::new()];
         for round in 0..40 {
-            let x = f64::from(round) + 0.5;
+            let x = round as f64 + 0.5;
             for (p, _, _) in &online {
                 p.move_to(crate::players::Position {
                     xyz: [x, 64., 0.5],

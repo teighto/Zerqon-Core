@@ -16,7 +16,6 @@ impl zerqon_entities::WorldQuery for Terrain {
 
 const AIR: Terrain = Terrain { wall: false };
 const WALL: Terrain = Terrain { wall: true };
-const WEAPON: (f32, f32) = (4.0, 1.6);
 
 #[test]
 fn jumping_up_is_not_a_critical_hit_and_only_the_falling_part_counts() {
@@ -43,6 +42,14 @@ fn duel(mode: GameMode) -> (Arc<Players>, Peer, Peer) {
     let victim = connect(&players, 2, "Victim");
     attacker.0.initialize_game_mode(mode).unwrap();
     victim.0.initialize_game_mode(GameMode::Survival).unwrap();
+    // A wooden sword.
+    let mut sheet = Sheet::new(&Default::default(), mode == GameMode::Creative);
+    let sword = Modifier::new("minecraft:base_attack_damage", 3.0, Operation::AddValue);
+    sheet.add(a::ATTACK_DAMAGE, sword);
+    let source = (attacker.0.uuid, attacker.0.id());
+    players
+        .set_armor(source.0, source.1, ArmorStats::default(), sheet)
+        .unwrap();
     attacker.0.activate().unwrap();
     victim.0.activate().unwrap();
     (players, attacker, victim)
@@ -60,13 +67,7 @@ fn place(player: &PlayerHandle, x: f64, y: f64) {
 fn attack(attacker: &PlayerHandle, victim: &PlayerHandle) -> Option<bool> {
     attacker
         .players
-        .attack_player(
-            (attacker.uuid, attacker.id()),
-            victim.id(),
-            WEAPON,
-            true,
-            &AIR,
-        )
+        .attack_player((attacker.uuid, attacker.id()), victim.id(), true, &AIR)
         .unwrap()
 }
 
@@ -83,7 +84,12 @@ fn combat_pose_tracks_the_live_session_mode_and_eye_height() {
     );
     assert_eq!(
         pose(),
-        Some((GameMode::Creative, [0.5, 64.0 + f64::from(1.62_f32), 0.5]))
+        Some((
+            GameMode::Creative,
+            [0.5, 64.0 + f64::from(1.62_f32), 0.5],
+            // The longer reach comes with the equipment.
+            3.0
+        ))
     );
     players
         .change_game_mode(player.uuid, player.id(), GameMode::Survival)
@@ -91,7 +97,11 @@ fn combat_pose_tracks_the_live_session_mode_and_eye_height() {
     player.set_movement_input(32).unwrap();
     assert_eq!(
         pose(),
-        Some((GameMode::Survival, [0.5, 64.0 + f64::from(1.27_f32), 0.5]))
+        Some((
+            GameMode::Survival,
+            [0.5, 64.0 + f64::from(1.27_f32), 0.5],
+            3.0
+        ))
     );
     players
         .sleep_pose(player.uuid, player.id(), Some([0, 64, 0]))
@@ -162,13 +172,11 @@ fn denied_hits_do_not_change_health_armor_packets_or_attack_cooldown() {
                 worn: true,
                 ..Default::default()
             },
+            Sheet::default(),
         )
         .unwrap();
-    let hit = |target, pvp, world: &Terrain| {
-        players
-            .attack_player(source, target, WEAPON, pvp, world)
-            .unwrap()
-    };
+    let hit =
+        |target, pvp, world: &Terrain| players.attack_player(source, target, pvp, world).unwrap();
     assert_eq!(hit(target + 1, true, &AIR), None);
     assert_eq!(hit(attacker.id(), true, &AIR), Some(false));
     assert_eq!(hit(target, false, &AIR), Some(false));

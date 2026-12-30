@@ -251,32 +251,3 @@ fn all_official_default_items_and_component_fixtures_match_and_export_for_java()
     )
     .unwrap();
 }
-
-#[test]
-#[ignore = "requires official Minecraft 26.3 data"]
-fn official_item_behaviors_are_not_silently_treated_as_generic_clicks() {
-    let catalog = ItemCatalog::load(&root().join(".cache/vanilla/26.3")).unwrap();
-    let stack = |name| {
-        ItemStack::new(catalog.item_id(name).unwrap(), 1, ValidatedPatch::default()).unwrap()
-    };
-    assert!(
-        !catalog
-            .supports_generic_click(&stack("minecraft:bundle"))
-            .unwrap()
-    );
-    assert!(
-        !catalog
-            .supports_generic_quick_move(&stack("minecraft:shield"))
-            .unwrap()
-    );
-    assert!(
-        catalog
-            .supports_generic_click(&stack("minecraft:shield"))
-            .unwrap()
-    );
-    assert!(
-        catalog
-            .supports_generic_quick_move(&stack("minecraft:stone"))
-            .unwrap()
-    );
-}

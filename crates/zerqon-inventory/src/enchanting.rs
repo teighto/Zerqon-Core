@@ -47,6 +47,13 @@ impl Rolls {
     fn float(&mut self) -> f32 {
         self.bits(24) as f32 / 16_777_216.
     }
+    /// How strong the enchantments of an item become for some levels.
+    fn strength(&mut self, cost: u32, value: u16) -> u32 {
+        let range = u32::from(value) / 4 + 1;
+        let raw = cost + 1 + self.below(range) + self.below(range);
+        let variance = (self.float() + self.float() - 1.) * 0.15;
+        (raw as f32 + raw as f32 * variance).round().max(1.) as u32
+    }
 }
 
 impl ItemCatalog {
@@ -64,12 +71,7 @@ impl ItemCatalog {
         {
             return Ok(offers);
         }
-        let Some(value) = self
-            .effective_component(stack, "minecraft:enchantable")?
-            .and_then(|v| v["value"].as_u64())
-            .and_then(|n| u16::try_from(n).ok())
-            .filter(|v| *v != 0)
-        else {
+        let Some(value) = self.enchantable(stack)? else {
             return Ok(offers);
         };
         let book = self.item(stack.item())?.key == "minecraft:book";
@@ -86,53 +88,14 @@ impl ItemCatalog {
                 continue;
             }
             let mut rng = Rolls::new(seed.wrapping_add(index as i32));
-            let range = u32::from(value) / 4 + 1;
-            let raw = cost + 1 + rng.below(range) + rng.below(range);
-            let variance = (rng.float() + rng.float() - 1.) * 0.15;
-            let mut strength = (raw as f32 + raw as f32 * variance).round().max(1.) as u32;
-            let mut pool = Vec::new();
-            for entry in &self.enchantments.table {
-                if entry.weight == 0 || (!book && !entry.primary.contains(&stack.item())) {
-                    continue;
-                }
-                let rule = &self.enchantments.rules[&entry.key];
-                let min = self.enchantments.min_cost[&entry.key];
-                let max = entry.max_cost;
-                let level = (1..=rule.max_level).rev().find(|&level| {
-                    let offset = u32::from(level - 1);
-                    (min.0 + min.1 * offset..=max.0 + max.1 * offset).contains(&strength)
-                });
-                if let Some(level) = level {
-                    pool.push((entry, rule, level));
-                }
-            }
-            let mut chosen = Vec::new();
-            while !pool.is_empty() {
-                let mut roll = rng.below(pool.iter().map(|(entry, _, _)| entry.weight).sum());
-                let &(entry, rule, level) = pool
-                    .iter()
-                    .find(|(entry, _, _)| {
-                        if roll < entry.weight {
-                            true
-                        } else {
-                            roll -= entry.weight;
-                            false
-                        }
-                    })
-                    .ok_or(ItemError::Invalid("invalid enchanting weights"))?;
-                chosen.push((entry.key.as_str(), rule.id, level));
-                if chosen.len() > 1 {
-                    strength /= 2;
-                }
-                if rng.below(50) > strength {
-                    break;
-                }
-                pool.retain(|(_, next, _)| {
-                    next.id != rule.id
-                        && !rule.incompatible.contains(&next.id)
-                        && !next.incompatible.contains(&rule.id)
-                });
-            }
+            let strength = rng.strength(cost, value);
+            let mut chosen = self.choose(
+                self.enchantments.table.iter(),
+                stack.item(),
+                book,
+                strength,
+                &mut rng,
+            )?;
             if chosen.is_empty() {
                 continue;
             }
@@ -163,5 +126,150 @@ impl ItemCatalog {
             });
         }
         Ok(offers)
+    }
+
+    fn enchantable(&self, stack: &ItemStack) -> Result<Option<u16>, ItemError> {
+        Ok(self
+            .effective_component(stack, "minecraft:enchantable")?
+            .and_then(|v| v["value"].as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|v| *v != 0))
+    }
+
+    /// Picks enchantments that fit the item and each other.
+    fn choose<'a>(
+        &'a self,
+        rules: impl Iterator<Item = &'a TableRule>,
+        item: ItemId,
+        book: bool,
+        mut strength: u32,
+        rng: &mut Rolls,
+    ) -> Result<Vec<(&'a str, u32, u8)>, ItemError> {
+        let mut pool = Vec::new();
+        for entry in rules {
+            if entry.weight == 0 || (!book && !entry.primary.contains(&item)) {
+                continue;
+            }
+            let rule = &self.enchantments.rules[&entry.key];
+            let min = self.enchantments.min_cost[&entry.key];
+            let max = entry.max_cost;
+            let level = (1..=rule.max_level).rev().find(|&level| {
+                let offset = u32::from(level - 1);
+                (min.0 + min.1 * offset..=max.0 + max.1 * offset).contains(&strength)
+            });
+            if let Some(level) = level {
+                pool.push((entry, rule, level));
+            }
+        }
+        let mut chosen = Vec::new();
+        while !pool.is_empty() {
+            let mut roll = rng.below(pool.iter().map(|(entry, _, _)| entry.weight).sum());
+            let &(entry, rule, level) = pool
+                .iter()
+                .find(|(entry, _, _)| {
+                    if roll < entry.weight {
+                        true
+                    } else {
+                        roll -= entry.weight;
+                        false
+                    }
+                })
+                .ok_or(ItemError::Invalid("invalid enchanting weights"))?;
+            chosen.push((entry.key.as_str(), rule.id, level));
+            if chosen.len() > 1 {
+                strength /= 2;
+            }
+            if rng.below(50) > strength {
+                break;
+            }
+            pool.retain(|(_, next, _)| {
+                next.id != rule.id
+                    && !rule.incompatible.contains(&next.id)
+                    && !next.incompatible.contains(&rule.id)
+            });
+        }
+        Ok(chosen)
+    }
+
+    /// The same item with one more component.
+    pub fn with_component(
+        &self,
+        stack: &ItemStack,
+        value: ComponentValue,
+    ) -> Result<ItemStack, ItemError> {
+        let mut patch = stack.patch().clone();
+        set(self, &mut patch, value)?;
+        let output = ItemStack::new(stack.item(), stack.count(), patch)?;
+        self.validate_stack(&output)?;
+        Ok(output)
+    }
+
+    /// Adds enchantments; a book becomes an enchanted book.
+    pub fn with_enchantments(
+        &self,
+        stack: &ItemStack,
+        added: impl IntoIterator<Item = (String, u8)>,
+    ) -> Result<ItemStack, ItemError> {
+        let key = &self.item(stack.item())?.key;
+        let book = matches!(key.as_str(), "minecraft:book" | "minecraft:enchanted_book");
+        let mut spells = levels(self, stack, book).cloned().unwrap_or_default();
+        spells.extend(added);
+        if spells.is_empty() {
+            return Ok(stack.clone());
+        }
+        if !book {
+            return self.with_component(stack, ComponentValue::Enchantments(spells));
+        }
+        let item = self
+            .item_id("minecraft:enchanted_book")
+            .ok_or(ItemError::Invalid("missing enchanted book"))?;
+        let book = ItemStack::new(item, stack.count(), stack.patch().clone())?;
+        self.with_component(&book, ComponentValue::StoredEnchantments(spells))
+    }
+
+    /// Enchants loot like a table would for this many levels.
+    pub fn enchant_with_levels(
+        &self,
+        stack: &ItemStack,
+        cost: u32,
+        options: &[String],
+        seed: i32,
+    ) -> Result<ItemStack, ItemError> {
+        let Some(value) = self.enchantable(stack)? else {
+            return Ok(stack.clone());
+        };
+        let mut rng = Rolls::new(seed);
+        let strength = rng.strength(cost, value);
+        let book = self.item(stack.item())?.key == "minecraft:book";
+        let rules = self.enchantments.all.iter();
+        let rules = rules.filter(|rule| options.contains(&rule.key));
+        let chosen = self.choose(rules, stack.item(), book, strength, &mut rng)?;
+        let chosen = chosen.into_iter();
+        self.with_enchantments(
+            stack,
+            chosen.map(|(name, _, level)| (name.to_owned(), level)),
+        )
+    }
+
+    /// Gives loot one of these enchantments, on any of its levels.
+    pub fn enchant_randomly(
+        &self,
+        stack: &ItemStack,
+        options: &[String],
+        seed: i32,
+    ) -> Result<ItemStack, ItemError> {
+        let book = self.item(stack.item())?.key == "minecraft:book";
+        let fitting: Vec<_> = options
+            .iter()
+            .filter_map(|key| Some((key, self.enchantments.rules.get(key)?)))
+            .filter(|(_, rule)| book || rule.supported.contains(&stack.item()))
+            .collect();
+        if fitting.is_empty() {
+            return Ok(stack.clone());
+        }
+        let mut rng = Rolls::new(seed);
+        let (key, rule) = fitting[rng.below(fitting.len() as u32) as usize];
+        let level = 1 + rng.below(u32::from(rule.max_level)) as u8;
+        self.with_enchantments(stack, [(key.clone(), level)])
     }
 }

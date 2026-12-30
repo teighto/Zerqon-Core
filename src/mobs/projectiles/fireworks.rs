@@ -175,12 +175,14 @@ impl Mobs {
             viewers: HashSet::new(),
             ammo: ArrowAmmo::Rocket(data),
             critical: false,
-            crossbow: false,
+            crossbow: None,
             flame: false,
             punch: 0,
             pierce: 0,
             power: 0,
+            looting: 0,
             hit: vec![],
+            killed: vec![],
             recovery: None,
             collector: None,
             rocket: Some(flight),
@@ -223,7 +225,7 @@ impl Arrow {
                 let motion = Bytes::from(entity_packets::entity_motion(self.owner, self.velocity)?);
                 players.dispatch_batches(vec![(*uuid, self.owner, vec![motion])])?;
             }
-        } else if !self.crossbow {
+        } else if self.crossbow.is_none() {
             for axis in [0, 2] {
                 self.velocity[axis] = (self.velocity[axis] * 1.15).clamp(-4., 4.);
             }
@@ -333,7 +335,7 @@ impl Arrow {
             return Ok(false);
         };
         for p in players.snapshots()? {
-            if !*pvp && p.id != self.owner {
+            if p.id != self.owner && (!*pvp || players.allies(*uuid, p.id)) {
                 continue;
             }
             let damage = if attached && p.id == self.owner {

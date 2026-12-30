@@ -21,9 +21,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Stdio;
-#[cfg(test)]
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -34,6 +33,21 @@ use zerqon_plugin_api::{Action, Event};
 
 const MAX_REQUEST_BYTES: usize = 65_536;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOG_LINES: usize = 2000;
+const MAX_LOG_LINE_BYTES: usize = 8192;
+const MAX_PAPER_CALLS: u64 = 1_000_000;
+/// One callback can rewrite millions of blocks, but it cannot fill the memory.
+const MAX_EFFECT_BYTES: usize = 512 * 1024 * 1024;
+/// Bukkit plugins may work on the main thread for long, as Spigot allows.
+const PAPER_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub type PaperAnswer<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<serde_json::Value, String>> + Send + 'a>>;
+
+/// Answers what Bukkit plugins ask about the server.
+pub trait PaperQueries: Send + Sync {
+    fn ask(&self, query: serde_json::Value) -> PaperAnswer<'_>;
+}
 
 #[derive(Clone, Debug)]
 pub struct JavaPluginConfig {
@@ -47,7 +61,10 @@ pub struct JavaPluginConfig {
     pub startup_timeout: Duration,
     pub queue_capacity: usize,
     pub heap_mib: usize,
-    pub paper_1_21_11_preview: bool,
+    /// A second plugin folder, `plugins`, where Spigot keeps its plugins.
+    pub paper_directory: Option<PathBuf>,
+    /// The generated game data, which the Bukkit API reads for blocks and items.
+    pub game_data: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -60,6 +77,9 @@ pub struct JavaPluginResult {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anvil_cost: Option<u32>,
+    /// The name that a Bukkit plugin gives itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -111,6 +131,8 @@ pub struct JavaPlugins {
     sequence: AtomicU64,
     request_timeout: Duration,
     startup_results: Vec<JavaPluginResult>,
+    // What Bukkit plugins changed outside of an event that is waited for.
+    effects: Mutex<Vec<serde_json::Value>>,
 }
 
 #[derive(Serialize)]
@@ -130,6 +152,8 @@ enum Operation {
     },
     Load {
         directory: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        paper_directory: Option<String>,
         server_version: String,
     },
     Event {
@@ -138,6 +162,9 @@ enum Operation {
         plugin: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         context: Option<NativeEventContext>,
+    },
+    Paper {
+        event: serde_json::Value,
     },
     List,
     Shutdown,
@@ -156,7 +183,13 @@ struct Request {
     kind: RequestKind,
     deadline: Instant,
     execution_timeout: Option<Duration>,
-    reply: oneshot::Sender<Result<Vec<JavaPluginResult>, JavaPluginError>>,
+    reply: oneshot::Sender<Result<Reply, JavaPluginError>>,
+}
+
+#[derive(Default)]
+struct Reply {
+    results: Vec<JavaPluginResult>,
+    effects: Vec<serde_json::Value>,
 }
 
 enum RequestKind {
@@ -164,6 +197,7 @@ enum RequestKind {
     Hello,
     Load,
     Event { plugin: Option<String> },
+    Paper,
     List,
     Shutdown,
 }
@@ -177,6 +211,7 @@ impl RequestKind {
             Operation::Event { plugin, .. } => Self::Event {
                 plugin: plugin.clone(),
             },
+            Operation::Paper { .. } => Self::Paper,
             Operation::List => Self::List,
             Operation::Shutdown => Self::Shutdown,
         }
@@ -190,6 +225,8 @@ struct Response {
     ok: bool,
     #[serde(default)]
     results: Vec<JavaPluginResult>,
+    #[serde(default)]
+    effects: Vec<serde_json::Value>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -209,12 +246,56 @@ struct HelloResponse {
 enum HostFrame {
     Response(Response),
     NativeCall(NativeCall),
+    PaperCall(PaperCall),
+    PaperEffects(PaperEffects),
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum NativeCallKind {
     NativeCall,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PaperCallKind {
+    PaperCall,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaperCall {
+    #[serde(rename = "kind")]
+    _kind: PaperCallKind,
+    parent_id: u64,
+    call_id: u64,
+    query: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PaperEffectsKind {
+    PaperEffects,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaperEffects {
+    #[serde(rename = "kind")]
+    _kind: PaperEffectsKind,
+    parent_id: u64,
+    effects: Vec<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct PaperResult {
+    kind: &'static str,
+    parent_id: u64,
+    call_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -252,6 +333,7 @@ struct NativeHost {
     known: HashSet<String>,
     active: HashSet<String>,
     negotiated: bool,
+    paper: Option<Arc<dyn PaperQueries>>,
 }
 
 impl NativeHost {
@@ -262,7 +344,10 @@ impl NativeHost {
                 RequestKind::Load => self.available.contains(plugin),
                 RequestKind::Event { .. } => self.active.contains(plugin),
                 RequestKind::Shutdown => self.active.contains(plugin),
-                RequestKind::Hello | RequestKind::List | RequestKind::Anvil => false,
+                RequestKind::Hello
+                | RequestKind::List
+                | RequestKind::Anvil
+                | RequestKind::Paper => false,
             }
     }
 }
@@ -292,10 +377,11 @@ impl JavaPlugins {
     pub async fn spawn_with_query_runtime(
         config: JavaPluginConfig,
         runtime: NativeQueryRuntime,
+        paper: Option<Arc<dyn PaperQueries>>,
         lifecycle: &Lifecycle,
         stop: &StopToken,
     ) -> Result<Self, JavaPluginError> {
-        Self::spawn_tracked(config, Some(runtime), lifecycle, stop).await
+        Self::spawn_tracked(config, Some(runtime), paper, lifecycle, stop).await
     }
 
     #[cfg(test)]
@@ -307,12 +393,13 @@ impl JavaPlugins {
         let runtime = services
             .map(|service| native_runtime(service, &lifecycle))
             .transpose()?;
-        Self::spawn_tracked(config, runtime, &lifecycle, &lifecycle.token()).await
+        Self::spawn_tracked(config, runtime, None, &lifecycle, &lifecycle.token()).await
     }
 
     async fn spawn_tracked(
         config: JavaPluginConfig,
         services: Option<NativeQueryRuntime>,
+        paper: Option<Arc<dyn PaperQueries>>,
         lifecycle: &Lifecycle,
         stop: &StopToken,
     ) -> Result<Self, JavaPluginError> {
@@ -321,7 +408,7 @@ impl JavaPlugins {
             lifecycle,
             stop,
             "start Java plugin host",
-            move |stop| async move { Self::spawn_body(config, services, &context, &stop).await },
+            move |stop| async move { Self::spawn_body(config, services, paper, &context, &stop).await },
         )
         .await?
     }
@@ -329,6 +416,7 @@ impl JavaPlugins {
     async fn spawn_body(
         config: JavaPluginConfig,
         services: Option<NativeQueryRuntime>,
+        paper: Option<Arc<dyn PaperQueries>>,
         lifecycle: &Lifecycle,
         stop: &StopToken,
     ) -> Result<Self, JavaPluginError> {
@@ -361,19 +449,21 @@ impl JavaPlugins {
                     lifecycle: lifecycle.clone(),
                     cancel: cancel.clone(),
                     generation,
-                    available: plugin_candidates(&config.directory)?,
+                    available: plugin_candidates(&config)?,
                     known: HashSet::new(),
                     active: HashSet::new(),
                     negotiated: false,
+                    paper,
                 })
             })
             .transpose()?;
-        let directory = std::fs::canonicalize(&config.directory)?
-            .to_str()
-            .ok_or(JavaPluginError::Configuration(
-                "plugin directory is not UTF-8",
-            ))?
-            .to_owned();
+        let directory = directory_text(&config.directory)?;
+        let paper_directory = config
+            .paper_directory
+            .as_deref()
+            .filter(|path| path.is_dir())
+            .map(directory_text)
+            .transpose()?;
         let classpath = java_classpath(&config)?;
         let java =
             resolve_java_tracked(&config.java, config.startup_timeout, lifecycle, stop).await?;
@@ -385,18 +475,29 @@ impl JavaPlugins {
             host_job.finish(Ok(()));
             return Err(error.into());
         }
-        let child = Command::new(java)
+        let mut command = Command::new(java);
+        if let Some(data) = &config.game_data {
+            let mut option = std::ffi::OsString::from("-Dzerqon.data=");
+            option.push(data);
+            command.arg(option);
+        }
+        if let Some(root) = server_root(&config.directory) {
+            // Bukkit plugins open files such as `plugins/Name/config.yml` by relative path.
+            command.current_dir(root);
+        }
+        let child = command
             .args([
                 "-Dfile.encoding=UTF-8",
                 "-Dsun.stdout.encoding=UTF-8",
                 "-Dsun.stderr.encoding=UTF-8",
                 "-Xms16M",
             ])
+            // SQLite and terminal libraries of plugins load native code.
+            .args([
+                "--enable-native-access=ALL-UNNAMED",
+                "--sun-misc-unsafe-memory-access=allow",
+            ])
             .arg(format!("-Xmx{}M", config.heap_mib))
-            .arg(format!(
-                "-Dzerqon.paper.experimental-1-21={}",
-                config.paper_1_21_11_preview
-            ))
             .arg("-cp")
             .arg(&classpath.argument)
             .arg("io.github.teighto.zerqon.host.PluginHost")
@@ -458,6 +559,7 @@ impl JavaPlugins {
             sequence: AtomicU64::new(1),
             request_timeout: config.request_timeout,
             startup_results: Vec::new(),
+            effects: Mutex::default(),
         };
         let startup = tasks::cancellable(stop, async {
             if negotiate {
@@ -475,6 +577,7 @@ impl JavaPlugins {
                 .request(
                     Operation::Load {
                         directory,
+                        paper_directory,
                         server_version: config.server_version,
                     },
                     config.startup_timeout,
@@ -536,6 +639,29 @@ impl JavaPlugins {
             self.request_timeout,
         )
         .await
+    }
+    /// Tells the Bukkit plugins about something and returns what they changed, in order.
+    pub async fn paper(
+        &self,
+        event: serde_json::Value,
+    ) -> Result<Vec<serde_json::Value>, JavaPluginError> {
+        let reply = self
+            .exchange(
+                Operation::Paper { event },
+                self.request_timeout.max(PAPER_TIMEOUT),
+                None,
+            )
+            .await?;
+        Ok(reply.effects)
+    }
+    /// What Bukkit plugins changed while the host loaded or stopped.
+    pub fn take_effects(&self) -> Vec<serde_json::Value> {
+        std::mem::take(
+            &mut *self
+                .effects
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
     }
     pub fn generation(&self) -> u64 {
         self.generation
@@ -659,6 +785,24 @@ impl JavaPlugins {
         duration: Duration,
         admission: Option<&StopToken>,
     ) -> Result<Vec<JavaPluginResult>, JavaPluginError> {
+        let reply = self.exchange(operation, duration, admission).await?;
+        if !reply.effects.is_empty() {
+            self.effects
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .extend(reply.effects);
+        }
+        Ok(reply.results)
+    }
+
+    async fn exchange(
+        &self,
+        operation: Operation,
+        duration: Duration,
+        admission: Option<&StopToken>,
+    ) -> Result<Reply, JavaPluginError> {
+        let leaving =
+            matches!(&operation, Operation::Paper { event } if event["event"] == "player_quit");
         let cleanup = matches!(
             operation,
             Operation::List
@@ -668,10 +812,13 @@ impl JavaPlugins {
                     ..
                 }
         );
+        let cleanup = cleanup || leaving;
         if self.lifecycle.token().is_stopped() && !cleanup && admission.is_none() {
             return Err(JavaPluginError::Cancelled(Stopped));
         }
+        // Bukkit has no way to say that an event was dropped, so its events wait for their turn.
         let critical = admission.is_some()
+            || matches!(operation, Operation::Paper { .. })
             || matches!(
                 operation,
                 Operation::Event {
@@ -790,31 +937,86 @@ fn java_classpath(config: &JavaPluginConfig) -> Result<JavaLaunchPath, JavaPlugi
     Ok(crate::java_launch::classpath(&paths)?)
 }
 
-fn plugin_candidates(directory: &std::path::Path) -> Result<HashSet<String>, JavaPluginError> {
-    let mut candidates = HashSet::new();
-    for entry in std::fs::read_dir(directory)? {
+fn directory_text(path: &std::path::Path) -> Result<String, JavaPluginError> {
+    Ok(
+        crate::java_launch::plain_path(&std::fs::canonicalize(path)?)
+            .to_str()
+            .ok_or(JavaPluginError::Configuration(
+                "plugin directory is not UTF-8",
+            ))?
+            .to_owned(),
+    )
+}
+
+/// The server directory, when plugins are in its usual `plugins/java-plugins` folder.
+fn server_root(directory: &std::path::Path) -> Option<PathBuf> {
+    let directory = std::fs::canonicalize(directory).ok()?;
+    directory
+        .ends_with("plugins/java-plugins")
+        .then(|| directory.parent()?.parent())
+        .flatten()
+        .map(crate::java_launch::plain_path)
+}
+
+/// JAR files directly in a folder. A folder that does not exist holds none.
+pub fn plugin_files(directory: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut files = Vec::new();
+    for entry in entries {
         let entry = entry?;
-        if !entry.file_type()?.is_file()
-            || entry
+        if entry.file_type()?.is_file()
+            && entry
                 .path()
                 .extension()
-                .is_none_or(|extension| extension != "jar")
+                .is_some_and(|extension| extension == "jar")
         {
-            continue;
+            files.push(entry.path());
         }
-        let name = entry
-            .path()
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .filter(|name| valid_plugin_name(name))
-            .ok_or(JavaPluginError::Configuration(
-                "invalid Java plugin file name",
-            ))?
-            .to_owned();
-        candidates.insert(name);
-        if candidates.len() > 64 {
-            return Err(JavaPluginError::Configuration("Java plugin limit is 64"));
+    }
+    Ok(files)
+}
+
+/// Whether a server directory has any Java plugin.
+pub fn plugins_present(server: &std::path::Path) -> std::io::Result<bool> {
+    for directory in ["plugins/java-plugins", "plugins"] {
+        if !plugin_files(&server.join(directory))?.is_empty() {
+            return Ok(true);
         }
+    }
+    Ok(false)
+}
+
+/// The host names a plugin after its file. Other characters become underscores.
+fn plugin_identity(file: &std::path::Path) -> Option<String> {
+    let name = file.file_stem()?.to_str()?;
+    // The host counts UTF-16 units, as Java does.
+    Some(
+        name.encode_utf16()
+            .take(64)
+            .map(|unit| match u8::try_from(unit) {
+                Ok(byte) if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') => {
+                    char::from(byte)
+                }
+                _ => '_',
+            })
+            .collect(),
+    )
+}
+
+fn plugin_candidates(config: &JavaPluginConfig) -> Result<HashSet<String>, JavaPluginError> {
+    let mut candidates = HashSet::new();
+    for directory in std::iter::once(&config.directory).chain(&config.paper_directory) {
+        for file in plugin_files(directory)? {
+            candidates.insert(plugin_identity(&file).ok_or(JavaPluginError::Configuration(
+                "Java plugin file name is not Unicode",
+            ))?);
+        }
+    }
+    if candidates.len() > 64 {
+        return Err(JavaPluginError::Configuration("Java plugin limit is 64"));
     }
     Ok(candidates)
 }
@@ -906,8 +1108,11 @@ async fn run_host(
                     ));
                 }
                 native.negotiated = true;
-                return Ok(Vec::new());
+                return Ok(Reply::default());
             }
+            let mut effects: Vec<serde_json::Value> = Vec::new();
+            let mut effect_bytes = 0;
+            let mut paper_calls = 0;
             let mut calls = 0;
             let mut response_bytes = 0;
             let mut query_scope: Option<(String, NativeQueryScope)> = None;
@@ -917,7 +1122,8 @@ async fn run_host(
                     .map_err(|_| JavaPluginError::Protocol("invalid JSON envelope"))?;
                 match frame {
                     HostFrame::Response(response) => {
-                        let results = validate_response(response, request.id)?;
+                        let (results, last) = validate_response(response, request.id)?;
+                        effects.extend(last);
                         if let Some(native) = &mut native {
                             for result in &results {
                                 let allowed = if matches!(request.kind, RequestKind::Load) {
@@ -945,7 +1151,43 @@ async fn run_host(
                                 }
                             }
                         }
-                        return Ok(results);
+                        return Ok(Reply { results, effects });
+                    }
+                    HostFrame::PaperEffects(part) => {
+                        effect_bytes += line.len();
+                        if part.parent_id != request.id || effect_bytes > MAX_EFFECT_BYTES {
+                            return Err(JavaPluginError::Protocol("invalid plugin effects"));
+                        }
+                        effects.extend(part.effects);
+                    }
+                    HostFrame::PaperCall(call) => {
+                        paper_calls += 1;
+                        if call.parent_id != request.id
+                            || call.call_id != paper_calls
+                            || paper_calls > MAX_PAPER_CALLS
+                        {
+                            return Err(JavaPluginError::Protocol("invalid Bukkit query frame"));
+                        }
+                        let answer = match native.as_ref().and_then(|native| native.paper.as_ref())
+                        {
+                            Some(paper) => paper.ask(call.query).await,
+                            None => Err("Server queries are unavailable".into()),
+                        };
+                        let (value, error) = match answer {
+                            Ok(value) => (Some(value), None),
+                            Err(error) => (None, Some(error)),
+                        };
+                        let mut bytes = serde_json::to_vec(&PaperResult {
+                            kind: "paper_result",
+                            parent_id: request.id,
+                            call_id: call.call_id,
+                            value,
+                            error,
+                        })
+                        .map_err(|_| JavaPluginError::Protocol("invalid Bukkit query answer"))?;
+                        bytes.push(b'\n');
+                        stdin.write_all(&bytes).await?;
+                        stdin.flush().await?;
                     }
                     HostFrame::NativeCall(call) => {
                         let _ = call.kind;
@@ -1076,7 +1318,7 @@ async fn run_host(
 fn validate_response(
     response: Response,
     id: u64,
-) -> Result<Vec<JavaPluginResult>, JavaPluginError> {
+) -> Result<(Vec<JavaPluginResult>, Vec<serde_json::Value>), JavaPluginError> {
     if response.id != id {
         return Err(JavaPluginError::Protocol("request ID mismatch"));
     }
@@ -1110,26 +1352,17 @@ fn validate_response(
                 "plugin result exceeds its limits",
             ));
         }
-        for action in &result.actions {
-            let valid = match action {
-                Action::Log { message, .. } | Action::Reply { message } => message.len() <= 4096,
-                Action::RegisterCommand {
-                    name,
-                    description,
-                    permission,
-                } => {
-                    valid_name(name)
-                        && description.len() <= 256
-                        && permission.as_ref().is_none_or(|permission| {
-                            !permission.is_empty() && permission.len() <= 128
-                        })
-                }
-            };
-            if !valid {
-                return Err(JavaPluginError::Protocol(
-                    "plugin action exceeds its limits",
-                ));
-            }
+        // Java plugins keep their data in files, so storage is not offered to them.
+        if result.actions.iter().any(|action| {
+            action.check().is_err()
+                || matches!(
+                    action,
+                    Action::StorageSet { .. } | Action::StorageDelete { .. }
+                )
+        }) {
+            return Err(JavaPluginError::Protocol(
+                "plugin action exceeds its limits",
+            ));
         }
         let mut writer = LimitedWriter {
             bytes: Vec::new(),
@@ -1138,14 +1371,7 @@ fn validate_response(
         serde_json::to_writer(&mut writer, &result.actions)
             .map_err(|_| JavaPluginError::Protocol("plugin action payload exceeds its limit"))?;
     }
-    Ok(response.results)
-}
-
-fn valid_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
-        })
+    Ok((response.results, response.effects))
 }
 
 fn valid_plugin_name(name: &str) -> bool {
@@ -1345,40 +1571,86 @@ impl StderrDecoder {
 }
 
 async fn drain_stderr(mut stderr: tokio::process::ChildStderr) -> Result<(), std::io::Error> {
-    let mut buffer = [0; 4096];
+    let mut buffer = [0; 8192];
     let mut decoder = StderrDecoder::default();
+    let mut line = String::new();
     let mut window = Instant::now();
-    let mut logged = 0;
+    let mut logged = 0_usize;
     loop {
-        let (decoded, finished) = match stderr.read(&mut buffer).await {
-            Ok(0) => (decoder.finish(), true),
-            Ok(count) => (decoder.push(&buffer[..count]), false),
-            Err(error) => {
-                return Err(error);
-            }
+        let (decoded, finished) = match stderr.read(&mut buffer).await? {
+            0 => (decoder.finish(), true),
+            count => (decoder.push(&buffer[..count]), false),
         };
         if window.elapsed() >= Duration::from_secs(1) {
+            if logged > MAX_LOG_LINES {
+                tracing::warn!(
+                    skipped = logged - MAX_LOG_LINES,
+                    "Java plugins log too much; some lines are left out"
+                );
+            }
             window = Instant::now();
             logged = 0;
         }
-        if logged < 10 && !decoded.is_empty() {
-            let message: String = decoded
-                .chars()
-                .take(1024)
-                .map(|character| {
-                    if character.is_control() {
-                        ' '
-                    } else {
-                        character
-                    }
-                })
-                .collect();
-            tracing::debug!(target:"zerqon::java",stderr=%message);
+        for character in decoded.chars() {
+            if character != '\n' {
+                if line.len() < MAX_LOG_LINE_BYTES {
+                    line.push(character);
+                }
+                continue;
+            }
             logged += 1;
+            if logged <= MAX_LOG_LINES {
+                log_java_line(&line);
+            }
+            line.clear();
         }
         if finished {
-            break;
+            log_java_line(&line);
+            return Ok(());
         }
     }
-    Ok(())
+}
+
+/// Plugins write to the server console. The host puts the level in front of each line.
+fn log_java_line(line: &str) {
+    let (level, text) = [
+        ("[ERROR] ", tracing::Level::ERROR),
+        ("[WARN] ", tracing::Level::WARN),
+        ("[INFO] ", tracing::Level::INFO),
+    ]
+    .into_iter()
+    .find_map(|(prefix, level)| Some((level, line.strip_prefix(prefix)?)))
+    .unwrap_or((tracing::Level::INFO, line));
+    let text = plain_log_text(text);
+    if text.trim().is_empty() {
+        return;
+    }
+    match level {
+        tracing::Level::ERROR => tracing::error!(target: "zerqon::java", "{text}"),
+        tracing::Level::WARN => tracing::warn!(target: "zerqon::java", "{text}"),
+        _ => tracing::info!(target: "zerqon::java", "{text}"),
+    }
+}
+
+/// Removes colour codes and control characters.
+fn plain_log_text(line: &str) -> String {
+    let mut text = String::with_capacity(line.len());
+    let mut characters = line.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '§' => {
+                characters.next();
+            }
+            '\u{1b}' => {
+                characters
+                    .by_ref()
+                    .find(|character| character.is_ascii_alphabetic());
+            }
+            '\t' => text.push_str("    "),
+            '\r' => {}
+            character if character.is_control() => text.push(' '),
+            character => text.push(character),
+        }
+    }
+    text
 }

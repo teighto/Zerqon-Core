@@ -374,6 +374,9 @@ impl<'a> State<'a> {
     pub fn id(self) -> StateId {
         self.id
     }
+    pub(crate) fn block_index(self) -> usize {
+        usize::from(self.data.block)
+    }
     pub fn key(self) -> &'a str {
         &self.block().key
     }
@@ -398,11 +401,16 @@ impl<'a> State<'a> {
     pub fn has_fluid(self) -> bool {
         self.data.flags & 4 != 0
     }
+    /// Whether the block may hold data outside its state. A comparator only
+    /// keeps its output there, which the redstone queue does instead.
     pub fn has_block_entity(self) -> bool {
-        self.data.flags & 8 != 0
+        self.data.flags & 8 != 0 && self.key() != "minecraft:comparator"
     }
+    /// Whether only the moment tells the shape. Of the other blocks with a
+    /// changing shape the usual one is stored: closed shulker boxes, scaffolding
+    /// seen from above and powder snow that lets everything sink.
     pub fn dynamic_collision(self) -> bool {
-        self.data.flags & 16 != 0
+        self.data.flags & 16 != 0 && self.key() == "minecraft:moving_piston"
     }
     pub fn stair_like(self) -> bool {
         self.block().flags & 1 != 0

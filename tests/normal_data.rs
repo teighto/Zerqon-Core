@@ -8,9 +8,35 @@ mod game_data;
 mod game_mode;
 #[path = "../src/packets.rs"]
 mod packets;
+/// Block entities have their own tests next to their code.
+mod decor {
+    pub fn compound(_: Option<&[u8]>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[10, 0]);
+    }
+}
 
 use std::path::Path;
 use zerqon_protocol::codec::{get_varint, take};
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn every_block_with_a_block_entity_has_its_type() {
+    let data = game_data::GameData::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3"),
+    )
+    .unwrap();
+    let blocks = zerqon_blocks::Catalog::embedded().unwrap();
+    for id in 0..blocks.state_count() as u32 {
+        let block = blocks.state(zerqon_blocks::StateId(id)).unwrap();
+        let expected = block.has_block_entity() || block.key() == "minecraft:comparator";
+        assert_eq!(
+            data.block_entity_type(id).is_some(),
+            expected,
+            "{}",
+            block.key()
+        );
+    }
+}
 
 #[test]
 #[ignore = "requires prepared official Minecraft 26.3 data"]

@@ -4,7 +4,8 @@ use super::{
 };
 use uuid::Uuid;
 
-const WOOL: [&str; 16] = [
+/// The wool of a sheep by the number of its coat.
+pub const WOOL: [&str; 16] = [
     "minecraft:white_wool",
     "minecraft:orange_wool",
     "minecraft:magenta_wool",
@@ -69,7 +70,7 @@ impl Mob {
             MobKind::Rabbit => match habitat {
                 SpawnHabitat::Desert => 4,
                 SpawnHabitat::Snow => {
-                    if random(rng) % 5 == 0 {
+                    if random(rng).is_multiple_of(5) {
                         3
                     } else {
                         1
@@ -171,6 +172,7 @@ impl EntityWorld {
                         meat: 0,
                         leather: 1 + (random(&mut self.random_state) % 3) as u8,
                         wool: Some(mob.coat),
+                        death: None,
                     },
                 );
                 mob.sheared = true;

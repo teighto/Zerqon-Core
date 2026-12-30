@@ -3,6 +3,50 @@ use crate::ItemError;
 use serde::{Deserialize, Serialize};
 use zerqon_protocol::codec::{get_string, get_varint, put_string, put_varint, take};
 
+/// Effects in the order of their ids.
+pub const EFFECT_NAMES: [&str; 40] = [
+    "minecraft:speed",
+    "minecraft:slowness",
+    "minecraft:haste",
+    "minecraft:mining_fatigue",
+    "minecraft:strength",
+    "minecraft:instant_health",
+    "minecraft:instant_damage",
+    "minecraft:jump_boost",
+    "minecraft:nausea",
+    "minecraft:regeneration",
+    "minecraft:resistance",
+    "minecraft:fire_resistance",
+    "minecraft:water_breathing",
+    "minecraft:invisibility",
+    "minecraft:blindness",
+    "minecraft:night_vision",
+    "minecraft:hunger",
+    "minecraft:weakness",
+    "minecraft:poison",
+    "minecraft:wither",
+    "minecraft:health_boost",
+    "minecraft:absorption",
+    "minecraft:saturation",
+    "minecraft:glowing",
+    "minecraft:levitation",
+    "minecraft:luck",
+    "minecraft:unluck",
+    "minecraft:slow_falling",
+    "minecraft:conduit_power",
+    "minecraft:dolphins_grace",
+    "minecraft:bad_omen",
+    "minecraft:hero_of_the_village",
+    "minecraft:darkness",
+    "minecraft:trial_omen",
+    "minecraft:raid_omen",
+    "minecraft:wind_charged",
+    "minecraft:weaving",
+    "minecraft:oozing",
+    "minecraft:infested",
+    "minecraft:breath_of_the_nautilus",
+];
+
 const EFFECTS: usize = 64;
 const DEPTH: usize = 8;
 const NAME: usize = 256;

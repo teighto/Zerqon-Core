@@ -1,8 +1,9 @@
-use crate::runtime::World;
+use crate::{landing::catches, runtime::World};
 use zerqon_blocks::{Catalog, StateId};
 
 const VANILLA_LIMIT_SQUARED: f64 = 100.0;
-const SAFE_FALL: f64 = 3.0;
+/// A lower step does nothing to anybody.
+const LOW: f64 = 0.5;
 const HOVER_LIMIT: u32 = 80;
 const HALF_WIDTH: f64 = 0.3;
 
@@ -17,13 +18,16 @@ pub fn too_fast(previous: [f64; 3], next: [f64; 3], multiplier: u32) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Support {
     pub ground: bool,
+    /// Something that ends a fall without harm, as water and ladders do.
     pub fluid: bool,
+    /// The block that carries the player.
+    pub under: Option<([i32; 3], StateId)>,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Moved,
-    Landed { damage: f32 },
+    Landed { height: f64 },
     NeedsSupport,
     Flying,
 }
@@ -40,7 +44,10 @@ impl MovementGuard {
         self.hover = 0;
     }
 
-    #[cfg(test)]
+    pub fn catch(&mut self) {
+        self.fall = 0.0;
+    }
+
     pub fn fall_distance(&self) -> f64 {
         self.fall
     }
@@ -63,7 +70,7 @@ impl MovementGuard {
         }
         if claims_ground {
             self.hover = 0;
-            return if self.fall > SAFE_FALL {
+            return if self.fall > LOW {
                 Outcome::NeedsSupport
             } else {
                 self.fall = 0.0;
@@ -93,13 +100,8 @@ impl MovementGuard {
         if !support.ground {
             return Outcome::Moved;
         }
-        let damage = (self.fall - SAFE_FALL).ceil().max(0.0) as f32;
-        self.fall = 0.0;
-        if damage > 0.0 {
-            Outcome::Landed { damage }
-        } else {
-            Outcome::Moved
-        }
+        let height = std::mem::take(&mut self.fall);
+        Outcome::Landed { height }
     }
 }
 
@@ -129,15 +131,38 @@ pub async fn support(world: &World, blocks: &Catalog, xyz: [f64; 3], depth: f64)
                 result.ground = true;
                 continue;
             };
-            if state.has_fluid() {
+            if state.has_fluid() || dx == 0.0 && y == feet && catches(state, None) {
                 result.fluid = true;
             }
-            if !state.is_air() && state.collision().map_or(true, |shapes| !shapes.is_empty()) {
+            // Leather boots carry a player over powder snow.
+            if state.key() == "minecraft:powder_snow"
+                || !state.is_air() && state.collision().map_or(true, |shapes| !shapes.is_empty())
+            {
                 result.ground = true;
+                // The middle comes first, and its highest block counts.
+                if result
+                    .under
+                    .is_none_or(|([over, height, side], _)| (over, side) == (x, z) && height < y)
+                {
+                    result.under = Some(([x, y, z], StateId(id)));
+                }
             }
         }
     }
     result
+}
+
+/// Whether something at the feet ends the fall in the air.
+pub async fn caught(world: &World, blocks: &Catalog, xyz: [f64; 3]) -> bool {
+    let [x, y, z] = xyz.map(|axis| axis.floor() as i32);
+    let Ok(chunk) = world.chunk(x.div_euclid(16), z.div_euclid(16)).await else {
+        return false;
+    };
+    let state = |y| {
+        let id = chunk.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)?;
+        blocks.state(StateId(id)).ok()
+    };
+    state(y).is_some_and(|block| catches(block, state(y - 1)))
 }
 
 #[cfg(test)]
@@ -171,9 +196,9 @@ mod tests {
         assert_eq!(
             guard.settle(Support {
                 ground: true,
-                fluid: false
+                ..Support::default()
             }),
-            Outcome::Landed { damage: 7.0 }
+            Outcome::Landed { height: 10.0 }
         );
         assert_eq!(guard.fall_distance(), 0.0);
     }
@@ -190,8 +215,8 @@ mod tests {
         assert!(guard.fall_distance() > 10.0);
         assert_eq!(
             guard.settle(Support {
-                ground: false,
-                fluid: true
+                fluid: true,
+                ..Support::default()
             }),
             Outcome::Moved
         );

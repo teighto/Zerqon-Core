@@ -25,6 +25,8 @@ import java.util.Set;
 final class Wire {
     private static final BigInteger MAX_ID = new BigInteger("18446744073709551615");
 
+    private static final long MAX_TIMER_TICKS = 20_000_000;
+
     private Wire() {}
 
     static JsonObject parse(String line) throws IOException {
@@ -192,8 +194,43 @@ final class Wire {
                 fields(object, "event", "uuid", "name");
                 yield new Event.PlayerQuit(string(object, "uuid", 36), string(object, "name", 64));
             }
+            case "timer" -> {
+                fields(object, "event", "id");
+                yield new Event.Timer(string(object, "id", 64));
+            }
+            case "player_chat" -> {
+                fields(object, "event", "uuid", "name", "message");
+                yield new Event.PlayerChat(string(object, "uuid", 36), string(object, "name", 64), string(object, "message", 4096));
+            }
+            case "block_break" -> {
+                fields(object, "event", "uuid", "name", "dimension", "x", "y", "z");
+                yield new Event.BlockBreak(string(object, "uuid", 36), string(object, "name", 64), string(object, "dimension", 256),
+                        coordinate(object, "x"), coordinate(object, "y"), coordinate(object, "z"));
+            }
+            case "block_interact" -> {
+                fields(object, "event", "uuid", "name", "dimension", "x", "y", "z", "item");
+                String item = object.has("item") && !object.get("item").isJsonNull() ? string(object, "item", 256) : null;
+                yield new Event.BlockInteract(string(object, "uuid", 36), string(object, "name", 64), string(object, "dimension", 256),
+                        coordinate(object, "x"), coordinate(object, "y"), coordinate(object, "z"), item);
+            }
+            case "player_death" -> {
+                fields(object, "event", "uuid", "name");
+                yield new Event.PlayerDeath(string(object, "uuid", 36), string(object, "name", 64));
+            }
             default -> throw new IllegalArgumentException("unknown event: " + type);
         };
+    }
+
+    private static int coordinate(JsonObject object, String field) {
+        return signedInteger(object, field, Integer.MIN_VALUE, Integer.MAX_VALUE);
+    }
+
+    private static void whileRunning(Event event) {
+        if (event instanceof Event.Enable || event instanceof Event.Disable) throw new IllegalArgumentException("this action is unavailable while the plugin starts or stops");
+    }
+
+    private static void taskId(String id) {
+        if (!id.matches("[A-Za-z0-9_-]{1,64}")) throw new IllegalArgumentException("invalid task id");
     }
 
     static JsonArray actions(List<Action> actions, Event event) {
@@ -228,12 +265,97 @@ final class Wire {
                     value.addProperty("description", command.description());
                     value.addProperty("permission", command.permission());
                 }
+                case Action.Subscribe subscribe -> {
+                    if (!(event instanceof Event.Enable)) throw new IllegalArgumentException("subscriptions require Enable");
+                    JsonArray events = new JsonArray();
+                    for (var wanted : subscribe.events()) events.add(wanted.name().toLowerCase(Locale.ROOT));
+                    value.addProperty("action", "subscribe");
+                    value.add("events", events);
+                }
+                case Action.Cancel ignored -> {
+                    if (!(event instanceof Event.PlayerChat || event instanceof Event.BlockBreak || event instanceof Event.BlockInteract)) throw new IllegalArgumentException("only chat and block events can be cancelled");
+                    value.addProperty("action", "cancel");
+                }
+                case Action.SendMessage send -> {
+                    whileRunning(event);
+                    boundedText(send.message(), 4096);
+                    value.addProperty("action", "send_message");
+                    value.addProperty("player", send.player().toString());
+                    value.addProperty("message", send.message());
+                }
+                case Action.Broadcast broadcast -> {
+                    whileRunning(event);
+                    boundedText(broadcast.message(), 4096);
+                    value.addProperty("action", "broadcast");
+                    value.addProperty("message", broadcast.message());
+                }
+                case Action.Kick kick -> {
+                    whileRunning(event);
+                    boundedText(kick.reason(), 1024);
+                    value.addProperty("action", "kick");
+                    value.addProperty("player", kick.player().toString());
+                    value.addProperty("reason", kick.reason());
+                }
+                case Action.Teleport teleport -> {
+                    whileRunning(event);
+                    value.addProperty("action", "teleport");
+                    value.addProperty("player", teleport.player().toString());
+                    if (teleport.dimension() != null) value.addProperty("dimension", resource(teleport.dimension()));
+                    value.addProperty("x", teleport.x());
+                    value.addProperty("y", teleport.y());
+                    value.addProperty("z", teleport.z());
+                }
+                case Action.GiveItem give -> {
+                    whileRunning(event);
+                    value.addProperty("action", "give_item");
+                    value.addProperty("player", give.player().toString());
+                    value.addProperty("item", resource(give.item()));
+                    value.addProperty("count", give.count());
+                }
+                case Action.SetBlock block -> {
+                    whileRunning(event);
+                    if (block.block().isEmpty() || Math.abs((long) block.x()) > 30_000_000 || Math.abs((long) block.z()) > 30_000_000) throw new IllegalArgumentException("invalid block or position");
+                    boundedText(block.block(), 1024);
+                    value.addProperty("action", "set_block");
+                    value.addProperty("dimension", resource(block.dimension()));
+                    value.addProperty("x", block.x());
+                    value.addProperty("y", block.y());
+                    value.addProperty("z", block.z());
+                    value.addProperty("block", block.block());
+                }
+                case Action.RunCommand run -> {
+                    whileRunning(event);
+                    if (run.command().isBlank() || run.command().codePoints().anyMatch(Character::isISOControl)) throw new IllegalArgumentException("invalid command line");
+                    boundedText(run.command(), 4096);
+                    value.addProperty("action", "run_command");
+                    value.addProperty("command", run.command());
+                }
+                case Action.Schedule schedule -> {
+                    if (event instanceof Event.Disable) throw new IllegalArgumentException("tasks cannot start while the plugin stops");
+                    taskId(schedule.id());
+                    if (schedule.delay() > MAX_TIMER_TICKS || schedule.repeat() != null && schedule.repeat() > MAX_TIMER_TICKS) throw new IllegalArgumentException("task delay is too long");
+                    value.addProperty("action", "schedule");
+                    value.addProperty("id", schedule.id());
+                    value.addProperty("delay", schedule.delay());
+                    if (schedule.repeat() != null) value.addProperty("repeat", schedule.repeat());
+                }
+                case Action.CancelTask cancel -> {
+                    if (event instanceof Event.Disable) throw new IllegalArgumentException("tasks cannot change while the plugin stops");
+                    taskId(cancel.id());
+                    value.addProperty("action", "cancel_task");
+                    value.addProperty("id", cancel.id());
+                }
             }
             totalBytes += value.toString().getBytes(StandardCharsets.UTF_8).length;
             if (totalBytes > 65536) throw new IllegalArgumentException("callback output exceeds 64 KiB");
             output.add(value);
         }
         return output;
+    }
+
+    private static String resource(String name) {
+        if (!name.matches("[a-z0-9/_.:-]{1,256}")) throw new IllegalArgumentException("invalid resource name");
+        return name;
     }
 
     static void boundedText(String text, int maxBytes) {

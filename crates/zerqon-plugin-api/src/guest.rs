@@ -181,6 +181,35 @@ mod native_read {
             self.worlds.as_deref().ok_or(NativeReadError::Protocol)
         }
 
+        /// The block state at a position, such as `minecraft:oak_log[axis=y]`.
+        /// Reading an unloaded chunk loads or generates it, so keep reads near players.
+        pub fn block(
+            &mut self,
+            dimension: &str,
+            x: i32,
+            y: i32,
+            z: i32,
+        ) -> Result<String, NativeReadError> {
+            match self.query(NativeQuery::Block {
+                dimension: dimension.into(),
+                x,
+                y,
+                z,
+            })? {
+                NativeQueryValue::Block { block } => Ok(block),
+                _ => Err(NativeReadError::Protocol),
+            }
+        }
+
+        /// A value saved by an earlier callback. `StorageSet` returned from the
+        /// current callback is applied after it ends.
+        pub fn storage(&mut self, key: &str) -> Result<Option<String>, NativeReadError> {
+            match self.query(NativeQuery::Storage { key: key.into() })? {
+                NativeQueryValue::Storage { stored } => Ok(stored),
+                _ => Err(NativeReadError::Protocol),
+            }
+        }
+
         fn check_active(&self) -> Result<(), NativeReadError> {
             if self.poisoned {
                 return Err(NativeReadError::Protocol);

@@ -310,7 +310,7 @@ fn cyclic_tags_and_missing_recipe_tags_are_errors() {
 fn unsupported_types_component_results_and_large_recipes_never_match() {
     let catalog = catalog();
     for recipe in [
-        json!({"type":"minecraft:crafting_special_repairitem", "ingredients":["minecraft:coal"], "result":{"id":"minecraft:torch"}}),
+        json!({"type":"minecraft:crafting_special_mapextending", "ingredients":["minecraft:coal"], "result":{"id":"minecraft:torch"}}),
         json!({"type":"minecraft:crafting_shapeless", "ingredients":["minecraft:coal"], "result":{"id":"minecraft:torch", "components":{"minecraft:custom_name":"unsupported result patch"}}}),
         json!({"type":"minecraft:crafting_shaped", "key":{"A":"minecraft:coal"}, "pattern":["AAA"], "result":{"id":"minecraft:torch"}}),
         json!({"type":"minecraft:crafting_shapeless", "ingredients":["minecraft:coal","minecraft:coal","minecraft:coal","minecraft:coal","minecraft:coal"], "result":{"id":"minecraft:torch"}}),
@@ -336,7 +336,7 @@ fn excluded_recipes_report_the_specific_reason_and_supported_priority_is_stable(
         ("minecraft:a".into(), ordinary),
         (
             "minecraft:component".into(),
-            json!({"type":"minecraft:crafting_shapeless","ingredients":["minecraft:coal"],"result":{"id":"minecraft:torch","components":{"minecraft:suspicious_stew_effects":[]}}}),
+            json!({"type":"minecraft:crafting_shapeless","ingredients":["minecraft:coal"],"result":{"id":"minecraft:torch","components":{"minecraft:custom_name":"named"}}}),
         ),
         (
             "minecraft:hook".into(),
@@ -344,7 +344,7 @@ fn excluded_recipes_report_the_specific_reason_and_supported_priority_is_stable(
         ),
         (
             "minecraft:special".into(),
-            json!({"type":"minecraft:crafting_transmute"}),
+            json!({"type":"minecraft:crafting_special_mapextending"}),
         ),
     ]);
     let recipes = CraftingRecipes::from_json(&catalog, &raw, &BTreeMap::new()).unwrap();
@@ -355,7 +355,7 @@ fn excluded_recipes_report_the_specific_reason_and_supported_priority_is_stable(
             CraftingExclusion {
                 recipe_id: "minecraft:component".into(),
                 reason: CraftingExclusionReason::OutputComponents(vec![
-                    "minecraft:suspicious_stew_effects".into()
+                    "minecraft:custom_name".into()
                 ])
             },
             CraftingExclusion {
@@ -365,7 +365,7 @@ fn excluded_recipes_report_the_specific_reason_and_supported_priority_is_stable(
             CraftingExclusion {
                 recipe_id: "minecraft:special".into(),
                 reason: CraftingExclusionReason::UnsupportedType(
-                    "minecraft:crafting_transmute".into()
+                    "minecraft:crafting_special_mapextending".into()
                 )
             },
         ]
@@ -484,7 +484,7 @@ fn item_tag_arrays_are_not_misread_as_alternatives_and_empty_tags_do_not_match()
 }
 
 #[test]
-fn catalog_item_hooks_exclude_bundle_output() {
+fn bundles_can_be_a_result() {
     let directory = tempfile::tempdir().unwrap();
     let reports = directory.path().join("generated/reports");
     let defaults = reports.join("minecraft/components/item");
@@ -511,14 +511,11 @@ fn catalog_item_hooks_exclude_bundle_output() {
     let catalog = ItemCatalog::load(directory.path()).unwrap();
     for result in [json!({"id":"minecraft:bundle"}), json!("minecraft:bundle")] {
         let book = CraftingRecipes::from_json(&catalog,&BTreeMap::from([("minecraft:test".into(),json!({"type":"minecraft:crafting_shapeless","ingredients":["minecraft:coal"],"result":result}))]),&BTreeMap::new()).unwrap();
-        assert_eq!(
-            book.report().excluded[0].reason,
-            CraftingExclusionReason::OutputItemHook
-        );
+        assert!(book.report().excluded.is_empty());
         assert!(
             book.find_match(&[stack(&catalog, "coal", 1), None, None, None], &catalog)
                 .unwrap()
-                .is_none()
+                .is_some()
         );
     }
 }
@@ -868,27 +865,33 @@ fn original_builtin_corpus_loads_and_reports_all_ambiguous_grid_witnesses() {
     let report = book.report();
     assert_eq!(raw.len(), 2042);
     assert_eq!(report.supported.len() + report.excluded.len(), raw.len());
-    assert_eq!(
-        report
+    assert!(
+        !report
             .excluded
             .iter()
-            .filter(|entry| matches!(entry.reason, CraftingExclusionReason::OutputComponents(_)))
-            .count(),
-        17
+            .any(|entry| matches!(entry.reason, CraftingExclusionReason::OutputComponents(_)))
     );
     assert!(
         report
-            .excluded
+            .supported
             .iter()
-            .any(|entry| entry.recipe_id == "minecraft:bundle"
-                && entry.reason == CraftingExclusionReason::OutputItemHook)
+            .any(|recipe| recipe == "minecraft:bundle")
     );
     let mut resolved = BTreeMap::new();
     for tag in tags.keys() {
         resolve_corpus_tag(tag, &tags, &mut resolved);
     }
     let mut domains = BTreeMap::<u8, Vec<(String, [BTreeSet<String>; 4])>>::new();
-    for id in &report.supported {
+    let ordinary = |id: &&String| {
+        let kind = raw[*id]["type"].as_str().unwrap();
+        matches!(
+            kind,
+            "minecraft:crafting_shaped" | "minecraft:crafting_shapeless"
+        )
+    };
+    assert_eq!(report.supported.iter().filter(ordinary).count(), 496);
+    assert_eq!(report.supported.len(), 556);
+    for id in report.supported.iter().filter(ordinary) {
         for domain in recipe_domains(&raw[id], &resolved) {
             let mask = domain.iter().enumerate().fold(0, |mask, (index, items)| {
                 mask | (u8::from(!items.is_empty()) << index)

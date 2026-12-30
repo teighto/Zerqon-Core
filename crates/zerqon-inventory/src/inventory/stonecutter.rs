@@ -33,7 +33,19 @@ impl PlayerInventory {
             let output = recipes
                 .output(&next.slots[0], *selected)
                 .ok_or(InventoryError::InteractionDenied)?;
+            let input = next.slots[0].clone();
             next.take_stonecut_result(catalog, output, request, policy, &mut drops)?;
+            let count = |slot: &Slot| slot.as_ref().map_or(0, ItemStack::count);
+            let times = count(&input) - count(&next.slots[0]);
+            if let (Some(name), 1..) = (recipes.name(&input, *selected), times) {
+                next.made.push(Made {
+                    recipe: name.to_owned(),
+                    special: false,
+                    output: output.clone(),
+                    times: u32::from(times),
+                    used: input.into_iter().collect(),
+                });
+            }
         } else if request.mode == ClickMode::QuickMove
             && request.slot >= 2
             && next.drag.is_none()

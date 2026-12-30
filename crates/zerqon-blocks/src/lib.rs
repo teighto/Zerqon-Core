@@ -8,7 +8,10 @@ pub use redstone::RedstonePart;
 
 pub use catalog::{BlockKind, Catalog, Item, State, StateId};
 pub use geometry::{Aabb, Direction, Position};
-pub use placement::{BlockChange, BlockView, Bounds, BuildError, EditPlan, Interaction, Placement};
+pub use placement::{
+    BlockChange, BlockView, Bounds, BuildError, Climate, EditPlan, Interaction, Outcome,
+    PistonReaction, Placement, Surroundings, Weather,
+};
 
 /// Per block state: light emission in the high nibble, light dampening in the low nibble.
 pub static LIGHT: &[u8] = include_bytes!("../assets/light-26.3.bin");

@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 use zerqon_inventory::{
     ClickMode, ClickRequest, CreativeSlotRequest, HashedStack, InventoryError, InventoryPolicy,
-    ItemCatalog, ItemDef, ItemId, ItemStack, PlayerInventory, Slot, ValidatedPatch,
+    ItemCatalog, ItemDef, ItemId, ItemStack, PlayerInventory, Rustle, Slot, ValidatedPatch,
 };
 
 fn catalog() -> ItemCatalog {
@@ -567,42 +567,84 @@ fn explicit_default_component_patch_merges_with_plain_stack() {
 
 #[test]
 #[ignore = "requires official generated 26.3 item reports"]
-fn real_catalog_rejects_unimplemented_bundle_hooks_and_armor_autoequip() {
+fn bundles_and_shields_follow_their_own_click_rules() {
     let c = ItemCatalog::load(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/vanilla/26.3"),
     )
     .unwrap();
+    let make = |name: &str, count| {
+        let item = c.item_id(&format!("minecraft:{name}")).unwrap();
+        ItemStack::new(item, count, ValidatedPatch::default()).unwrap()
+    };
+    let inside = |stack: &Slot| {
+        c.bundled(stack.as_ref().unwrap())
+            .iter()
+            .map(|item| (item.item.clone(), item.count))
+            .collect::<Vec<_>>()
+    };
+    let item = |name: &str, count| (format!("minecraft:{name}"), count);
     let mut inventory = PlayerInventory::new();
-    let bundle = Some(
-        ItemStack::new(
-            c.item_id("minecraft:bundle").unwrap(),
-            1,
-            ValidatedPatch::default(),
-        )
-        .unwrap(),
+    inventory.set_slot(&c, 9, Some(make("bundle", 1))).unwrap();
+    inventory.set_slot(&c, 10, Some(make("stone", 40))).unwrap();
+    inventory
+        .set_slot(&c, 11, Some(make("ender_pearl", 10)))
+        .unwrap();
+    inventory
+        .set_slot(&c, 12, Some(make("shulker_box", 1)))
+        .unwrap();
+    let press = |inventory: &mut PlayerInventory, slot, button| {
+        inventory
+            .click(&c, &click(ClickMode::Pickup, slot, button), policy())
+            .unwrap();
+        inventory.take_rustle()
+    };
+    // The bundle on the cursor swallows what it is clicked on: 40/64 and
+    // then six pearls of 1/16 each.
+    assert_eq!(press(&mut inventory, 9, 0), None);
+    assert_eq!(press(&mut inventory, 10, 0), Some(Rustle::Insert));
+    assert!(inventory.slots()[10].is_none());
+    assert_eq!(press(&mut inventory, 11, 0), Some(Rustle::Insert));
+    assert_eq!(count(&inventory.slots()[11]), 4);
+    assert_eq!(press(&mut inventory, 11, 0), Some(Rustle::InsertFail));
+    assert_eq!(press(&mut inventory, 12, 0), Some(Rustle::InsertFail));
+    assert_eq!(
+        inside(inventory.cursor()),
+        [item("ender_pearl", 6), item("stone", 40)]
     );
-    inventory.set_slot(&c, 9, bundle).unwrap();
-    let before = inventory.clone();
-    assert!(matches!(
-        inventory.click(&c, &click(ClickMode::Pickup, 9, 0), policy()),
-        Err(InventoryError::UnsupportedItemBehavior)
-    ));
-    assert_eq!(inventory, before);
-    let shield = Some(
-        ItemStack::new(
-            c.item_id("minecraft:shield").unwrap(),
-            1,
-            ValidatedPatch::default(),
-        )
-        .unwrap(),
+    // The right button takes the newest stack out into an empty slot.
+    assert_eq!(press(&mut inventory, 13, 1), Some(Rustle::RemoveOne));
+    assert_eq!(count(&inventory.slots()[13]), 6);
+    press(&mut inventory, 9, 0);
+    // A bundle in a slot takes the cursor, and gives back the chosen stack.
+    press(&mut inventory, 13, 0);
+    assert_eq!(press(&mut inventory, 9, 0), Some(Rustle::Insert));
+    assert!(inventory.cursor().is_none());
+    inventory.choose_from_bundle(9, 1);
+    assert_eq!(press(&mut inventory, 9, 1), Some(Rustle::RemoveOne));
+    assert_eq!(count(inventory.cursor()), 40);
+    assert_eq!(inside(&inventory.slots()[9]), [item("ender_pearl", 6)]);
+    // The same item joins what is there already.
+    press(&mut inventory, 14, 1);
+    press(&mut inventory, 9, 0);
+    press(&mut inventory, 14, 0);
+    press(&mut inventory, 9, 0);
+    assert_eq!(
+        inside(&inventory.slots()[9]),
+        [item("stone", 40), item("ender_pearl", 6)]
     );
-    inventory.set_slot(&c, 9, shield).unwrap();
-    let before = inventory.clone();
-    assert!(matches!(
-        inventory.click(&c, &click(ClickMode::QuickMove, 9, 0), policy()),
-        Err(InventoryError::UnsupportedItemBehavior)
-    ));
-    assert_eq!(inventory, before);
+    // One bundle in another counts 1/16 more than its contents.
+    inventory
+        .set_slot(&c, 15, Some(make("red_bundle", 1)))
+        .unwrap();
+    press(&mut inventory, 9, 0);
+    assert_eq!(press(&mut inventory, 15, 0), Some(Rustle::InsertFail));
+    press(&mut inventory, 9, 0);
+
+    inventory.set_slot(&c, 16, Some(make("shield", 1))).unwrap();
+    inventory
+        .click(&c, &click(ClickMode::QuickMove, 16, 0), policy())
+        .unwrap();
+    assert_eq!(inventory.slots()[45], Some(make("shield", 1)));
 }
 
 proptest! {

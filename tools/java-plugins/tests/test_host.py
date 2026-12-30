@@ -45,12 +45,16 @@ class Host:
     def request(self, native=None, **request):
         self.process.stdin.write(json.dumps(request) + "\n")
         self.process.stdin.flush()
+        effects = []
         while True:
             line = self.lines.get(timeout=10)
             if line is None:
                 raise AssertionError("host exited: " + "".join(self.errors))
             response = json.loads(line)
-            if response.get("kind") != "native_call":
+            if response.get("kind") == "paper_effects":
+                effects.extend(response["effects"])
+                continue
+            if response.get("kind") not in ("native_call", "paper_call"):
                 break
             if native is None:
                 raise AssertionError("unexpected native query: " + line)
@@ -59,6 +63,8 @@ class Host:
             self.process.stdin.flush()
         if response["id"] != request["id"]:
             raise AssertionError("mismatched request id")
+        if effects:
+            response["effects"] = effects + response["effects"]
         return response
 
     def close(self):
@@ -141,19 +147,6 @@ class HostTests(unittest.TestCase):
         self.assertTrue(self.host.request(id=1, op="hello", min_protocol=2, max_protocol=2)["ok"])
         self.assertTrue(self.host.request(id=2, op="load", directory=str(self.plugins), server_version="0.0.1")["ok"])
 
-    def add_paper_native(self, filename, metadata):
-        with zipfile.ZipFile(self.plugins / f"{filename}.jar", "w") as jar:
-            for file in (ROOT / "target/paper-bridge/fixtures").rglob("NativePaperProbe*.class"):
-                jar.write(file, file.relative_to(ROOT / "target/paper-bridge/fixtures").as_posix())
-            jar.writestr("plugin.yml", f"name: {metadata}\nversion: 1\nmain: io.github.teighto.zerqon.fixtures.NativePaperProbe\napi-version: '26.3'\ncommands:\n  nativepaper: {{}}\n")
-
-    def add_paper_readonly(self, filename, metadata):
-        with zipfile.ZipFile(self.plugins / f"{filename}.jar", "w") as jar:
-            for file in (ROOT / "target/paper-bridge/fixtures").rglob("ReadOnlyPaperProbe*.class"):
-                jar.write(file, file.relative_to(ROOT / "target/paper-bridge/fixtures").as_posix())
-            permissions = "permissions:\n  native.public:\n    default: true\n  native.operator:\n    default: op\n" if metadata.endswith("0") else ""
-            jar.writestr("plugin.yml", f"name: {metadata}\nversion: 1\nmain: io.github.teighto.zerqon.fixtures.ReadOnlyPaperProbe\napi-version: '26.3'\ncommands:\n  read: {{}}\n{permissions}")
-
     @staticmethod
     def player_snapshot(session=7, online=True):
         return {"uuid": "11111111-1111-4111-8111-111111111111", "session_id": session, "entity_id": session, "name": "CONSOLE", "world_uuid": "22222222-2222-4222-8222-222222222222", "position": {"x": 1.5, "y": 70.0, "z": -2.5, "yaw": 90.0, "pitch": 12.0}, "operator": False, "online": online}
@@ -162,169 +155,63 @@ class HostTests(unittest.TestCase):
     def world_snapshot():
         return {"uuid": "22222222-2222-4222-8222-222222222222", "name": "world", "key": "minecraft:overworld", "dimension": "minecraft:overworld", "environment": "normal", "min_height": -64, "max_height": 320, "spawn": {"x": 0.5, "y": 64.0, "z": 0.5, "yaw": 0.0, "pitch": 0.0}}
 
-    def readonly_ready(self, count=1):
-        self.host.close()
-        self.host = Host(paper=True)
-        self.addCleanup(self.host.close)
-        for index in range(count): self.add_paper_readonly(f"reader-{index}", f"ReadProbe{index}")
-        self.assertTrue(self.host.request(id=1, op="hello", min_protocol=2, max_protocol=2)["ok"])
-        loaded = self.host.request(id=2, op="load", directory=str(self.plugins), server_version="0.0.1")
-        self.assertTrue(all(result["enabled"] for result in loaded["results"]), loaded)
+    def read(self, players, identifier=3, worlds=None, answer=None, context=None):
+        """Runs the "read" command of the query plugin; returns the reply and the questions it asked."""
+        asked = []
+        def respond(call):
+            operation = call["operation"]
+            asked.append(operation["query"])
+            if operation["query"] == "online_players": value = {"players": players}
+            elif operation["query"] == "worlds": value = {"worlds": worlds or [self.world_snapshot()]}
+            else: value = {"player": answer if answer is not None else next((player for player in players if player["uuid"] == operation["uuid"]), None)}
+            return self.native_result(call, value=value)
+        request = {"id": identifier, "op": "event", "plugin": "native", "event": {"event": "command", "sender": "CONSOLE", "sender_kind": "player", "operator": False, "command": "read", "args": [self.player_snapshot()["uuid"]]}}
+        if context is not None: request["context"] = {"player": context}
+        return self.host.request(native=respond, **request), asked
 
-    def readonly_result(self, call, current=None):
-        current = self.player_snapshot() if current is None else current
-        operation = call["operation"]
-        if operation["query"] == "online_players": value = {"players": [current] if current["online"] else []}
-        elif operation["query"] == "worlds": value = {"worlds": [self.world_snapshot()]}
-        elif operation["query"] == "player": value = {"player": current if operation["uuid"] == current["uuid"] and operation.get("session_id", current["session_id"]) == current["session_id"] and current["online"] else None}
-        else: return self.native_result(call)
-        return self.native_result(call, value=value)
-
-    def test_paper_native_player_world_queries_and_location_copies(self):
-        self.readonly_ready()
-        response = self.host.request(native=self.readonly_result, id=3, op="event", plugin="reader-0", context={"player": self.player_snapshot()}, event={"event": "command", "sender": "CONSOLE", "sender_kind": "player", "operator": False, "command": "read", "args": []})
-        self.assertTrue(response["ok"], response)
-        self.assertTrue(response["results"][0]["enabled"], response)
-        self.assertEqual(response["results"][0]["actions"], [{"action": "reply", "message": "11111111-1111-4111-8111-111111111111:7:CONSOLE:true:false:true:false:world:-64:320:1.5"}])
-
-    def test_native_join_quit_fire_once_for_each_plugin_and_reconnect_keeps_old_session(self):
-        self.readonly_ready(2)
-        player = self.player_snapshot()
-        for identifier, kind in [(3, "player_join"), (4, "player_quit")]:
-            response = self.host.request(native=self.readonly_result, id=identifier, op="event", context={"player": player}, event={"event": kind, "uuid": player["uuid"], "name": player["name"]})
-            self.assertTrue(response["ok"], response)
-            self.assertTrue(all(result["enabled"] for result in response["results"]), response)
-        for index in range(2):
-            response = self.host.request(id=5 + index, op="event", plugin=f"reader-{index}", event={"event": "command", "sender": "CONSOLE", "sender_kind": "console", "command": f"readprobe{index}:read", "args": ["counts"]})
-            self.assertEqual(response["results"][0]["actions"], [{"action": "reply", "message": "1:1"}])
-        reconnected = self.player_snapshot(8)
-        joined = self.host.request(native=lambda call: self.readonly_result(call, reconnected), id=7, op="event", context={"player": reconnected}, event={"event": "player_join", "uuid": reconnected["uuid"], "name": reconnected["name"]})
-        self.assertTrue(joined["ok"], joined)
-        response = self.host.request(native=lambda call: self.readonly_result(call, reconnected), id=8, op="event", plugin="reader-0", context={"player": reconnected}, event={"event": "command", "sender": "CONSOLE", "sender_kind": "player", "command": "read", "args": ["previous"]})
-        self.assertEqual(response["results"][0]["actions"], [{"action": "reply", "message": "true:false:true:false:7"}])
-
-    def test_native_context_rejects_spoofed_identity_and_does_not_disable_plugin(self):
-        self.readonly_ready()
-        for index, change in enumerate([{"name": "other"}, {"operator": True}, {"online": False}, {"session_id": 0}, {"uuid": "bad"}]):
-            player = self.player_snapshot()
-            player.update(change)
-            response = self.host.request(id=10 + index, op="event", plugin="reader-0", context={"player": player}, event={"event": "command", "sender": "CONSOLE", "sender_kind": "player", "operator": False, "command": "read", "args": []})
-            self.assertFalse(response["ok"], change)
-        listing = self.host.request(id=20, op="list")
-        self.assertTrue(all(result["enabled"] for result in listing["results"]))
-
-    def test_readonly_queries_are_cached_per_parent_not_across_events(self):
-        self.readonly_ready()
+    def test_players_and_worlds_are_asked_once_per_event(self):
+        self.native_ready()
         for identifier, x in [(3, 1.5), (4, 20.5)]:
             player = self.player_snapshot()
             player["position"]["x"] = x
-            calls = []
-            def respond(call):
-                calls.append(call["operation"]["query"])
-                return self.readonly_result(call, player)
-            response = self.host.request(native=respond, id=identifier, op="event", plugin="reader-0", context={"player": player}, event={"event": "command", "sender": "CONSOLE", "sender_kind": "player", "command": "read", "args": []})
-            self.assertTrue(response["results"][0]["enabled"], response)
-            self.assertTrue(response["results"][0]["actions"][0]["message"].endswith(":" + str(x)))
-            self.assertEqual(calls.count("worlds"), 1)
-            self.assertEqual(calls.count("online_players"), 1)
+            response, asked = self.read([player], identifier)
+            self.assertEqual(response["results"][0]["actions"], [{"action": "reply", "message": f"1:{x}:{x}:world:-64:320"}])
+            self.assertEqual(asked, ["player", "online_players", "worlds"])
+        response, asked = self.read([self.player_snapshot()], 5, context=self.player_snapshot())
+        self.assertTrue(response["results"][0]["enabled"], response)
+        self.assertEqual(asked, ["online_players", "worlds"], "the player of the event is known without asking")
 
-    def test_retained_online_player_collection_reflects_later_parent_requests(self):
-        self.readonly_ready()
-        for identifier, command, present in [(3, "save-view", True), (4, "view", False), (5, "view", True)]:
-            player = self.player_snapshot(8 if identifier == 5 else 7, present)
-            result = self.host.request(native=lambda call: self.readonly_result(call, player), id=identifier, op="event", plugin="reader-0", event={"event": "command", "sender": "CONSOLE", "sender_kind": "console", "command": "read", "args": [command]})
-            self.assertEqual(result["results"][0]["actions"], [{"action": "reply", "message": "1" if present else "0"}])
-
-    def test_online_snapshot_seeds_player_getters_without_exhausting_native_call_budget(self):
-        self.readonly_ready()
-        players = []
-        for index in range(130):
-            player = self.player_snapshot(index + 1)
-            player.update(uuid=str(uuid.UUID(int=index + 1)), name=f"Player{index}")
-            players.append(player)
-        by_uuid = {player["uuid"]: player for player in players}
-        calls = []
-        def respond(call):
-            query = call["operation"]["query"]
-            calls.append(query)
-            if query == "online_players": return self.native_result(call, value={"players": players})
-            if query == "player": return self.native_result(call, value={"player": by_uuid.get(call["operation"]["uuid"])})
-            return self.readonly_result(call)
-        result = self.host.request(native=respond, id=3, op="event", plugin="reader-0", event={"event": "command", "sender": "CONSOLE", "sender_kind": "console", "command": "read", "args": ["scan"]})
-        self.assertTrue(result["results"][0]["enabled"], result)
-        self.assertEqual(result["results"][0]["actions"], [{"action": "reply", "message": "scanned 130"}])
-        self.assertEqual(calls, ["online_players", "worlds"])
-
-    def test_online_snapshot_does_not_overwrite_prior_reads_or_reuse_previous_parent(self):
-        self.readonly_ready()
-        for identifier, x in [(3, 5.5), (4, 8.5)]:
-            prior = self.player_snapshot()
-            prior["position"]["x"] = x
-            calls = []
-            def respond(call):
-                calls.append(call["operation"]["query"])
-                if call["operation"]["query"] == "player": return self.native_result(call, value={"player": prior})
-                return self.readonly_result(call)
-            result = self.host.request(native=respond, id=identifier, op="event", plugin="reader-0", event={"event": "command", "sender": "CONSOLE", "sender_kind": "console", "command": "read", "args": ["seed-prior", prior["uuid"]]})
-            self.assertEqual(result["results"][0]["actions"], [{"action": "reply", "message": "preserved " + str(x)}])
-            self.assertEqual(calls, ["player", "player", "worlds", "online_players"])
-
-    def test_player_messages_cannot_be_misrouted_to_another_command_sender(self):
-        self.readonly_ready()
-        other = self.player_snapshot(9)
-        other.update(uuid="33333333-3333-4333-8333-333333333333", name="Other")
-        def respond(call):
-            if call["operation"]["query"] == "player" and call["operation"]["uuid"] == other["uuid"]:
-                return self.native_result(call, value={"player": other})
-            return self.readonly_result(call)
-        response = self.host.request(native=respond, id=3, op="event", plugin="reader-0", context={"player": self.player_snapshot()}, event={"event": "command", "sender": "CONSOLE", "sender_kind": "player", "command": "read", "args": ["other-message", other["uuid"]]})
-        self.assertEqual(response["results"][0]["actions"], [{"action": "reply", "message": "other message rejected"}])
-
-    def test_null_player_location_does_not_require_world_lookup(self):
-        self.readonly_ready()
-        response = self.host.request(id=3, op="event", plugin="reader-0", context={"player": self.player_snapshot()}, event={"event": "command", "sender": "CONSOLE", "sender_kind": "player", "command": "read", "args": ["null-location"]})
-        self.assertEqual(response["results"][0]["actions"], [{"action": "reply", "message": "null"}])
-
-    def test_partial_player_lookup_follows_paper_exact_then_shortest_prefix(self):
-        self.readonly_ready()
-        players = []
-        for index, name in enumerate(["Teightooo", "Teighto", "Tei"]):
-            player = self.player_snapshot(10 + index)
-            player.update(uuid=f"33333333-3333-4333-8333-33333333333{index}", name=name)
-            players.append(player)
-        def respond(call):
-            if call["operation"]["query"] == "online_players": return self.native_result(call, value={"players": players})
-            return self.readonly_result(call)
-        for identifier, (prefix, expected) in enumerate([("tEiGhTo", "Teighto"), ("TE", "Tei"), ("missing", "missing")], 3):
-            result = self.host.request(native=respond, id=identifier, op="event", plugin="reader-0", context={"player": self.player_snapshot()}, event={"event": "command", "sender": "CONSOLE", "sender_kind": "player", "command": "read", "args": ["lookup", prefix]})
-            self.assertEqual(result["results"][0]["actions"], [{"action": "reply", "message": expected}])
+    def test_a_context_that_does_not_match_the_event_is_refused(self):
+        self.native_ready()
+        for index, change in enumerate([{"name": "other"}, {"operator": True}, {"online": False}, {"session_id": 0}, {"uuid": "bad"}]):
+            player = self.player_snapshot()
+            player.update(change)
+            response, _ = self.read([], 10 + index, context=player)
+            self.assertFalse(response["ok"], change)
+        self.assertTrue(all(result["enabled"] for result in self.host.request(id=20, op="list")["results"]))
 
     def test_malformed_player_and_world_results_poison_native_transport(self):
-        for mode in ["duplicate_player", "duplicate_session", "duplicate_entity", "offline_player", "duplicate_world", "bad_height", "bad_world_uuid", "wrong_player"]:
-            with self.subTest(mode=mode):
-                self.readonly_ready()
-                def respond(call):
-                    query = call["operation"]["query"]
-                    if query == "worlds":
-                        worlds = [self.world_snapshot()]
-                        if mode == "duplicate_world": worlds.append(self.world_snapshot())
-                        if mode == "bad_height": worlds[0]["max_height"] = -64
-                        if mode == "bad_world_uuid": worlds[0]["uuid"] = "00000000-0000-0000-0000-000000000000"
-                        return self.native_result(call, value={"worlds": worlds})
-                    if query == "online_players":
-                        players = [self.player_snapshot()]
-                        if mode in ["duplicate_player", "duplicate_session", "duplicate_entity"]:
-                            second = self.player_snapshot()
-                            if mode != "duplicate_player": second["uuid"] = "33333333-3333-4333-8333-333333333333"
-                            if mode == "duplicate_entity": second["session_id"] = 9
-                            players.append(second)
-                        if mode == "offline_player": players[0]["online"] = False
-                        return self.native_result(call, value={"players": players})
-                    if query == "player" and mode == "wrong_player": return self.native_result(call, value={"player": self.player_snapshot()})
-                    return self.readonly_result(call)
-                args = ["other-message", "33333333-3333-4333-8333-333333333333"] if mode == "wrong_player" else []
+        other = "33333333-3333-4333-8333-333333333333"
+        def player(**change): return {**self.player_snapshot(), **change}
+        def world(**change): return {**self.world_snapshot(), **change}
+        variants = {
+            "duplicate_player": {"players": [player(), player()]},
+            "duplicate_session": {"players": [player(), player(uuid=other)]},
+            "duplicate_entity": {"players": [player(), player(uuid=other, session_id=9)]},
+            "offline_player": {"players": [player(online=False)], "answer": player()},
+            "duplicate_world": {"worlds": [world(), world()]},
+            "bad_height": {"worlds": [world(max_height=-64)]},
+            "bad_world_uuid": {"worlds": [world(uuid="00000000-0000-0000-0000-000000000000")]},
+            "wrong_player": {"answer": player(uuid=other)},
+        }
+        for name, change in variants.items():
+            with self.subTest(mode=name):
+                self.host.close()
+                self.host = Host()
+                self.addCleanup(self.host.close)
+                self.native_ready()
                 with self.assertRaises(AssertionError):
-                    self.host.request(native=respond, id=3, op="event", plugin="reader-0", context={"player": self.player_snapshot()}, event={"event": "command", "sender": "CONSOLE", "sender_kind": "player", "command": "read", "args": args})
+                    self.read(**{"players": [player()], **change})
                 self.assertNotEqual(self.host.process.wait(timeout=10), 0)
 
     @staticmethod
@@ -447,46 +334,6 @@ class HostTests(unittest.TestCase):
             self.assertEqual(len(calls), expected)
             self.assertNotEqual(self.host.process.wait(timeout=10), 0)
 
-    def test_paper_callbacks_use_file_identity_for_native_transport(self):
-        self.host.close()
-        self.host = Host(paper=True)
-        self.addCleanup(self.host.close)
-        self.add_paper_native("transport", "DifferentMetadataName")
-        self.assertTrue(self.host.request(id=1, op="hello", min_protocol=2, max_protocol=2)["ok"])
-        requests = [
-            ({"id": 2, "op": "load", "directory": str(self.plugins), "server_version": "0.0.1"}, 2),
-            ({"id": 3, "op": "event", "event": {"event": "tick", "tick": 1}}, 1),
-            ({"id": 4, "op": "event", "plugin": "transport", "event": {"event": "command", "sender": "player", "sender_kind": "player", "command": "nativepaper", "args": []}}, 2),
-            ({"id": 5, "op": "shutdown"}, 1),
-        ]
-        for request, expected in requests:
-            calls = []
-            def respond(call):
-                calls.append(call)
-                return self.native_result(call)
-            response = self.host.request(native=respond, **request)
-            self.assertTrue(response["ok"], response)
-            self.assertEqual(len(calls), expected, response)
-            self.assertTrue(all(call["plugin"] == "transport" for call in calls))
-            self.assertEqual([call["call_id"] for call in calls], list(range(1, expected + 1)))
-
-    def test_nested_paper_commands_switch_native_identity_and_restore_parent_scope(self):
-        self.host.close()
-        self.host = Host(paper=True)
-        self.addCleanup(self.host.close)
-        self.add_paper_native("file-a", "NativeA")
-        self.add_paper_native("file-b", "NativeB")
-        self.assertTrue(self.host.request(id=1, op="hello", min_protocol=2, max_protocol=2)["ok"])
-        loaded = self.host.request(native=self.native_result, id=2, op="load", directory=str(self.plugins), server_version="0.0.1")
-        self.assertTrue(all(result["enabled"] for result in loaded["results"]), loaded)
-        calls = []
-        def respond(call):
-            calls.append((call["call_id"], call["plugin"]))
-            return self.native_result(call)
-        response = self.host.request(native=respond, id=3, op="event", plugin="file-a", event={"event": "command", "sender": "player", "sender_kind": "player", "command": "nativepaper", "args": ["nested", "nativeb:nativepaper"]})
-        self.assertTrue(response["results"][0]["enabled"], response)
-        self.assertEqual(calls, [(1, "file-b"), (2, "file-b"), (3, "file-a")])
-
     def test_real_plugin_command_and_clean_shutdown(self):
         loaded = self.load()
         self.assertTrue(loaded["ok"])
@@ -582,11 +429,12 @@ class HostTests(unittest.TestCase):
         self.assertIn("duplicate", response["error"])
         self.assertIsNone(self.host.process.poll())
 
-    def test_invalid_file_name_is_rejected_before_loading_any_plugin(self):
-        shutil.copy(self.plugins / "hello.jar", self.plugins / "invalid name.jar")
+    def test_published_file_names_become_safe_plugin_names(self):
+        shutil.copy(self.plugins / "hello.jar", self.plugins / "Hello Plugin-1.2.jar")
+        shutil.copy(self.plugins / "hello.jar", self.plugins / "Hello_Plugin-1_2.jar")
         response = self.load()
-        self.assertFalse(response["ok"])
-        self.assertEqual(self.host.request(id=2, op="list")["results"], [])
+        self.assertTrue(response["ok"])
+        self.assertEqual(sorted(result["name"] for result in response["results"]), ["Hello_Plugin-1_2", "hello"], "two files never share a name")
 
     def test_all_non_command_events_decode_and_reach_plugin(self):
         self.load()
@@ -596,6 +444,56 @@ class HostTests(unittest.TestCase):
             self.assertTrue(response["ok"])
             self.assertTrue(response["results"][0]["enabled"])
             self.assertEqual(response["results"][0]["actions"], [])
+
+    def test_plugin_actions_and_cancellable_events_use_the_shared_wire_format(self):
+        self.add_fixture("action", class_name="ActionPlugin")
+        loaded = next(entry for entry in self.load()["results"] if entry["name"] == "action")
+        self.assertTrue(loaded["enabled"], loaded)
+        self.assertEqual(sorted(loaded["actions"][0].pop("events")), ["block_break", "block_interact", "player_chat", "player_death"])
+        self.assertEqual(loaded["actions"], [{"action": "subscribe"}, {"action": "schedule", "id": "start", "delay": 20}, {"action": "register_command", "name": "block", "description": "Block probe", "permission": None}])
+        player = {"uuid": "00000000-0000-0000-0000-000000000001", "name": "teighto"}
+        block = {**player, "dimension": "minecraft:overworld", "x": -1, "y": -64, "z": 30000000}
+        send = lambda number, event: self.host.request(id=number, op="event", plugin="action", event=event)["results"][0]
+        self.assertEqual(send(2, {"event": "player_chat", **player, "message": "hi"})["actions"], [{"action": "cancel"}, {"action": "send_message", "player": player["uuid"], "message": "teighto: hi"}])
+        self.assertEqual(send(3, {"event": "block_break", **block})["actions"], [{"action": "cancel"}, {"action": "broadcast", "message": "minecraft:overworld -1 -64 30000000"}])
+        for number, item in enumerate(({"item": "minecraft:stone"}, {"item": None}, {}), 4):
+            expected = "item " + (item.get("item") or "null")
+            self.assertEqual(send(number, {"event": "block_interact", **block, **item})["actions"], [{"action": "broadcast", "message": expected}])
+        self.assertEqual(send(7, {"event": "player_death", **player})["actions"], [{"action": "broadcast", "message": "teighto died"}])
+        self.assertEqual(send(8, {"event": "timer", "id": "start"})["actions"], [{"action": "cancel_task", "id": "start"}, {"action": "log", "level": "info", "message": "timer start"}])
+        command = lambda name: {"event": "command", "sender": "teighto", "sender_kind": "player", "command": name, "args": []}
+        self.assertEqual(send(9, command("all"))["actions"], [
+            {"action": "kick", "player": player["uuid"], "reason": "bye"},
+            {"action": "teleport", "player": player["uuid"], "x": 1.5, "y": 64.0, "z": -2.5},
+            {"action": "teleport", "player": player["uuid"], "dimension": "minecraft:the_nether", "x": 0.0, "y": 70.0, "z": 0.0},
+            {"action": "give_item", "player": player["uuid"], "item": "minecraft:bread", "count": 3},
+            {"action": "set_block", "dimension": "minecraft:overworld", "x": 1, "y": 64, "z": 2, "block": "minecraft:oak_log[axis=x]"},
+            {"action": "run_command", "command": "time set day"},
+            {"action": "schedule", "id": "again", "delay": 5, "repeat": 10},
+        ])
+
+    def test_block_query_sends_the_position_and_returns_the_state(self):
+        self.add_fixture("action", class_name="ActionPlugin")
+        self.assertTrue(self.host.request(id=1, op="hello", min_protocol=2, max_protocol=2)["ok"])
+        self.host.request(id=2, op="load", directory=str(self.plugins), server_version="0.0.1")
+        calls = []
+        def respond(call):
+            calls.append(call["operation"])
+            return self.native_result(call, {"block": "minecraft:oak_log[axis=x]"})
+        event = {"event": "command", "sender": "teighto", "sender_kind": "player", "command": "block", "args": []}
+        result = self.host.request(native=respond, id=3, op="event", plugin="action", event=event)
+        self.assertEqual(calls, [{"query": "block", "dimension": "minecraft:overworld", "x": 1, "y": 64, "z": 2}])
+        self.assertEqual(result["results"][0]["actions"], [{"action": "reply", "message": "minecraft:oak_log[axis=x]"}])
+
+    def test_actions_outside_their_event_disable_the_plugin(self):
+        names = ("cancel", "subscribe", "badtimer")
+        for name in names:
+            self.add_fixture(name, class_name="ActionPlugin")
+        self.load()
+        for number, name in enumerate(names, 2):
+            result = self.host.request(id=number, op="event", plugin=name, event={"event": "command", "sender": "teighto", "sender_kind": "player", "command": name, "args": []})["results"][0]
+            self.assertFalse(result["enabled"], name)
+            self.assertEqual(result["actions"], [])
 
     def test_player_named_console_is_not_a_console_sender(self):
         self.add_fixture("sender", class_name="SenderPlugin")
@@ -613,36 +511,74 @@ class HostTests(unittest.TestCase):
         invalid = self.host.request(id=3, op="event", plugin="sender", event={"event": "command", "sender": "name", "sender_kind": "player", "operator": "true", "command": "who", "args": []})
         self.assertFalse(invalid["ok"])
 
-    def test_paper_plugin_uses_real_api_through_host_json(self):
+    # Bukkit plugins: the server sends one event for all of them and gets their changes back.
+    PLAYER_STATE = {"health": 20, "max_health": 20, "absorption": 0, "food": 20, "saturation": 5, "exhaustion": 0, "air": 300, "fire": 0, "gamemode": "survival", "level": 0, "exp": 0, "total_exp": 0, "flying": False, "allow_flight": False, "fly_speed": 0.05, "walk_speed": 0.1, "sneaking": False, "sprinting": False, "on_ground": True, "address": "127.0.0.1", "port": 4000, "ping": 5, "locale": "en_us", "view_distance": 8, "main_hand": "right", "effects": []}
+    SERVER_INFO = {"max_players": 20, "port": 25565, "ip": "", "view_distance": 8, "simulation_distance": 8, "online_mode": False, "whitelist": False, "allow_flight": False, "hardcore": False, "generate_structures": True, "spawn_protection": 0, "default_gamemode": "survival", "motd": "A server", "tps": [20, 20, 20], "mspt": 1.5, "operators": [], "whitelisted": [], "banned": [], "banned_addresses": []}
+
+    def paper_ready(self, **jars):
         self.host.close()
         self.host = Host(paper=True)
         self.addCleanup(self.host.close)
-        shutil.copy(ROOT / "target/paper-bridge/paper-probe.jar", self.plugins / "paper.jar")
-        loaded = self.load()
+        self.online = []
+        for name, source in jars.items():
+            shutil.copy(ROOT / f"target/paper-bridge/{source}.jar", self.plugins / f"{name}.jar")
+        self.assertTrue(self.host.request(id=1, op="hello", min_protocol=2, max_protocol=2)["ok"])
+        return self.host.request(native=self.paper_answer, id=2, op="load", directory=str(self.plugins), server_version="0.0.1")
+
+    def paper_answer(self, call):
+        self.assertEqual(call["kind"], "paper_call")
+        values = {"online_players": {"players": self.online}, "worlds": {"worlds": [self.world_snapshot()]}, "player_state": {"state": self.PLAYER_STATE},
+                  "server_info": self.SERVER_INFO, "block_facts": {"blocks": []}, "item_facts": {"items": {}}, "inventory": {"items": [None] * 41, "held": 0}}
+        answer = {"kind": "paper_result", "parent_id": call["parent_id"], "call_id": call["call_id"]}
+        name = call["query"]["query"]
+        answer.update({"value": values[name]} if name in values else {"error": f"unknown query {name}"})
+        return answer
+
+    def paper(self, identifier, **event):
+        response = self.host.request(native=self.paper_answer, id=identifier, op="paper", event=event)
+        self.assertTrue(response["ok"], response)
+        return response["effects"]
+
+    def test_paper_plugin_uses_real_api_through_host_json(self):
+        loaded = self.paper_ready(paper="paper-probe")
         paper = next(result for result in loaded["results"] if result["name"] == "paper")
         self.assertTrue(paper["enabled"], paper)
-        self.assertIn({"action": "register_command", "name": "probe", "description": "", "permission": "zerqon.probe"}, paper["actions"])
-        self.assertTrue(any(action.get("name") == "p" for action in paper["actions"]))
+        self.assertEqual(paper["title"], "PaperProbe")
+        names = {effect["name"] for effect in loaded["effects"] if effect["action"] == "register_command"}
+        self.assertLessEqual({"probe", "p", "paperprobe:probe", "paperprobe:p"}, names)
+        self.assertIn({"action": "subscribe", "events": ["player_chat", "block_break"]}, loaded["effects"])
         for tick in (1, 2, 3):
-            response = self.host.request(id=10 + tick, op="event", event={"event": "tick", "tick": tick})
-            self.assertTrue(all(result["enabled"] for result in response["results"]))
-        event = {"event": "command", "sender": "Operator", "sender_kind": "player", "operator": True, "command": "p", "args": []}
-        response = self.host.request(id=20, op="event", plugin="paper", event=event)
-        self.assertEqual(response["results"][0]["actions"], [{"action": "reply", "message": "hello:2:1:Operator:p"}])
-        event.update(sender="CONSOLE", operator=False)
-        denied = self.host.request(id=21, op="event", plugin="paper", event=event)
-        self.assertEqual(denied["results"][0]["actions"], [{"action": "reply", "message": "Permission denied"}])
-        shutdown = self.host.request(id=22, op="shutdown")
+            self.paper(10 + tick, event="tick", tick=tick)
+        self.assertEqual(self.paper(20, event="command", line="p"), [{"action": "reply", "text": "hello:2:1:CONSOLE:p"}])
+        guest = self.player_snapshot()
+        self.online = [guest]
+        self.paper(21, event="player_join", player=guest)
+        denied = json.dumps(self.paper(22, event="command", line="p", player=guest))
+        self.assertIn("you do not have permission", denied)
+        self.assertNotIn("hello:", denied)
+        at = {"dimension": "minecraft:overworld", "y": 64, "z": 0}
+        self.assertIn({"action": "cancel"}, self.paper(23, event="block_break", player=guest, x=0, **at))
+        self.assertNotIn({"action": "cancel"}, self.paper(24, event="block_break", player=guest, x=1, **at))
+        self.online = []
+        self.paper(25, event="player_quit", player=guest)
+        shutdown = self.host.request(native=self.paper_answer, id=26, op="shutdown")
         self.assertTrue(all(not result["enabled"] for result in shutdown["results"]))
         self.assertEqual(self.host.process.wait(timeout=10), 0)
 
+    def test_an_event_the_bridge_cannot_read_does_not_stop_plugins(self):
+        self.paper_ready(paper="paper-probe")
+        self.assertEqual(self.paper(3, event="nonsense"), [])
+        self.assertEqual(self.paper(4, event="command", line="probe event"), [{"action": "reply", "text": "lowmonitor:true"}])
+
+    def test_an_answer_to_another_question_stops_the_host(self):
+        self.paper_ready(paper="paper-probe")
+        def respond(call): return {**self.paper_answer(call), "call_id": call["call_id"] + 1}
+        with self.assertRaises(AssertionError):
+            self.host.request(native=respond, id=3, op="paper", event={"event": "player_join", "player": self.player_snapshot()})
+        self.assertNotEqual(self.host.process.wait(timeout=10), 0)
+
     def test_paper_hard_dependencies_load_before_dependents(self):
-        self.host.close()
-        self.host = Host(paper=True)
-        self.addCleanup(self.host.close)
-        shutil.copy(ROOT / "target/paper-bridge/base-probe.jar", self.plugins / "z-base.jar")
-        shutil.copy(ROOT / "target/paper-bridge/dependent-probe.jar", self.plugins / "a-dependent.jar")
-        results = self.load()["results"]
+        results = self.paper_ready(**{"z-base": "base-probe", "a-dependent": "dependent-probe"})["results"]
         self.assertTrue(all(result["enabled"] for result in results), results)
         self.assertEqual(len(results), 3)
 
@@ -657,18 +593,11 @@ class HostTests(unittest.TestCase):
         self.assertEqual(allowed["results"][0]["actions"], [{"action": "reply", "message": "allowed:true"}])
 
     def test_paper_enable_failure_does_not_break_other_plugins(self):
-        self.host.close()
-        self.host = Host(paper=True)
-        self.addCleanup(self.host.close)
-        shutil.copy(ROOT / "target/paper-bridge/failing-probe.jar", self.plugins / "broken.jar")
-        shutil.copy(ROOT / "target/paper-bridge/paper-probe.jar", self.plugins / "paper.jar")
-        results = {item["name"]: item for item in self.load()["results"]}
+        results = {item["name"]: item for item in self.paper_ready(broken="failing-probe", paper="paper-probe")["results"]}
         self.assertFalse(results["broken"]["enabled"])
         self.assertIn("intentional enable failure", results["broken"]["error"])
         self.assertTrue(results["paper"]["enabled"] and results["hello"]["enabled"])
-        event = {"event": "command", "sender": "console", "sender_kind": "console", "command": "probe", "args": ["event"]}
-        response = self.host.request(id=2, op="event", plugin="paper", event=event)
-        self.assertEqual(response["results"][0]["actions"], [{"action": "reply", "message": "lowmonitor:true"}])
+        self.assertEqual(self.paper(3, event="command", line="probe event"), [{"action": "reply", "text": "lowmonitor:true"}])
 
 
 if __name__ == "__main__":

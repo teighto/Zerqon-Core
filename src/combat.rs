@@ -1,10 +1,35 @@
-use crate::game_mode::GameMode;
 use zerqon_entities::WorldQuery;
 
 pub(crate) struct Strike {
     pub(crate) strength: f32,
     pub(crate) critical: bool,
     pub(crate) amount: f32,
+    pub(crate) weapon: crate::players::ArmorStats,
+    /// The push of a sprint and of the knockback enchantment.
+    pub(crate) push: f64,
+    pub(crate) yaw: f32,
+    /// What everybody next to the target gets from a sword.
+    pub(crate) sweep: Option<f32>,
+}
+
+/// The white arc in front of a player who sweeps.
+pub(crate) fn sweep_particle(
+    data: &crate::game_data::GameData,
+    feet: [f64; 3],
+    yaw: f32,
+) -> Option<bytes::Bytes> {
+    let kind = data.particle_type("minecraft:sweep_attack")?;
+    let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
+    let mut packet = vec![48, 0, 0];
+    for axis in [feet[0] - sin, feet[1] + 0.9, feet[2] + cos] {
+        packet.extend_from_slice(&axis.to_be_bytes());
+    }
+    for offset in [-sin as f32, 0.0, cos as f32, 0.0] {
+        packet.extend_from_slice(&offset.to_be_bytes());
+    }
+    packet.extend_from_slice(&0_i32.to_be_bytes());
+    zerqon_protocol::codec::put_varint(kind, &mut packet);
+    Some(packet.into())
 }
 
 /// One recharge clock per player, shared by attacks on players and mobs.
@@ -13,55 +38,16 @@ pub(crate) fn attack_strength(last: Option<u64>, now: u64, speed: f32) -> f32 {
     ((now.saturating_sub(last) as f32 + 0.5) * speed / 20.0).clamp(0.0, 1.0)
 }
 
-/// Java 26.3 ClientboundUpdateAttributesPacket. Set the base and the named
-/// equipment modifiers separately, so a client equipment refresh cannot
-/// apply the same bonus twice.
-pub(crate) fn attributes(id: i32, mode: GameMode, held: Option<&str>) -> Vec<u8> {
-    use zerqon_protocol::codec::{put_string, put_varint};
-    let mut packet = Vec::with_capacity(150);
-    put_varint(134, &mut packet);
-    put_varint(id, &mut packet);
-    put_varint(4, &mut packet);
-    let (damage, speed) = crate::mobs::weapon(held);
-    for (attribute, base, value, name) in [
-        (3, 1.0_f32, damage, "minecraft:base_attack_damage"),
-        (5, 4.0_f32, speed, "minecraft:base_attack_speed"),
-    ] {
-        put_varint(attribute, &mut packet);
-        packet.extend_from_slice(&f64::from(base).to_be_bytes());
-        packet.push(u8::from(value != base));
-        if value != base {
-            put_string(name, &mut packet);
-            packet.extend_from_slice(&f64::from(value - base).to_be_bytes());
-            packet.push(0);
-        }
-    }
-    let creative = mode == GameMode::Creative;
-    for (attribute, value) in [
-        (8, if creative { 5.0_f64 } else { 4.5 }),
-        (13, if creative { 5.0_f64 } else { 3.0 }),
-    ] {
-        put_varint(attribute, &mut packet);
-        packet.extend_from_slice(&value.to_be_bytes());
-        packet.push(0);
-    }
-    packet
-}
-
-/// Base client reach in Java 26.3. Measure from the attacker's eyes to
+/// Measure from the attacker's eyes to
 /// the target's nearest surface, including baby and crouching hitboxes.
 pub(crate) fn can_reach(
     world: &impl WorldQuery,
-    mode: GameMode,
+    reach: f64,
     eye: [f64; 3],
     target: [f64; 3],
     width: f64,
     height: f64,
 ) -> bool {
-    let reach = match mode {
-        GameMode::Survival => 3.0,
-        GameMode::Creative => 5.0,
-    };
     zerqon_entities::can_reach_box(eye, target, width, height, reach, world)
 }
 

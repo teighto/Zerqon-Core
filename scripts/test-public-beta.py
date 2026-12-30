@@ -116,10 +116,10 @@ async def run(command, root, env, restricted, motd):
         await expect('There are ' + expected, 'whitelist list')
         await probe(port, False, motd=motd)
         await probe(port, True)
-        await expect('Players (0):', 'list')
+        await expect('There are 0 of a max of', 'list')
         await probe(port, False, motd=motd)
         if not restricted:
-            await expect('Whitelist is now on', 'whitelist on')
+            await expect('Whitelist is now turned on', 'whitelist on')
     check(not any('Player joined' in line or 'Offline mode:' in line for line in lines), 'unexpected admission')
     print(f'white-list={str(restricted).lower()} | {expected} | status + pong 0/10 twice | '
           'online request, client closed before authentication | stop OK')

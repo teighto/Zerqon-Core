@@ -104,7 +104,7 @@ def main():
     if not args.skip_tests:
         compile_java(javac, ROOT / "tools/java-plugins/tests/fixtures", fixture_classes, [api_jar])
         for name, entry in (("native-query", "NativeQueryPlugin"), ("native-lifecycle", "NativeLifecyclePlugin"),
-                            ("anvil", "AnvilPlugin")):
+                            ("anvil", "AnvilPlugin"), ("action", "ActionPlugin")):
             with zipfile.ZipFile(build / f"{name}-plugin.jar", "w", zipfile.ZIP_DEFLATED) as fixture:
                 fixture.writestr("META-INF/MANIFEST.MF", f"Manifest-Version: 1.0\nZerqon-Plugin: io.github.teighto.zerqon.fixtures.{entry}\nZerqon-API: 1\n\n")
                 for source in sorted(fixture_classes.rglob("*.class")):

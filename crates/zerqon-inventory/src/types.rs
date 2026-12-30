@@ -65,6 +65,28 @@ pub enum ComponentValue {
     /// Validated unnamed NBT compound from a captured mob.
     BucketEntityData(Vec<u8>),
     BlockState(BTreeMap<String, String>),
+    /// Styled text, kept as the JSON of a text component.
+    RichName(String),
+    RichItemName(String),
+    RichLore(Vec<String>),
+    /// 0xRRGGBB, the color of leather armor.
+    DyedColor(i32),
+    CustomModelData(crate::ModelData),
+    Profile(crate::HeadProfile),
+    WrittenBook(crate::WrittenBook),
+    WritableBook(crate::WritableBook),
+    /// The slots of a box; the last one is never empty.
+    Container(Vec<Option<crate::PackedItem>>),
+    Bundle(Vec<crate::PackedItem>),
+    /// The dye of a shield under its patterns.
+    BaseColor(u8),
+    PotDecorations(Box<crate::PotDecorations>),
+    AttributeModifiers(Vec<crate::ItemModifier>),
+}
+
+/// Stored text is checked before it becomes part of an item.
+fn text_json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or_default()
 }
 
 impl ComponentValue {
@@ -103,6 +125,28 @@ impl ComponentValue {
             Self::CustomData(bytes) | Self::BucketEntityData(bytes) => serde_json::json!(bytes),
             Self::Lore(lines) => serde_json::json!(lines),
             Self::BlockState(value) => serde_json::json!(value),
+            Self::RichName(text) | Self::RichItemName(text) => text_json(text),
+            Self::RichLore(lines) => lines.iter().map(|line| text_json(line)).collect(),
+            Self::DyedColor(color) => serde_json::json!(color),
+            Self::CustomModelData(value) => serde_json::json!(value),
+            Self::Profile(value) => serde_json::json!(value),
+            Self::WrittenBook(value) => serde_json::json!(value),
+            Self::WritableBook(value) => serde_json::json!(value),
+            Self::Container(slots) => slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, item)| {
+                    let item = item.as_ref()?.to_json();
+                    Some(serde_json::json!({"slot": slot, "item": item}))
+                })
+                .collect(),
+            Self::Bundle(items) => items.iter().map(crate::PackedItem::to_json).collect(),
+            Self::BaseColor(color) => serde_json::json!(crate::DYE_NAMES[usize::from(*color)]),
+            Self::AttributeModifiers(values) => serde_json::json!(values),
+            Self::PotDecorations(value) => value
+                .sides()
+                .map(|(side, item)| (side.to_owned(), item.to_json()))
+                .collect(),
         }
     }
     pub fn key(&self) -> &'static str {
@@ -134,6 +178,19 @@ impl ComponentValue {
             Self::CustomData(_) => "minecraft:custom_data",
             Self::BucketEntityData(_) => "minecraft:bucket_entity_data",
             Self::BlockState(_) => "minecraft:block_state",
+            Self::RichName(_) => "minecraft:custom_name",
+            Self::RichItemName(_) => "minecraft:item_name",
+            Self::RichLore(_) => "minecraft:lore",
+            Self::DyedColor(_) => "minecraft:dyed_color",
+            Self::CustomModelData(_) => "minecraft:custom_model_data",
+            Self::Profile(_) => "minecraft:profile",
+            Self::WrittenBook(_) => "minecraft:written_book_content",
+            Self::WritableBook(_) => "minecraft:writable_book_content",
+            Self::Container(_) => "minecraft:container",
+            Self::Bundle(_) => "minecraft:bundle_contents",
+            Self::BaseColor(_) => "minecraft:base_color",
+            Self::PotDecorations(_) => "minecraft:pot_decorations",
+            Self::AttributeModifiers(_) => "minecraft:attribute_modifiers",
         }
     }
 }

@@ -11,7 +11,7 @@ pub(super) struct Impact {
 }
 type EffectsList = Vec<(u8, u8, i32)>;
 
-fn event(at: Point, id: i32, value: i32) -> Bytes {
+pub(crate) fn event(at: Point, id: i32, value: i32) -> Bytes {
     let [x, y, z] = at.map(|v| v.floor() as i64);
     let pos = ((x & 0x3ff_ffff) << 38) | ((z & 0x3ff_ffff) << 12) | (y & 0xfff);
     let mut packet = vec![47];
@@ -139,7 +139,7 @@ impl Impact {
             }
             Kind::Egg => {
                 let seed = Uuid::new_v4().as_bytes()[0];
-                if seed % 8 == 0 {
+                if seed.is_multiple_of(8) {
                     actions.push(Action::Hatch(
                         self.dim,
                         self.at,
@@ -267,7 +267,11 @@ fn apply(
     let mut applied = vec![];
     for &(id, level, ticks) in effects {
         if player != owner
-            && (!state.properties.pvp || !state.players.rules.enabled(crate::runtime::rules::Rule::Pvp))
+            && (!state.properties.pvp
+                || !state
+                    .players
+                    .rules
+                    .enabled(crate::runtime::rules::Rule::Pvp))
             && matches!(id,1|3|6|8|14|16..=19|24|26|30|32..=34|38)
         {
             continue;
@@ -291,7 +295,7 @@ fn apply(
             EffectChange::Apply {
                 effects: &applied,
                 strength,
-                hide: false,
+                flags: 6,
             },
         )?;
     }

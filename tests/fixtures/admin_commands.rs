@@ -42,7 +42,7 @@ async fn clear_scenario() {
     server
         .confirmed("op Admin", "Made Admin a server operator")
         .await;
-    server.confirmed("clear", "Usage: /clear <player>").await;
+    server.confirmed("clear", "Usage: /clear <targets>").await;
     target.creative_stack(1, stack("oak_log", 1)).await;
     target.creative_stack(36, stone(6)).await;
     target.creative_stack(45, stack("stick", 2)).await;
@@ -50,7 +50,7 @@ async fn clear_scenario() {
     assert_eq!(before.cursor, stone(6));
     assert_eq!(before.slots[0], stack("oak_planks", 4));
     target.command("clear").await;
-    target.chat_containing("Permission denied").await;
+    target.chat_containing("you do not have permission").await;
     assert_eq!(target.ordered_snapshot().await.cursor, stone(6));
     actor.command("clear Target").await;
     translated(&mut actor,json!({"translate":"commands.clear.success.single","with":[{"text":"9"},{"text":"Target"}]})).await;
@@ -69,7 +69,7 @@ async fn clear_scenario() {
     // A workbench input is owned by the player. Clearing only this slot must
     // still commit a player revision, with no phantom result or returned log.
     server
-        .confirmed("setblock 2 64 0 crafting_table", "Block set at")
+        .confirmed("setblock 2 64 0 crafting_table", "Changed the block at")
         .await;
     target.creative_stack(36, stack("oak_log", 1)).await;
     target.use_block([2, 64, 0], 41).await;
@@ -86,7 +86,7 @@ async fn clear_scenario() {
     // Stored goods stay in the block inventory while the player's own slots
     // are cleared. Reopening after a restart verifies both sides on disk.
     server
-        .confirmed("setblock -2 64 2 barrel", "Block set at")
+        .confirmed("setblock -2 64 2 barrel", "Changed the block at")
         .await;
     let barrel = [-2, 64, 2];
     target.creative_stack(36, stack("diamond", 7)).await;
@@ -135,17 +135,17 @@ async fn default_scenario() {
     original.push_str("# admin note\r\nmotd=keep=equals\r\nowner-setting=keep");
     std::fs::write(&path, &original).unwrap();
     actor.command("defaultgamemode survival").await;
-    actor.chat_containing("Permission denied").await;
+    actor.chat_containing("you do not have permission").await;
     server
         .confirmed("op Admin", "Made Admin a server operator")
         .await;
-    actor.command("defaultgamemode spectator").await;
+    actor.command("defaultgamemode builder").await;
     actor.chat_containing("Usage: /defaultgamemode").await;
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     let invalid = format!("{original}\r\ngamemode=survival\r\n");
     std::fs::write(&path, &invalid).unwrap();
     actor.command("defaultgamemode survival").await;
-    actor.chat_containing("Command failed:").await;
+    actor.chat_containing("§c").await;
     assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
     let established = Client::join(&server.address, "Established").await;
     assert_login_mode(&established, 1, 0x0d);

@@ -11,7 +11,8 @@ pub struct MobEffect {
 }
 
 impl MobKind {
-    fn undead(self) -> bool {
+    /// Smite hurts these more.
+    pub fn undead(self) -> bool {
         matches!(
             self,
             Self::Zombie

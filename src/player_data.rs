@@ -1,12 +1,12 @@
 //! Gzip-compressed Java player files. The world transaction remains the
 //! authoritative record, including cursor and crafting transactions.
 mod items;
-pub(crate) use items::EFFECTS;
 use crate::{
     Result, game_mode::GameMode, player_storage::PersistedPlayer,
     player_store::reject_inventory_links,
 };
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+pub(crate) use items::{EFFECTS, POTION_NAMES, item_compound, named_component, stored_item};
 use std::{
     fs,
     io::{Read, Write},
@@ -154,11 +154,16 @@ pub(crate) fn write(
     float(&mut data, "XpP", progress);
     let creative = record.game_mode == GameMode::Creative;
     tag(&mut data, 10, "abilities");
-    for key in ["invulnerable", "mayfly", "instabuild"] {
-        byte(&mut data, key, creative as i8);
+    let flies = record.game_mode.flies();
+    for (key, on) in [
+        ("invulnerable", flies),
+        ("mayfly", flies),
+        ("instabuild", creative),
+        ("mayBuild", record.game_mode.builds()),
+        ("flying", record.game_mode == GameMode::Spectator),
+    ] {
+        byte(&mut data, key, i8::from(on));
     }
-    byte(&mut data, "mayBuild", 1);
-    byte(&mut data, "flying", 0);
     float(&mut data, "walkSpeed", 0.1);
     float(&mut data, "flySpeed", 0.05);
     data.push(0);
@@ -174,6 +179,17 @@ pub(crate) fn write(
     for slot in 0..36 {
         let index = if slot < 9 { 36 + slot } else { slot };
         if let Some(stack) = &slots[index] {
+            data.extend(items::item(stack, catalog, slot as i8)?);
+        }
+    }
+    list(
+        &mut data,
+        "EnderItems",
+        10,
+        record.ender.iter().flatten().count(),
+    );
+    for (slot, stack) in record.ender.iter().enumerate() {
+        if let Some(stack) = stack {
             data.extend(items::item(stack, catalog, slot as i8)?);
         }
     }
@@ -208,8 +224,8 @@ pub(crate) fn write(
     }
     if let Some([x, y, z]) = record.respawn_bed {
         tag(&mut data, 10, "respawn");
-        byte(&mut data,"forced",i8::from(record.forced_spawn));
-        string(&mut data, "dimension", "minecraft:overworld");
+        byte(&mut data, "forced", i8::from(record.forced_spawn));
+        string(&mut data, "dimension", record.respawn_dimension.key());
         tag(&mut data, 11, "pos");
         for value in [3, x, y, z] {
             data.extend_from_slice(&value.to_be_bytes());

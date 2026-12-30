@@ -54,6 +54,10 @@ pub struct ItemConfig {
     pub memory: usize,
     pub stop: crate::lifecycle::StopToken,
 }
+#[derive(Debug, thiserror::Error)]
+#[error("Item entity capacity reached")]
+pub(crate) struct ItemsFull;
+
 pub(crate) struct DropLease {
     service: Arc<ItemDrops>,
     live: OwnedMutexGuard<Live>,
@@ -116,6 +120,67 @@ impl ItemDrops {
             count: AtomicUsize::new(count),
         }))
     }
+    /// Items on the ground as Bukkit plugins read them.
+    pub(crate) async fn plugin_view(&self) -> Result<Vec<serde_json::Value>> {
+        let live = self.live.lock().await;
+        live.items
+            .iter()
+            .map(|(key, item)| {
+                let record = &item.record;
+                let ([x, y, z], [dx, dy, dz]) = (record.position, record.velocity);
+                let stack = Some(record.stack.clone());
+                Ok(serde_json::json!({
+                    "uuid": key.uuid, "id": item.id, "type": "minecraft:item",
+                    "x": x, "y": y, "z": z, "motion_x": dx, "motion_y": dy, "motion_z": dz,
+                    "yaw": record.rotation[0], "pitch": record.rotation[1],
+                    "on_ground": record.on_ground, "age": record.age,
+                    "pickup_delay": record.pickup_delay, "fire": record.fire_ticks,
+                    "invulnerable": record.invulnerable, "silent": record.silent,
+                    "width": 0.25, "height": 0.25,
+                    "item": crate::player_store::encode_stack(&stack, &self.catalog)?,
+                }))
+            })
+            .collect()
+    }
+    /// Every lying item by its entity number.
+    pub(crate) async fn records(&self) -> std::collections::HashMap<i32, DropRecord> {
+        let live = self.live.lock().await;
+        let items = live.items.values();
+        items.map(|item| (item.id, item.record.clone())).collect()
+    }
+    /// Puts another stack into a lying item. The record is stored on the next save.
+    pub(crate) async fn plugin_set_item(
+        self: &Arc<Self>,
+        id: i32,
+        stack: zerqon_inventory::ItemStack,
+    ) -> Result<bool> {
+        let mut lease = self.reserve().await?;
+        let live = &mut *lease.live;
+        let Some((&key, item)) = live.items.iter_mut().find(|(_, item)| item.id == id) else {
+            return Ok(false);
+        };
+        item.record.stack = stack;
+        item.dirty = true;
+        self.synchronize(live, &BTreeSet::from([key]), false)?;
+        Ok(true)
+    }
+    /// Removes lying items by entity number.
+    pub(crate) async fn remove(self: &Arc<Self>, ids: &BTreeSet<i32>) -> Result<usize> {
+        let mut lease = self.reserve().await?;
+        let live = &mut *lease.live;
+        let gone: Vec<_> = live
+            .items
+            .iter()
+            .filter(|(_, item)| ids.contains(&item.id))
+            .map(|(key, _)| (*key, None))
+            .collect();
+        let count = gone.len();
+        if count > 0 {
+            self.save_changes(live, gone)?;
+            self.synchronize(live, &BTreeSet::new(), false)?;
+        }
+        Ok(count)
+    }
     pub fn count(&self) -> usize {
         self.count.load(Ordering::Relaxed)
     }
@@ -144,7 +209,8 @@ impl ItemDrops {
                 let mut live = live;
                 service.world.check_available()?;
                 let observers = service.players.snapshots()?;
-                if observers.is_empty() {
+                let forced = service.world.forced();
+                if observers.is_empty() && forced.is_empty() {
                     live.visible.clear();
                     return Ok(Vec::new());
                 }
@@ -153,6 +219,7 @@ impl ItemDrops {
                         .world
                         .cached_chunks()?
                         .into_iter()
+                        .filter(|c| !observers.is_empty() || forced.contains(&(c.x, c.z)))
                         .map(|c| ((c.x, c.z), c))
                         .collect(),
                     blocks: Arc::clone(&service.blocks),
@@ -329,7 +396,8 @@ impl ItemDrops {
                     for offset in 0..observers.len() {
                         let index = (item.collector + offset) % observers.len();
                         let player = &observers[index];
-                        if alive.contains(&player.id)
+                        if !player.spectator
+                            && alive.contains(&player.id)
                             && pickup_allowed(&item.record, player.uuid, player.position.xyz)
                         {
                             pickups.push((player.uuid, player.id, key));
@@ -594,25 +662,44 @@ impl DropLease {
         &mut self,
         animal: Uuid,
         loot: zerqon_entities::AnimalDrop,
+        smelt: &zerqon_inventory::CookingBook,
     ) -> Result<bool> {
-        let (primary, secondary) = loot.items();
+        // The same mob always leaves the same, so a second try after a
+        // restart finds what the first one has delivered.
+        let catalog = Arc::clone(&self.service.catalog);
+        let stacks = match loot.death {
+            Some(death) => {
+                let mut dice = crate::loot::Dice::new(animal.as_u64_pair().1);
+                crate::loot::mob_drops(loot.kind, death, &catalog, smelt, &mut dice)?
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, stack)| (format!("loot {index}"), stack))
+                    .collect()
+            }
+            None => {
+                let (primary, secondary) = loot.items();
+                let mut stacks = Vec::new();
+                for (name, count) in [(Some(primary), loot.meat), (secondary, loot.leather)] {
+                    let Some(name) = name.filter(|_| count > 0) else {
+                        continue;
+                    };
+                    let id = catalog
+                        .item_id(name)
+                        .ok_or("animal drop missing from registry")?;
+                    let stack = zerqon_inventory::ItemStack::new(id, count, Default::default())?;
+                    stacks.push((name.to_owned(), stack));
+                }
+                stacks
+            }
+        };
         let store = self.service.world.storage();
-        for (name, count) in [(Some(primary), loot.meat), (secondary, loot.leather)] {
-            let Some(name) = name.filter(|_| count > 0) else {
-                continue;
-            };
+        for (name, stack) in stacks {
             let key = DropKey::new(Uuid::new_v3(&animal, name.as_bytes()));
             let reads = store.snapshot_domain(&[], &[], &[key])?;
             // A tombstone also means this item was delivered before a restart.
             if reads.drops[0].revision() != 0 {
                 continue;
             }
-            let id = self
-                .service
-                .catalog
-                .item_id(name)
-                .ok_or("animal drop missing from registry")?;
-            let stack = zerqon_inventory::ItemStack::new(id, count, Default::default())?;
             let mut record = mined_record(key, stack, loot.position.map(|v| v.floor() as i32));
             record.position = loot.position;
             let cost = self
@@ -657,7 +744,7 @@ impl DropLease {
             || self.live.bytes + self.staged.iter().map(|(_, item)| item.cost).sum::<usize>() + cost
                 > self.service.memory
         {
-            return Err("Item entity capacity reached".into());
+            return Err(ItemsFull.into());
         }
         self.staged.push((
             key,
@@ -764,6 +851,32 @@ pub(crate) fn mined_record(
         [(random() * 360.0) as f32, 0.0],
     );
     record.pickup_delay = 10;
+    record
+}
+/// Player.drop with a random direction, as used when a player dies.
+pub(crate) fn death_record(
+    key: DropKey,
+    stack: zerqon_inventory::ItemStack,
+    position: crate::players::Position,
+) -> DropRecord {
+    let mut random = sampler(key);
+    let speed = random() * 0.5;
+    let angle = random() * std::f64::consts::TAU;
+    let mut record = DropRecord::new(
+        stack,
+        [
+            position.xyz[0],
+            position.xyz[1] + f64::from(1.62_f32) - f64::from(0.3_f32),
+            position.xyz[2],
+        ],
+        [
+            -angle.sin() * speed,
+            f64::from(0.2_f32),
+            angle.cos() * speed,
+        ],
+        [position.yaw, position.pitch],
+    );
+    record.pickup_delay = 40;
     record
 }
 pub(crate) fn thrown_record(

@@ -83,11 +83,14 @@ def main():
                 metadata += "depend: [BaseProbe]\n"
             archive.writestr("plugin.yml", metadata)
             archive.writestr("config.yml", "greeting: hello\n")
-    compile_java(javac, [SOURCE / "tests/PaperBridgeTest.java", SOURCE / "tests/PaperReadModelTest.java"], tests, [*libraries, bridge])
+    compile_java(javac, sorted((SOURCE / "tests").glob("Paper*Test.java")) + [SOURCE / "tests/FakeServer.java"], tests, [*libraries, bridge])
     with tempfile.TemporaryDirectory(prefix="zerqon-paper-") as directory:
         run(java, "-cp", os.pathsep.join(map(str, [*libraries, bridge, tests])), "io.github.teighto.zerqon.paper.PaperBridgeTest", directory, probe, failed, base, dependent)
     with tempfile.TemporaryDirectory(prefix="zerqon-paper-reads-") as directory:
-        run(java, "-cp", os.pathsep.join(map(str, [*libraries, bridge, tests])), "io.github.teighto.zerqon.paper.PaperReadModelTest", directory, probe)
+        # Block and item data come from the official server and may be missing on a fresh checkout.
+        data = ROOT / ".cache/vanilla/26.3"
+        known = [f"-Dzerqon.data={data}"] if (data / "generated/reports/blocks.json").is_file() else []
+        run(java, *known, "-cp", os.pathsep.join(map(str, [*libraries, bridge, tests])), "io.github.teighto.zerqon.paper.PaperReadModelTest", directory, probe)
     output = ROOT / "dist" / bridge.name
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(bridge, output)

@@ -1,5 +1,5 @@
 use super::*;
-use zerqon_blocks::BlockKind;
+use zerqon_blocks::PistonReaction;
 
 const LIMIT: usize = 12;
 
@@ -10,41 +10,15 @@ fn adhesive(block: Block<'_>) -> bool {
     )
 }
 
+fn fragile(block: Block<'_>) -> bool {
+    block.piston_reaction() == PistonReaction::Breaks
+}
+
 fn movable(block: Block<'_>) -> bool {
-    if block.has_block_entity()
-        || block.game_master()
-        || block.has_fluid()
-        || block.dynamic_collision()
-        || matches!(
-            block.key(),
-            "minecraft:bedrock"
-                | "minecraft:obsidian"
-                | "minecraft:crying_obsidian"
-                | "minecraft:reinforced_deepslate"
-                | "minecraft:respawn_anchor"
-                | "minecraft:barrier"
-                | "minecraft:end_portal_frame"
-                | "minecraft:spawner"
-                | "minecraft:budding_amethyst"
-                | "minecraft:heavy_core"
-        )
-    {
-        return false;
-    }
-    if block.redstone_part() == Some(Part::Piston) {
-        return block.property("extended") == Some("false");
-    }
-    if matches!(
-        block.redstone_part(),
-        Some(Part::Head | Part::Door | Part::Gate)
-    ) {
-        return false;
-    }
-    adhesive(block)
-        || block.kind() != BlockKind::Unsupported
-        || block.collision().is_ok_and(|boxes| {
-            boxes.len() == 1 && boxes[0].min == [0.; 3] && boxes[0].max == [1.; 3]
-        })
+    matches!(
+        block.piston_reaction(),
+        PistonReaction::Moves | PistonReaction::Pushed
+    )
 }
 
 #[derive(Default)]
@@ -56,13 +30,11 @@ struct Movement {
 impl<'a> Circuit<'a> {
     fn push_cell(&mut self, p: Pos) -> Option<Block<'a>> {
         let chunk = self.chunks.get(&column(p))?;
-        if chunk
+        let stored = chunk
             .block_entity(p[0].rem_euclid(16) as u8, p[1], p[2].rem_euclid(16) as u8)
-            .is_some()
-        {
-            return None;
-        }
-        self.get(p)
+            .is_some();
+        // Blocks with contents never move, but some of them break.
+        self.get(p).filter(|state| !stored || fragile(*state))
     }
 
     // Collect the entire line and any attached slime/honey branches before
@@ -88,8 +60,9 @@ impl<'a> Circuit<'a> {
             if state.is_air() || matches!(state.key(), "minecraft:water" | "minecraft:lava") {
                 continue;
             }
-            if free_head.is_none() && state.redstone_support().is_some() {
-                plan.broken.insert(p, state.item());
+            if fragile(state) {
+                // Only cells in the way of a moving block get here.
+                plan.broken.insert(p, state.id().0);
                 continue;
             }
             if plan.moving.len() == LIMIT || !movable(state) {
@@ -112,7 +85,7 @@ impl<'a> Circuit<'a> {
                         continue;
                     };
                     if !adjacent.is_air()
-                        && movable(adjacent)
+                        && adjacent.piston_reaction() == PistonReaction::Moves
                         && (!adhesive(adjacent) || adjacent.key() == name)
                     {
                         frontier.push_back(other);
@@ -126,12 +99,24 @@ impl<'a> Circuit<'a> {
     fn shift(&mut self, movement: Movement, travel: Direction) {
         // Sources overlap destinations. Copy from the captured states, not
         // from the partially shifted line.
+        let shifted = movement.moving.keys().map(|&at| [at, step(at, travel)]);
+        self.plan.settled.extend(shifted.flatten());
+        self.plan.settled.extend(movement.broken.keys());
         self.plan.detached.extend(movement.broken);
         for &origin in movement.moving.keys() {
             self.set(origin, self.catalog.air());
         }
         for (origin, id) in movement.moving {
-            self.set(step(origin, travel), id);
+            let at = step(origin, travel);
+            self.set(at, id);
+            // A moved observer reports its own movement.
+            if self
+                .catalog
+                .state(id)
+                .is_ok_and(|state| state.redstone_part() == Some(Part::Observer) && !powered(state))
+            {
+                self.plan.transitions.insert(at, Some((id.0, 2)));
+            }
         }
     }
 
@@ -160,9 +145,14 @@ impl<'a> Circuit<'a> {
             );
             return Ok(());
         }
+        // Pistons also react to power meant for the block above them.
+        let above = step(base, Direction::Up);
         let powered = Direction::ALL
             .into_iter()
-            .any(|d| d != face && self.signal_from(base, d, true) > 0);
+            .any(|d| d != face && self.signal_from(base, d, true) > 0)
+            || Direction::ALL
+                .into_iter()
+                .any(|d| d != Direction::Down && self.signal_from(above, d, true) > 0);
         if powered == extended {
             self.plan.transitions.insert(base, None);
             return Ok(());
@@ -194,7 +184,11 @@ impl<'a> Circuit<'a> {
             self.set(front, head);
         } else {
             let source = step(front, face);
-            let pull = if sticky && self.get(source).is_some_and(movable) {
+            let pull = if sticky
+                && self
+                    .get(source)
+                    .is_some_and(|block| block.piston_reaction() == PistonReaction::Moves)
+            {
                 self.movement(base, source, face.opposite(), Some(front))
             } else {
                 None
@@ -205,6 +199,7 @@ impl<'a> Circuit<'a> {
             }
         }
         self.moved = true;
+        self.plan.settled.push(front);
         self.set(
             base,
             self.catalog

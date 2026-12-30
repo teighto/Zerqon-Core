@@ -77,6 +77,11 @@
       "sha256": "56595fb20b0b85bc91d0d503dad50bb7f1b9afc0eed5dffa6cbb25929000484d"
     },
     {
+      "file": "commons-lang-2.6.jar",
+      "url": "https://repo.maven.apache.org/maven2/commons-lang/commons-lang/2.6/commons-lang-2.6.jar",
+      "sha256": "50f11b09f877c294d56f24463f47d28f929cf5044f648661c0f0cfbae9a2f49c"
+    },
+    {
       "file": "commons-lang3-3.12.0.jar",
       "url": "https://repo.papermc.io/repository/maven-public/org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar",
       "sha256": "d919d904486c037f8d193412da0c92e22a9fa24230b9d67a57855c5c31c7e94e"
@@ -137,6 +142,11 @@
       "sha256": "feca4db853371704338621c120acc5cc32300d8af635fa42414b6213301e216b"
     },
     {
+      "file": "json-simple-1.1.1.jar",
+      "url": "https://repo.maven.apache.org/maven2/com/googlecode/json-simple/json-simple/1.1.1/json-simple-1.1.1.jar",
+      "sha256": "4e69696892b88b41c55d49ab2fdcc21eead92bf54acc588c0050596c3b75199c"
+    },
+    {
       "file": "jspecify-1.0.0.jar",
       "url": "https://repo.papermc.io/repository/maven-public/org/jspecify/jspecify/1.0.0/jspecify-1.0.0.jar",
       "sha256": "1fad6e6be7557781e4d33729d49ae1cdc8fdda6fe477bb0cc68ce351eafdfbab"
@@ -150,6 +160,11 @@
       "file": "log4j-api-2.26.0.jar",
       "url": "https://repo.papermc.io/repository/maven-public/org/apache/logging/log4j/log4j-api/2.26.0/log4j-api-2.26.0.jar",
       "sha256": "820de7bbaf430eaf2e3e5ccb92f23e2085797c5ac4d4f7fc6c8b660fbefa1dbc"
+    },
+    {
+      "file": "log4j-to-jul-2.26.0.jar",
+      "url": "https://repo.maven.apache.org/maven2/org/apache/logging/log4j/log4j-to-jul/2.26.0/log4j-to-jul-2.26.0.jar",
+      "sha256": "eaa94ba3a922b640a28ce527c0b4976802cf26eae510ec12eff2e014910cff48"
     },
     {
       "file": "maven-artifact-3.9.6.jar",
@@ -217,6 +232,11 @@
       "sha256": "2eb0ea667bc489384478231dda7516407d4b5b22a138077229871de9362a7ae2"
     },
     {
+      "file": "mysql-connector-j-9.4.0.jar",
+      "url": "https://repo.maven.apache.org/maven2/com/mysql/mysql-connector-j/9.4.0/mysql-connector-j-9.4.0.jar",
+      "sha256": "49ed93c8b2bea9cb0929b85a8a28837b191d0f8eac6919fdcef16e36e2cd53b3"
+    },
+    {
       "file": "option-1.1.0.jar",
       "url": "https://repo.papermc.io/repository/maven-public/net/kyori/option/1.1.0/option-1.1.0.jar",
       "sha256": "97b69b4b17dfe02217c9131ad342564cbc9aebd04c75eb689639b5f78fd4b11c"
@@ -247,9 +267,19 @@
       "sha256": "7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832"
     },
     {
+      "file": "slf4j-jdk14-2.0.17.jar",
+      "url": "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-jdk14/2.0.17/slf4j-jdk14-2.0.17.jar",
+      "sha256": "ead25c1b15f59db1fb5552b76fe63de4164f0df40024d19287b75dece47ad3be"
+    },
+    {
       "file": "snakeyaml-2.2.jar",
       "url": "https://repo.papermc.io/repository/maven-public/org/yaml/snakeyaml/2.2/snakeyaml-2.2.jar",
       "sha256": "1467931448a0817696ae2805b7b8b20bfb082652bf9c4efaed528930dc49389b"
+    },
+    {
+      "file": "sqlite-jdbc-3.50.3.0.jar",
+      "url": "https://repo.maven.apache.org/maven2/org/xerial/sqlite-jdbc/3.50.3.0/sqlite-jdbc-3.50.3.0.jar",
+      "sha256": "a3f53a2aa15ae9425a9e793bbe9c8e5288febeb4b65ef5c1a4e80d4c2045cf08"
     }
   ]
 }

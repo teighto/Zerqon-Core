@@ -1,9 +1,10 @@
 //! Effects are part of the persisted player snapshot. Only the strongest
 //! remaining layer of each effect is sent to the client or used for gameplay.
 use super::*;
+use crate::landing::Landing;
 use serde::{Deserialize, Serialize};
 use zerqon_inventory::{ComponentValue, ItemCatalog, ItemStack};
-use zerqon_protocol::codec::{put_string, put_varint};
+use zerqon_protocol::codec::put_varint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,7 +102,7 @@ impl Effects {
     pub(super) fn has(&self, id: u8) -> bool {
         self.find(id).is_some()
     }
-    fn level(&self, id: u8) -> f32 {
+    pub(super) fn level(&self, id: u8) -> f32 {
         self.find(id).map_or(0.0, |e| 1.0 + f32::from(e.amplifier))
     }
     fn add(&mut self, effect: Effect) {
@@ -135,32 +136,36 @@ impl Effects {
                 .max(4.0 * (1.0 + f32::from(effect.amplifier)));
         }
     }
-    pub(super) fn speed(&self, id: i32, frost: u8) -> Bytes {
-        let mut out = vec![];
-        for value in [134, id, 1, 26] {
-            put_varint(value, &mut out);
-        }
-        out.extend_from_slice(&f64::from(0.1_f32).to_be_bytes());
-        out.push(u8::from(self.has(0)) + u8::from(self.has(1)) + u8::from(frost > 0));
-        if frost > 0 {
-            let fraction = f32::from(frost) / f32::from(FULLY_FROZEN);
-            put_string("minecraft:powder_snow", &mut out);
-            out.extend_from_slice(&f64::from(-0.05_f32 * fraction).to_be_bytes());
-            out.push(0); // add_value
-        }
-        for (kind, key, scale) in [
-            (0, "minecraft:effect.speed", f64::from(0.2_f32)),
-            (1, "minecraft:effect.slowness", f64::from(-0.15_f32)),
+    /// Adds what the effects change about the attributes.
+    pub(super) fn modify(&self, sheet: &mut Sheet) {
+        use Operation::{AddMultipliedTotal, AddValue};
+        for (kind, attribute, key, scale, operation) in [
+            (0, a::MOVEMENT_SPEED, "speed", 0.2_f32, AddMultipliedTotal),
+            (1, a::MOVEMENT_SPEED, "slowness", -0.15, AddMultipliedTotal),
+            (2, a::ATTACK_SPEED, "haste", 0.1, AddMultipliedTotal),
+            (
+                3,
+                a::ATTACK_SPEED,
+                "mining_fatigue",
+                -0.1,
+                AddMultipliedTotal,
+            ),
+            (4, a::ATTACK_DAMAGE, "strength", 3.0, AddValue),
+            (7, a::SAFE_FALL, "jump_boost", 1.0, AddValue),
+            (17, a::ATTACK_DAMAGE, "weakness", -4.0, AddValue),
+            (20, a::MAX_HEALTH, "health_boost", 4.0, AddValue),
+            (21, a::MAX_ABSORPTION, "absorption", 4.0, AddValue),
+            (25, a::LUCK, "luck", 1.0, AddValue),
+            (26, a::LUCK, "unluck", -1.0, AddValue),
         ] {
             if let Some(effect) = self.find(kind) {
-                put_string(key, &mut out);
-                out.extend_from_slice(&(scale * (1.0 + f64::from(effect.amplifier))).to_be_bytes());
-                out.push(2); // add_multiplied_total
+                let amount = f64::from(scale) * (1.0 + f64::from(effect.amplifier));
+                let id = format!("minecraft:effect.{key}");
+                sheet.add(attribute, Modifier::new(id, amount, operation));
             }
         }
-        out.into()
     }
-    fn changes(&self, before: &Self, id: i32, frost: u8, packets: &mut Vec<Bytes>) {
+    fn changes(&self, before: &Self, id: i32, packets: &mut Vec<Bytes>) {
         for effect in before.active() {
             if !self.has(effect.id) {
                 packets.push(remove_packet(id, effect.id));
@@ -171,15 +176,9 @@ impl Effects {
                 packets.push(effect.packet(id));
             }
         }
-        if self.level(0) != before.level(0) || self.level(1) != before.level(1) {
-            packets.push(self.speed(id, frost));
-        }
         if self.absorption != before.absorption {
             packets.push(hearts(id, self.absorption));
         }
-    }
-    pub(super) fn attack(&self, base: f32) -> f32 {
-        (base + 3.0 * self.level(4) - 4.0 * self.level(17)).max(0.0)
     }
     fn reduce(&mut self, amount: f32) -> f32 {
         let damage = amount * (1.0 - 0.2 * self.level(10)).max(0.0);
@@ -203,7 +202,10 @@ impl crate::player_record::SavedLocation {
                 return;
             }
             match id {
-                5 => self.health = (self.health + (4u32 << amplifier.min(10)) as f32).min(20.0),
+                5 => {
+                    self.health =
+                        (self.health + (4u32 << amplifier.min(10)) as f32).min(self.max_health)
+                }
                 6 if !creative => {
                     self.health = (self.health
                         - self.effects.reduce((6u32 << amplifier.min(10)) as f32))
@@ -337,22 +339,19 @@ impl Player {
             ticks,
             flags: 6,
         });
-        self.effects
-            .changes(&before, self.id, self.frost_slowdown, packets);
+        self.effects.changes(&before, self.id, packets);
+        packets.extend(self.settle_attributes());
     }
 
-    pub(super) fn send_initial_effects(&self) {
-        if self.effects.empty() {
-            return;
-        }
+    pub(super) fn send_initial_effects(&mut self) {
         let mut packets = Vec::new();
-        self.effects.changes(
-            &Effects::default(),
-            self.id,
-            self.frost_slowdown,
-            &mut packets,
-        );
-        enqueue(self, packets);
+        self.effects
+            .changes(&Effects::default(), self.id, &mut packets);
+        self.told = Sheet::default();
+        packets.extend(self.settle_attributes());
+        if !packets.is_empty() {
+            enqueue(self, packets);
+        }
     }
     pub(super) fn reduce_damage(&mut self, amount: f32) -> f32 {
         if self.effects.empty() {
@@ -365,12 +364,13 @@ impl Player {
         }
         reduced
     }
-    pub(super) fn fall_damage(&self, amount: f32) -> f32 {
+    pub(super) fn fall_damage(&self, block: zerqon_blocks::State<'_>, height: f64) -> f32 {
         if self.effects.has(27) {
-            0.0
-        } else {
-            (amount - self.effects.level(7)).max(0.0)
+            return 0.0;
         }
+        let safe = self.sheet.value(a::SAFE_FALL);
+        let scale = self.sheet.value(a::FALL_DAMAGE);
+        Landing::on(block, self.sneaking).damage(height, safe, scale)
     }
     pub(super) fn tick_effects(
         &mut self,
@@ -383,8 +383,9 @@ impl Player {
         }
         let mut own = vec![];
         let mut others = vec![];
-        let survival = self.game_mode == GameMode::Survival;
+        let survival = self.game_mode.mortal();
         let health = self.health;
+        let max = self.max_health();
         let mut magic = 0.0_f32;
         let mut expires = false;
         for effect in self.effects.active() {
@@ -398,7 +399,7 @@ impl Player {
                 .is_multiple_of(period)
             };
             match effect.id {
-                9 if due(50) => self.health = (self.health + 1.0).min(20.0),
+                9 if due(50) => self.health = (self.health + 1.0).min(max),
                 16 if survival => self
                     .hunger
                     .exhaust(0.005 * (1.0 + f32::from(effect.amplifier))),
@@ -450,8 +451,8 @@ impl Player {
                     e.ticks -= 1;
                 }
             }
-            self.effects
-                .changes(&old, self.id, self.frost_slowdown, &mut own);
+            self.effects.changes(&old, self.id, &mut own);
+            own.extend(self.settle_attributes());
         }
         updates.record(self, own, others);
     }
@@ -488,7 +489,7 @@ impl Players {
             EffectChange::Apply {
                 effects,
                 strength,
-                hide,
+                flags,
             } => {
                 for &(kind, level, ticks) in effects {
                     if kind >= 40 || ticks < -1 {
@@ -498,7 +499,7 @@ impl Players {
                         5 => {
                             p.health = (p.health
                                 + ((4u32 << level.min(10)) as f32 * strength).round())
-                            .min(20.0)
+                            .min(p.max_health())
                         }
                         6 if p.game_mode == GameMode::Survival => {
                             let damage = p
@@ -524,7 +525,7 @@ impl Players {
                             id: kind,
                             amplifier: level,
                             ticks,
-                            flags: if hide { 0 } else { 6 },
+                            flags,
                         }),
                     }
                 }
@@ -536,7 +537,8 @@ impl Players {
         let mut own = vec![];
         let mut others = vec![];
         let mut messages = vec![];
-        p.effects.changes(&old, id, p.frost_slowdown, &mut own);
+        p.effects.changes(&old, id, &mut own);
+        own.extend(p.settle_attributes());
         if p.health != before.0 || p.hunger != before.1 {
             own.push(p.health_packet());
         }
@@ -583,10 +585,9 @@ impl Players {
         let mut own = vec![entity_packets::entity_event(id, 9).into()];
         let mut others = vec![];
         let mut deaths = vec![];
-        location
-            .effects
-            .changes(&p.effects, id, p.frost_slowdown, &mut own);
+        location.effects.changes(&p.effects, id, &mut own);
         p.effects = location.effects;
+        own.extend(p.settle_attributes());
         p.hunger = location.hunger;
         p.health = location.health;
         own.push(p.health_packet());
@@ -608,6 +609,7 @@ impl Players {
         } else {
             let mut updates = vitals::Updates::default();
             updates.record(p, own, others);
+            let deaths = self.announced(deaths)?;
             updates.publish(self, &inner, &deaths);
         }
         Ok(())
@@ -619,7 +621,8 @@ pub(crate) enum EffectChange<'a> {
     Apply {
         effects: &'a [(u8, u8, i32)],
         strength: f32,
-        hide: bool,
+        /// 1 for beacons, 2 for particles and 4 for the icon.
+        flags: u8,
     },
     Clear(Option<u8>),
     Extinguish,

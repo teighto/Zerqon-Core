@@ -334,9 +334,9 @@ async fn claimed_uuid_and_reused_name_cannot_escalate_but_authoritative_uuid_ret
         let operators=serde_json::json!([{"uuid":owner,"name":"FormerName","level":4,"bypassesPlayerLimit":false}]);
         let mut server=Server::start_with_ops(false,false,4,10,Some(operators));
         let mut impostor=server.connect().await;let actual=offline_join_claimed(&mut impostor,"FormerName",owner).await;assert_ne!(actual,owner);
-        assert!(reply_contains(&command_reply(&mut impostor,"stop").await,"Permission denied"));assert!(server.child.try_wait().unwrap().is_none());
+        assert!(reply_contains(&command_reply(&mut impostor,"stop").await,"you do not have permission"));assert!(server.child.try_wait().unwrap().is_none());
         let mut real_owner=server.connect().await;assert_eq!(offline_join_claimed(&mut real_owner,"Notch",uuid::Uuid::from_u128(999)).await,owner);
-        assert!(reply_contains(&command_reply(&mut real_owner,"setblock 0 63 0 0").await,"Block set at"));
+        assert!(reply_contains(&command_reply(&mut real_owner,"setblock 0 63 0 0").await,"Changed the block at"));
         drop(real_owner);drop(impostor);server.stop().await;
     }).await.expect("UUID authorization scenario timed out");
 }
@@ -348,8 +348,8 @@ async fn level_two_operator_cannot_stop_or_profile_but_can_change_blocks() {
         let owner=uuid::Uuid::parse_str("fcba7fd2-f61f-3061-a8dc-debd0a29b506").unwrap();
         let operators=serde_json::json!([{"uuid":owner,"name":"UnrelatedName","level":2,"bypassesPlayerLimit":false}]);
         let mut server=Server::start_with_ops(false,false,3,10,Some(operators));let mut player=server.connect().await;assert_eq!(offline_join_claimed(&mut player,"LevelTwo",uuid::Uuid::nil()).await,owner);
-        for command in ["stop","spark profiler start","spark profiler stop"]{assert!(reply_contains(&command_reply(&mut player,command).await,"Permission denied"));assert!(server.child.try_wait().unwrap().is_none());}
-        assert!(reply_contains(&command_reply(&mut player,"setblock 0 63 0 0").await,"Block set at"));drop(player);server.stop().await;
+        for command in ["stop","spark profiler start","spark profiler stop"]{assert!(reply_contains(&command_reply(&mut player,command).await,"you do not have permission"));assert!(server.child.try_wait().unwrap().is_none());}
+        assert!(reply_contains(&command_reply(&mut player,"setblock 0 63 0 0").await,"Changed the block at"));drop(player);server.stop().await;
     }).await.expect("operator level scenario timed out");
 }
 
@@ -393,7 +393,7 @@ async fn console_grants_connected_uuid_and_revokes_by_metadata_or_uuid() {
         let mut player = server.connect().await;
         let actual =
             offline_join_claimed(&mut player, "GuestAudit", uuid::Uuid::from_u128(1)).await;
-        for revoke in ["guestaudit".to_owned(), actual.to_string()] {
+        for (y, revoke) in [(63, "guestaudit".to_owned()), (62, actual.to_string())] {
             writeln!(server.child.stdin.as_mut().unwrap(), "op GuestAudit").unwrap();
             timeout(Duration::from_secs(3), async {
                 loop {
@@ -417,8 +417,8 @@ async fn console_grants_connected_uuid_and_revokes_by_metadata_or_uuid() {
             assert!(reply_contains(&announcement, "commands.op.success"));
             assert!(reply_contains(&announcement, "GuestAudit"));
             assert!(reply_contains(
-                &command_reply(&mut player, "setblock 0 63 0 0").await,
-                "Block set at"
+                &command_reply(&mut player, &format!("setblock 0 {y} 0 0")).await,
+                "Changed the block at"
             ));
             writeln!(server.child.stdin.as_mut().unwrap(), "deop {revoke}").unwrap();
             timeout(Duration::from_secs(3), async {
@@ -435,7 +435,7 @@ async fn console_grants_connected_uuid_and_revokes_by_metadata_or_uuid() {
             .unwrap();
             assert!(reply_contains(
                 &command_reply(&mut player, "setblock 0 63 0 0").await,
-                "Permission denied"
+                "you do not have permission"
             ));
         }
         drop(player);
@@ -468,8 +468,8 @@ async fn player_named_console_cannot_execute_console_only_commands() {
             .expect("permission response");
             assert!(
                 reply
-                    .windows(b"Permission denied".len())
-                    .any(|bytes| bytes == b"Permission denied"),
+                    .windows(b"you do not have permission".len())
+                    .any(|bytes| bytes == b"you do not have permission"),
                 "non-operator command was accepted"
             );
             assert!(

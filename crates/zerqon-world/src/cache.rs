@@ -1,5 +1,5 @@
 use crate::{Chunk, WorldError};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Read-only coordinate lookup shared between ticks until the cache changes.
@@ -12,6 +12,7 @@ pub struct ChunkCache {
     max_bytes: usize,
     resident_bytes: usize,
     stamp: u64,
+    pinned: HashSet<(i32, i32)>,
 }
 
 struct Entry {
@@ -47,8 +48,22 @@ impl ChunkCache {
             max_bytes,
             resident_bytes: 0,
             stamp: 0,
+            pinned: HashSet::new(),
         })
     }
+    /// These stay for good and do not count toward the number of others.
+    pub fn pin(&mut self, columns: HashSet<(i32, i32)>) {
+        self.pinned = columns;
+    }
+
+    fn loose(&self) -> usize {
+        let kept = self
+            .pinned
+            .iter()
+            .filter(|key| self.entries.contains_key(key));
+        self.entries.len() - kept.count()
+    }
+
     pub fn get(&mut self, x: i32, z: i32) -> Option<Arc<Chunk>> {
         let stamp = self.next_stamp();
         let entry = self.entries.get_mut(&(x, z))?;
@@ -96,10 +111,13 @@ impl ChunkCache {
             removed.push(chunk);
             return removed;
         }
-        while self.entries.len() >= self.capacity || self.resident_bytes > self.max_bytes - bytes {
+        while self.entries.len() >= self.capacity && self.loose() >= self.capacity
+            || self.resident_bytes > self.max_bytes - bytes
+        {
             let oldest = self
                 .entries
                 .iter()
+                .filter(|(key, _)| !self.pinned.contains(key))
                 .min_by_key(|(_, entry)| entry.last_access)
                 .map(|(key, _)| *key);
             if let Some(oldest) = oldest.and_then(|key| self.entries.remove(&key)) {

@@ -862,16 +862,17 @@ async fn paired_barrier_state_with_timeout(
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
-            paper_1_21_11_preview: false,
+            paper_directory: None,
+            game_data: None,
         },
         query_runtime,
+        None,
         lifecycle,
         &lifecycle.token(),
     )
     .await
     .unwrap();
-    Arc::get_mut(&mut state).unwrap().java =
-        crate::runtime::java_host::JavaHost::new(Some(java), None);
+    Arc::get_mut(&mut state).unwrap().java = crate::runtime::java_host::JavaHost::running(java);
     (directory, state)
 }
 

@@ -8,7 +8,7 @@ use zerqon_profiler::{ProfileConfig, ProfileSession, ProfileSummary};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProfilerServiceError {
-    #[error("Permission denied")]
+    #[error("I'm sorry, but you do not have permission to perform this command.")]
     PermissionDenied,
     #[error("Usage: /spark profiler start [--timeout 1..60] | stop | status")]
     Usage,
@@ -91,7 +91,7 @@ impl ProfilerService {
             return Err(ProfilerServiceError::PermissionDenied);
         }
         match command {
-            Command::Help => Ok(vec!["Native CPU profiler (Linux): /spark profiler start [--timeout 1..60] | stop | status. Profiles are saved locally; no uploads.".into()]),
+            Command::Help => Ok(vec!["spark for Zerqon: /spark tps | ping [player] | health | tickmonitor | profiler start [--timeout 1..60] | stop | status. CPU profiles are saved in profiles/ and never uploaded.".into()]),
             Command::Status => self.status(operator).await,
             Command::Start(duration) => self.start(duration).await,
             Command::Stop => {

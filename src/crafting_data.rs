@@ -16,6 +16,7 @@ pub struct CraftingData {
     pub recipes: CraftingRecipes,
     pub table_recipes: CraftingRecipes,
     pub remainders: CraftingRemainders,
+    pub book: zerqon_inventory::RecipeBook,
     pub cooking: zerqon_inventory::CookingBook,
     pub stonecutting: zerqon_inventory::StonecuttingBook,
     pub workstations: zerqon_inventory::WorkstationBook,
@@ -74,6 +75,7 @@ impl CraftingData {
             workstations,
             recipes: CraftingRecipes::from_json(catalog, &recipes, &tags)?,
             table_recipes: CraftingRecipes::from_json_for_grid(catalog, &recipes, &tags, 3)?,
+            book: zerqon_inventory::RecipeBook::from_json(catalog, &recipes, &tags)?,
             remainders: compile_remainders(catalog, &facts.remainders)?,
         })
     }
@@ -249,8 +251,8 @@ mod tests {
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/vanilla/26.3"));
         let catalog = ItemCatalog::load(&directory).unwrap();
         let data = CraftingData::load(&directory, &catalog).unwrap();
-        assert_eq!(data.recipes.report().supported.len(), 478);
-        assert_eq!(data.recipes.report().excluded.len(), 1564);
+        assert_eq!(data.recipes.report().supported.len(), 556);
+        assert_eq!(data.recipes.report().excluded.len(), 1486);
         let log = catalog.item_id("minecraft:oak_log").unwrap();
         let grid = [
             Some(ItemStack::new(log, 2, ValidatedPatch::default()).unwrap()),

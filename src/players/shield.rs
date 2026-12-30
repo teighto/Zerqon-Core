@@ -50,7 +50,7 @@ impl Player {
         if dz * yaw.cos() - dx * yaw.sin() <= 0.000001 {
             return false;
         }
-        if amount >= 3.0 && self.game_mode == GameMode::Survival {
+        if amount >= 3.0 && self.game_mode.mortal() {
             let wear = 1 + (amount.floor() as u32).min(4096);
             let pending = self.guard.wear.get_or_insert((slot, 0));
             if pending.0 == slot {

@@ -13,7 +13,8 @@ use std::{
 };
 use uuid::Uuid;
 use zerqon_inventory::{
-    ComponentValue, ItemCatalog, ItemStack, MENU_SLOT_COUNT, PlayerInventory, Slot, ValidatedPatch,
+    ComponentValue, ItemCatalog, ItemStack, MENU_SLOT_COUNT, PackedItem, PlayerInventory, Slot,
+    ValidatedPatch,
 };
 
 const MAGIC: &[u8; 8] = b"ZINV\0\0\0\x01";
@@ -223,7 +224,7 @@ impl StoredInventory {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StoredStack {
     item: String,
@@ -234,14 +235,38 @@ pub(crate) struct StoredStack {
     removed: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+impl StoredStack {
+    pub(crate) fn item(&self) -> &str {
+        &self.item
+    }
+
+    pub(crate) fn count(&self) -> u8 {
+        self.count
+    }
+
+    pub(crate) fn removed(&self) -> &[String] {
+        &self.removed
+    }
+
+    /// Whether any component differs from a plain item.
+    pub(crate) fn changed(&self) -> bool {
+        !self.added.is_empty() || !self.removed.is_empty()
+    }
+
+    /// The components that differ from a plain item of this kind.
+    pub(crate) fn values(&self) -> impl Iterator<Item = ComponentValue> + '_ {
+        self.added.iter().map(|added| added.value.clone().into())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredAdded {
     component: String,
     value: StoredComponent,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     content = "value",
@@ -278,6 +303,54 @@ enum StoredComponent {
     BucketEntityData(#[serde(deserialize_with = "custom_data")] Vec<u8>),
     Lore(#[serde(deserialize_with = "lore")] Vec<String>),
     BlockState(#[serde(deserialize_with = "properties")] BTreeMap<String, String>),
+    RichName(String),
+    RichItemName(String),
+    RichLore(#[serde(deserialize_with = "lore")] Vec<String>),
+    DyedColor(i32),
+    CustomModelData(zerqon_inventory::ModelData),
+    Profile(zerqon_inventory::HeadProfile),
+    WrittenBook(zerqon_inventory::WrittenBook),
+    WritableBook(zerqon_inventory::WritableBook),
+    Container(#[serde(deserialize_with = "packed")] Vec<Option<StoredStack>>),
+    Bundle(#[serde(deserialize_with = "packed")] Vec<StoredStack>),
+    BaseColor(u8),
+    PotDecorations(Box<[Option<StoredStack>; 4]>),
+    AttributeModifiers(
+        #[serde(deserialize_with = "modifiers")] Vec<zerqon_inventory::ItemModifier>,
+    ),
+}
+
+impl From<&PackedItem> for StoredStack {
+    fn from(packed: &PackedItem) -> Self {
+        Self {
+            item: packed.item.clone(),
+            count: packed.count,
+            added: packed
+                .added
+                .iter()
+                .map(|(key, value)| StoredAdded {
+                    component: key.clone(),
+                    value: value.into(),
+                })
+                .collect(),
+            removed: packed.removed.iter().cloned().collect(),
+        }
+    }
+}
+
+impl From<StoredStack> for PackedItem {
+    fn from(stored: StoredStack) -> Self {
+        Self {
+            item: stored.item,
+            count: stored.count,
+            added: stored
+                .added
+                .into_iter()
+                .map(|added| (added.component, added.value.into()))
+                .collect(),
+            removed: stored.removed.into_iter().collect(),
+        }
+    }
 }
 
 impl From<&ComponentValue> for StoredComponent {
@@ -312,6 +385,26 @@ impl From<&ComponentValue> for StoredComponent {
             ComponentValue::BucketEntityData(value) => Self::BucketEntityData(value.clone()),
             ComponentValue::Lore(value) => Self::Lore(value.clone()),
             ComponentValue::BlockState(value) => Self::BlockState(value.clone()),
+            ComponentValue::RichName(value) => Self::RichName(value.clone()),
+            ComponentValue::RichItemName(value) => Self::RichItemName(value.clone()),
+            ComponentValue::RichLore(value) => Self::RichLore(value.clone()),
+            ComponentValue::DyedColor(value) => Self::DyedColor(*value),
+            ComponentValue::CustomModelData(value) => Self::CustomModelData(value.clone()),
+            ComponentValue::Profile(value) => Self::Profile(value.clone()),
+            ComponentValue::WrittenBook(value) => Self::WrittenBook(value.clone()),
+            ComponentValue::WritableBook(value) => Self::WritableBook(value.clone()),
+            ComponentValue::Container(slots) => Self::Container(
+                slots
+                    .iter()
+                    .map(|slot| slot.as_ref().map(Into::into))
+                    .collect(),
+            ),
+            ComponentValue::Bundle(items) => Self::Bundle(items.iter().map(Into::into).collect()),
+            ComponentValue::BaseColor(color) => Self::BaseColor(*color),
+            ComponentValue::AttributeModifiers(value) => Self::AttributeModifiers(value.clone()),
+            ComponentValue::PotDecorations(sides) => Self::PotDecorations(Box::new(
+                sides.0.each_ref().map(|item| item.as_ref().map(Into::into)),
+            )),
         }
     }
 }
@@ -345,6 +438,26 @@ impl From<StoredComponent> for ComponentValue {
             StoredComponent::BucketEntityData(value) => Self::BucketEntityData(value),
             StoredComponent::Lore(value) => Self::Lore(value),
             StoredComponent::BlockState(value) => Self::BlockState(value),
+            StoredComponent::RichName(value) => Self::RichName(value),
+            StoredComponent::RichItemName(value) => Self::RichItemName(value),
+            StoredComponent::RichLore(value) => Self::RichLore(value),
+            StoredComponent::DyedColor(value) => Self::DyedColor(value),
+            StoredComponent::AttributeModifiers(value) => Self::AttributeModifiers(value),
+            StoredComponent::CustomModelData(value) => Self::CustomModelData(value),
+            StoredComponent::Profile(value) => Self::Profile(value),
+            StoredComponent::WrittenBook(value) => Self::WrittenBook(value),
+            StoredComponent::WritableBook(value) => Self::WritableBook(value),
+            StoredComponent::Container(slots) => {
+                Self::Container(slots.into_iter().map(|slot| slot.map(Into::into)).collect())
+            }
+            StoredComponent::Bundle(items) => {
+                Self::Bundle(items.into_iter().map(Into::into).collect())
+            }
+            StoredComponent::BaseColor(color) => Self::BaseColor(color),
+            StoredComponent::PotDecorations(sides) => {
+                let sides = sides.map(|item| item.map(Into::into));
+                Self::PotDecorations(Box::new(zerqon_inventory::PotDecorations(sides)))
+            }
         }
     }
 }
@@ -460,6 +573,12 @@ where
     deserializer.deserialize_seq(Bounded::<T, MAX>(std::marker::PhantomData))
 }
 
+fn packed<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    bounded_vec::<_, _, { zerqon_inventory::MAX_PACKED }>(deserializer)
+}
+
 fn custom_data<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
     bounded_vec::<_, _, 16384>(deserializer)
 }
@@ -468,6 +587,12 @@ fn banner_layers<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<zerqon_inventory::BannerLayer>, D::Error> {
     bounded_vec::<_, _, 16>(deserializer)
+}
+
+fn modifiers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<zerqon_inventory::ItemModifier>, D::Error> {
+    bounded_vec::<_, _, { zerqon_inventory::MAX_MODIFIERS }>(deserializer)
 }
 
 fn stew_effects<'de, D: serde::Deserializer<'de>>(

@@ -361,9 +361,16 @@ async fn abandoned_admitted_mixed_job_fails_closed_and_releases_physical_ownersh
         .snapshot_domain(&[], &[PlayerKey::new(PLAYER)], &[])
         .unwrap();
     let before_chunk = world.store.load(0, 0).unwrap().unwrap().to_bytes();
-    let job = super::prepare(&state, PLAYER, player.id(), &inventory, placement())
-        .await
-        .unwrap();
+    let job = super::prepare(
+        &state,
+        PLAYER,
+        player.id(),
+        &inventory,
+        placement(),
+        &Arc::default(),
+    )
+    .await
+    .unwrap();
     let retained_gameplay = state.gameplay.try_read().is_err();
     let retained_permits = world.inflight.available_permits();
     let retained_jobs = !state.lifecycle.pending().is_empty();
@@ -408,9 +415,16 @@ async fn postcommit_panic_retains_gameplay_until_poison_and_prevents_close_autos
         .store
         .snapshot_domain(&[], &[PlayerKey::new(PLAYER)], &[])
         .unwrap();
-    let mut job = super::prepare(&state, PLAYER, player.id(), &inventory, placement())
-        .await
-        .unwrap();
+    let mut job = super::prepare(
+        &state,
+        PLAYER,
+        player.id(),
+        &inventory,
+        placement(),
+        &Arc::default(),
+    )
+    .await
+    .unwrap();
     let (entered, ready) = tokio::sync::oneshot::channel();
     let (release, released) = std::sync::mpsc::channel();
     let Some(super::Operation::Block(operation)) = job.operation.as_mut() else {

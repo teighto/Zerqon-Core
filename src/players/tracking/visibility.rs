@@ -395,7 +395,13 @@ fn cached_sweep_matches_fresh_visibility_and_is_discarded_on_reconnect() {
         for i in 0..1031 {
             assert_eq!(reference.batch(i), cached.batch(i));
         }
-        publish(&players, &mut frame, &current, &destinations);
+        publish(
+            &players,
+            &mut frame,
+            &current,
+            Default::default(),
+            &destinations,
+        );
         assert_eq!(frame.matrix.as_deref(), Some(reference.after.as_slice()));
         frame.members = current;
     }
@@ -404,7 +410,13 @@ fn cached_sweep_matches_fresh_visibility_and_is_discarded_on_reconnect() {
     let receivers: Vec<_> = (0..1031)
         .map(|_| (mpsc::channel(2).0, watch::channel(false).0))
         .collect();
-    publish(&players, &mut frame, &changed, &receivers);
+    publish(
+        &players,
+        &mut frame,
+        &changed,
+        Default::default(),
+        &receivers,
+    );
     assert!(frame.matrix.is_none());
 }
 

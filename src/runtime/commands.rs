@@ -2,19 +2,46 @@ use super::{CommandSource, State, World, daylight, mixed};
 use crate::{
     Result, game_mode::GameMode, java_plugins::JavaPluginResult, rust_plugins::RustPluginError,
 };
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use bytes::Bytes;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use zerqon_plugin_api::native::{NativeCallbackContext, NativeSource};
 use zerqon_plugin_api::{Event, SenderKind};
 use zerqon_world::Dimension;
 
-mod inventory;
+mod attribute;
+mod blocks;
+pub(in crate::runtime) use blocks::parts;
+mod board;
+mod chunks;
+mod data;
+mod dialogs;
+mod execute;
+pub(super) mod functions;
 mod gameplay;
+mod inventory;
+mod items;
+mod ledger;
+mod loot;
+mod movement;
+pub(crate) mod pace;
+mod packs;
+mod progress;
+pub(super) mod select;
+use execute::outcome;
+pub(super) use select::entity_tag;
 
 pub struct Builtin {
     pub name: &'static str,
     pub level: u8,
     pub usage: &'static str,
 }
+
+const UNKNOWN: &str = "Unknown command. Type \"/help\" for help.";
+pub(super) const DENIED: &str = "§cI'm sorry, but you do not have permission to perform this command. Please contact the server administrators if you believe that this is in error.";
 
 const fn builtin(name: &'static str, level: u8, usage: &'static str) -> Builtin {
     Builtin { name, level, usage }
@@ -23,53 +50,209 @@ const fn builtin(name: &'static str, level: u8, usage: &'static str) -> Builtin 
 pub const BUILTINS: &[Builtin] = &[
     builtin("help", 0, "/help"),
     builtin("version", 0, "/version"),
-    builtin("list", 0, "/list"),
+    builtin("list", 0, "/list [uuids]"),
     builtin("tps", 0, "/tps"),
     builtin("tpsbar", 0, "/tpsbar"),
     builtin("plugins", 0, "/plugins"),
+    builtin(
+        "worldborder",
+        2,
+        "/worldborder get | set|add <blocks> [seconds] | center <x> <z> | damage amount|buffer <value> | warning distance|time <value>",
+    ),
     builtin("time", 0, "/time [set|add <value>]"),
     builtin("spark", 0, "/spark ..."),
     builtin("weather", 2, "/weather clear|rain|thunder [duration]"),
     builtin("difficulty", 2, "/difficulty [peaceful|easy|normal|hard]"),
-    builtin("gamemode", 2, "/gamemode creative|survival [player]"),
-    builtin("defaultgamemode", 2, "/defaultgamemode survival|creative"),
-    builtin("clear", 2, "/clear [player]"),
-    builtin("gamerule",2,"/gamerule <rule> [value]"),
-    builtin("spawnpoint",2,"/spawnpoint [player] [x y z]"),
-    builtin("setworldspawn",2,"/setworldspawn [x y z] [yaw]"),
-    builtin("give", 2, "/give <player> <item> [count 1..4096]"),
+    builtin(
+        "gamemode",
+        2,
+        "/gamemode survival|creative|adventure|spectator [targets]",
+    ),
+    builtin(
+        "defaultgamemode",
+        2,
+        "/defaultgamemode survival|creative|adventure|spectator",
+    ),
+    builtin("clear", 2, "/clear [targets] [item] [maxCount]"),
+    builtin("gamerule", 2, "/gamerule <rule> [value]"),
+    builtin("spawnpoint", 2, "/spawnpoint [player] [x y z]"),
+    builtin("setworldspawn", 2, "/setworldspawn [x y z] [yaw]"),
+    builtin("give", 2, "/give <targets> <item>[components] [count]"),
+    builtin(
+        "item",
+        2,
+        "/item replace block|entity <target> <slot> with <item> [count] | from block|entity <source> <slot>",
+    ),
     builtin(
         "givebook",
         2,
         "/givebook <player> <namespace:key=level,...>",
     ),
-    builtin("xp", 2, "/xp add|set|query <player> [amount] [points|levels]"),
-    builtin("experience", 2, "/experience add|set|query <player> [amount] [points|levels]"),
-    builtin("effect",2,"/effect give|clear <player> [effect] [seconds] [amplifier] [hideParticles]"),
-    builtin("enchant",2,"/enchant <player> <enchantment> [level]"),
-    builtin("damage",2,"/damage <player> <amount> [damageType]"),
-    builtin("title",2,"/title <player> title|subtitle|actionbar|times|clear|reset [value]"),
-    builtin("tellraw",2,"/tellraw <player> <message>"),
-    builtin("playsound",2,"/playsound <sound> [source] [player] [x y z] [volume] [pitch]"),
-    builtin("stopsound",2,"/stopsound <player> [source] [sound]"),
-    builtin("rotate",2,"/rotate <player> <yaw> <pitch>"),
-    builtin("swing",2,"/swing <player> [mainhand|offhand]"),
-    builtin("particle",2,"/particle <name> [x y z] [dx dy dz speed count]"),
-    builtin("summon", 2, "/summon <entity> [x y z]"),
-    builtin("setblock", 2, "/setblock <x> <y> <z> <block>"),
-    builtin("fill", 2, "/fill <x1> <y1> <z1> <x2> <y2> <z2> <block>"),
+    builtin(
+        "xp",
+        2,
+        "/xp add|set|query <player> [amount] [points|levels]",
+    ),
+    builtin(
+        "experience",
+        2,
+        "/experience add|set|query <player> [amount] [points|levels]",
+    ),
+    builtin(
+        "effect",
+        2,
+        "/effect give|clear <player> [effect] [seconds] [amplifier] [hideParticles]",
+    ),
+    builtin("enchant", 2, "/enchant <player> <enchantment> [level]"),
+    builtin("damage", 2, "/damage <target> <amount> [damageType]"),
+    builtin(
+        "title",
+        2,
+        "/title <player> title|subtitle|actionbar|times|clear|reset [value]",
+    ),
+    builtin("tellraw", 2, "/tellraw <player> <message>"),
+    builtin(
+        "playsound",
+        2,
+        "/playsound <sound> [source] [player] [x y z] [volume] [pitch]",
+    ),
+    builtin("stopsound", 2, "/stopsound <player> [source] [sound]"),
+    builtin(
+        "attribute",
+        2,
+        "/attribute <target> <attribute> get [scale] | base get|set|reset [value] | modifier add <id> <value> <operation> | modifier remove <id> | modifier value get <id> [scale]",
+    ),
+    builtin(
+        "rotate",
+        2,
+        "/rotate <target> <yaw> <pitch> | facing <x y z> | facing entity <target> [eyes|feet]",
+    ),
+    builtin(
+        "forceload",
+        2,
+        "/forceload add|remove <x z> [x z] | remove all | query [x z]",
+    ),
+    builtin(
+        "dialog",
+        2,
+        "/dialog show <players> <dialog> | clear <players>",
+    ),
+    builtin(
+        "fetchprofile",
+        2,
+        "/fetchprofile name <name> | id <uuid> | entity <player>",
+    ),
+    builtin(
+        "advancement",
+        2,
+        "/advancement grant|revoke <targets> everything | only <advancement> [criterion] | from|through|until <advancement>",
+    ),
+    builtin("recipe", 2, "/recipe give|take <targets> <recipe>|*"),
+    builtin("locate", 2, "/locate biome|poi|structure <name>"),
+    builtin("swing", 2, "/swing [targets] [mainhand|offhand]"),
+    builtin(
+        "loot",
+        2,
+        "/loot give <players> | insert <x y z> | spawn <x y z> | replace block|entity <target> <slot> [count] fish <table> <x y z> [tool] | loot <table> | kill <target> | mine <x y z> [tool]",
+    ),
+    builtin(
+        "particle",
+        2,
+        "/particle <name>[{options}] [x y z] [dx dy dz speed count] [force|normal] [viewers]",
+    ),
+    builtin("spectate", 2, "/spectate [<target> [<player>]]"),
+    builtin("summon", 2, "/summon <entity> [x y z] [nbt]"),
+    builtin(
+        "setblock",
+        2,
+        "/setblock <position> <block> [destroy|keep|replace|strict]",
+    ),
+    builtin(
+        "fill",
+        2,
+        "/fill <from> <to> <block> [destroy|hollow|keep|outline|strict|replace [filter] [mode]]",
+    ),
     builtin("msg", 0, "/msg <player> <message>"),
     builtin("tell", 0, "/tell <player> <message>"),
     builtin("w", 0, "/w <player> <message>"),
     builtin("me", 0, "/me <action>"),
     builtin("say", 2, "/say <message>"),
-    builtin("tp", 2, "/tp <x> <y> <z> | <target> | <player> <target>"),
+    builtin(
+        "tp",
+        2,
+        "/tp [targets] <location> [rotation] | [targets] <destination>",
+    ),
     builtin(
         "teleport",
         2,
-        "/teleport <x> <y> <z> | <target> | <player> <target>",
+        "/teleport [targets] <location> [rotation] | [targets] <destination>",
     ),
-    builtin("kill", 2, "/kill [player|@e|@e[type=<entity>]]"),
+    builtin("kill", 2, "/kill [targets]"),
+    builtin(
+        "execute",
+        2,
+        "/execute as|at|positioned|rotated|facing|align|anchored|in|on|summon|store|if|unless ... run <command>",
+    ),
+    builtin(
+        "clone",
+        2,
+        "/clone [from <dimension>] <begin> <end> [to <dimension>] <destination> [replace|masked|filtered <block>] [normal|force|move]",
+    ),
+    builtin(
+        "spreadplayers",
+        2,
+        "/spreadplayers <x> <z> <distance> <range> [under <height>] <respectTeams> <targets>",
+    ),
+    builtin("scoreboard", 2, "/scoreboard objectives|players ..."),
+    builtin(
+        "team",
+        2,
+        "/team add|remove|empty|join|leave|list|modify ...",
+    ),
+    builtin("tag", 2, "/tag <targets> add|remove|list [name]"),
+    builtin("trigger", 0, "/trigger <objective> [add|set <value>]"),
+    builtin("teammsg", 0, "/teammsg <message>"),
+    builtin("tm", 0, "/tm <message>"),
+    builtin("bossbar", 2, "/bossbar add|get|list|remove|set ..."),
+    builtin(
+        "data",
+        2,
+        "/data get|merge|modify|remove block|entity|storage <target> ...",
+    ),
+    builtin(
+        "function",
+        2,
+        "/function <name> [<arguments>|with block|entity|storage <target> [path]]",
+    ),
+    builtin("return", 2, "/return <value>|fail|run <command>"),
+    builtin(
+        "schedule",
+        2,
+        "/schedule function <name> <time> [append|replace] | clear <name>",
+    ),
+    builtin(
+        "datapack",
+        3,
+        "/datapack list [available|enabled] | enable|disable <name>",
+    ),
+    builtin("reload", 3, "/reload"),
+    builtin(
+        "random",
+        0,
+        "/random value|roll <min..max> [sequence] | reset *|<sequence> [seed]",
+    ),
+    builtin(
+        "stopwatch",
+        2,
+        "/stopwatch create|query|restart|remove <id> [scale]",
+    ),
+    builtin("transfer", 3, "/transfer <host> [port] [players]"),
+    builtin("setidletimeout", 3, "/setidletimeout <minutes>"),
+    builtin(
+        "tick",
+        3,
+        "/tick query | rate <rate> | freeze | unfreeze | step [time|stop] | sprint <time>|stop",
+    ),
     builtin("seed", 2, "/seed"),
     builtin("kick", 3, "/kick <player> [reason]"),
     builtin("ban", 3, "/ban <player> [reason]"),
@@ -80,7 +263,9 @@ pub const BUILTINS: &[Builtin] = &[
     builtin("whitelist", 3, "/whitelist on|off|list|reload|add|remove"),
     builtin("op", 3, "/op <player>"),
     builtin("deop", 3, "/deop <player>"),
-    builtin("save-all", 4, "/save-all"),
+    builtin("save-all", 4, "/save-all [flush]"),
+    builtin("save-off", 4, "/save-off"),
+    builtin("save-on", 4, "/save-on"),
     builtin("stop", 4, "/stop"),
 ];
 
@@ -89,6 +274,11 @@ pub fn is_builtin(name: &str) -> bool {
 }
 
 fn find(name: &str) -> Option<&'static Builtin> {
+    // As on Spigot, the full name always means the command of the server itself.
+    let name = ["minecraft:", "bukkit:", "spigot:", "paper:"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name);
     BUILTINS.iter().find(|command| command.name == name)
 }
 
@@ -104,7 +294,7 @@ fn help(level: u8, console: bool) -> String {
         .iter()
         .filter(|command| command.level <= level)
         .map(|command| match (console, command.name) {
-            (true, "clear") => "/clear <player>",
+            (true, "clear") => "/clear <targets> [item] [maxCount]",
             (true, "tp") => "/tp <player> <x> <y> <z> | <player> <target>",
             (true, "teleport") => "/teleport <player> <x> <y> <z> | <player> <target>",
             _ => command.usage,
@@ -115,21 +305,19 @@ fn help(level: u8, console: bool) -> String {
 
 pub fn console_help() -> String {
     format!(
-        "{} | Console aliases when unregistered: ?=help, ver=version, pl=plugins, mspt=tps",
+        "{} | Aliases: ?=help, ver=about=version, pl=plugins, mspt",
         help(4, true)
     )
 }
 
 fn denied() -> Result<Vec<String>> {
-    Ok(vec!["Permission denied".into()])
+    execute::failed();
+    Ok(vec![DENIED.into()])
 }
 
 fn usage(command: &Builtin) -> Result<Vec<String>> {
+    execute::failed();
     Ok(vec![format!("Usage: {}", command.usage)])
-}
-
-fn enabled_label(enabled: bool) -> &'static str {
-    if enabled { "enabled" } else { "disabled" }
 }
 
 impl State {
@@ -154,9 +342,12 @@ impl State {
                     .filter(|(_, (_, permission))| level > 0 || permission.is_none())
                     .map(|(name, _)| name.clone()),
             );
-            if !registered.contains_key("?") {
-                names.push("?".into());
-            }
+            names.extend(
+                crate::packets::commands::ALIASES
+                    .into_iter()
+                    .filter(|alias| !registered.contains_key(*alias))
+                    .map(str::to_owned),
+            );
         }
         names
     }
@@ -165,7 +356,9 @@ impl State {
         if matches!(source, CommandSource::Console) && args.is_empty() {
             return vec![console_help()];
         }
-        let names = self.command_names(level);
+        let mut names = self.command_names(level);
+        // The plugin:command copies would only repeat the list.
+        names.retain(|name| !name.contains(':'));
         let lines = crate::packets::commands::help_lines(&names, level, args);
         if lines.is_empty() {
             return vec!["Unknown command or insufficient permissions".into()];
@@ -177,12 +370,15 @@ impl State {
         if let Ok(mut commands) = self.commands.lock() {
             commands.retain(|_, (plugin, _)| plugin != owner);
         }
+        self.extensions.retain_owners(|plugin| plugin != owner);
     }
 
     pub(super) fn forget_java_commands(&self) {
         if let Ok(mut commands) = self.commands.lock() {
             commands.retain(|_, (plugin, _)| !plugin.starts_with("java:"));
         }
+        self.extensions
+            .retain_owners(|plugin| !plugin.starts_with("java:"));
     }
 
     pub(super) fn forget_disabled_rust_commands(&self) {
@@ -197,53 +393,179 @@ impl State {
             commands
                 .retain(|_, (plugin, _)| plugin.starts_with("java:") || enabled.contains(plugin));
         }
+        self.extensions
+            .retain_owners(|plugin| plugin.starts_with("java:") || enabled.contains(plugin));
     }
 
-    pub(super) fn apply_java(&self, result: JavaPluginResult) -> Vec<String> {
+    pub(super) async fn apply_java(
+        &self,
+        result: JavaPluginResult,
+    ) -> super::plugin_effects::Applied {
         let owner = format!("java:{}", result.name);
-        let replies = self.apply_actions(&owner, result.actions);
+        let applied = self.apply_actions(&owner, result.actions).await;
         if !result.enabled {
             self.forget_commands(&owner);
         }
-        replies
+        applied
     }
 
     pub async fn command(&self, source: CommandSource<'_>, input: &str) -> Result<Vec<String>> {
         let level = self.permission_level(source);
+        // As on Spigot, a plugin command hides a server command of the same name.
+        let typed = input.split_whitespace().next().unwrap_or_default();
+        if self.paper_command_known(&typed.to_ascii_lowercase()) {
+            return self.paper_command(source, input.trim_start()).await;
+        }
         let mut words = input.trim_start_matches('/').split_whitespace();
         let Some(name) = words.next() else {
             return Ok(vec![]);
         };
         let name = name.to_ascii_lowercase();
-        let args: Vec<String> = words.map(str::to_owned).collect();
-        let Some(command) = find(&name) else {
-            return self.plugin_command(source, level, name, args).await;
+        match find(&name) {
+            Some(command) => {
+                let mut args = execute::words(input.trim_start_matches('/'));
+                args.remove(0);
+                self.run_builtin(source, level, command, args).await
+            }
+            None => {
+                let args = words.map(str::to_owned).collect();
+                self.plugin_command(source, level, name, args).await
+            }
+        }
+    }
+
+    /// The command after `/execute ... run`, with the rights of its sender.
+    async fn run_words(
+        &self,
+        source: CommandSource<'_>,
+        level: u8,
+        words: &[String],
+    ) -> Result<Vec<String>> {
+        let name = words
+            .first()
+            .map(|name| name.trim_start_matches('/').to_ascii_lowercase())
+            .unwrap_or_default();
+        match find(&name) {
+            Some(command) if !self.paper_command_known(&name) => {
+                self.run_builtin(source, level, command, words[1..].to_vec())
+                    .await
+            }
+            _ => self.command(source, &words.join(" ")).await,
+        }
+    }
+
+    /// A command that a plugin or an operator put on a sign. As in vanilla it
+    /// has the rights of a command block and acts for the player.
+    pub(super) async fn sign_command(
+        &self,
+        player: &crate::players::PlayerSnapshot,
+        input: &str,
+    ) -> Result<()> {
+        let source = CommandSource::Player {
+            uuid: player.uuid,
+            session_id: player.id,
+            name: &player.name,
         };
+        let mut words = input.split_whitespace();
+        let name = words.next().unwrap_or_default().to_ascii_lowercase();
+        let lines = match find(&name) {
+            Some(command) if !self.paper_command_known(&name) => {
+                let level = self.permission_level(source).max(2);
+                let mut args = execute::words(input);
+                args.remove(0);
+                self.run_builtin(source, level, command, args).await?
+            }
+            _ => self.command(source, input).await?,
+        };
+        for line in lines {
+            self.players
+                .send_to(player.uuid, crate::answers::answer(&line)?.into())?;
+        }
+        Ok(())
+    }
+
+    /// Never starts a plugin callback, so plugins cannot call each other in a loop.
+    pub(super) async fn builtin_command(
+        &self,
+        source: CommandSource<'_>,
+        input: &str,
+    ) -> Result<Vec<String>> {
+        let mut words = input.trim_start_matches('/').split_whitespace();
+        let name = words.next().unwrap_or_default().to_ascii_lowercase();
+        let command = find(&name).ok_or_else(|| format!("Not a server command: {name}"))?;
+        let mut args = execute::words(input.trim_start_matches('/'));
+        args.remove(0);
+        self.run_builtin(source, self.permission_level(source), command, args)
+            .await
+    }
+
+    async fn run_builtin(
+        &self,
+        source: CommandSource<'_>,
+        level: u8,
+        command: &Builtin,
+        args: Vec<String>,
+    ) -> Result<Vec<String>> {
         if level < command.level {
             return denied();
         }
+        let lines = self.answer_builtin(source, level, command, args).await?;
+        let quiet = matches!(source, CommandSource::Player { .. })
+            && !self
+                .players
+                .rules
+                .enabled(crate::runtime::rules::Rule::Feedback);
+        Ok(if quiet { Vec::new() } else { lines })
+    }
+
+    async fn answer_builtin(
+        &self,
+        source: CommandSource<'_>,
+        level: u8,
+        command: &Builtin,
+        args: Vec<String>,
+    ) -> Result<Vec<String>> {
         match command.name {
             "help" => Ok(self.help_command(source, level, &args)),
-            "version" => Ok(vec![format!(
-                "Zerqon {} | Minecraft 26.3 | teighto",
-                env!("CARGO_PKG_VERSION")
-            )]),
-            "list" => Ok(vec![format!(
-                "Players ({}): {}",
-                self.online(),
-                self.players.names().join(", ")
-            )]),
-            "tps" | "tpsbar" => Ok(vec![self.report()]),
+            "version" => self.version_command(&args).await,
+            "list" => {
+                let names = match args.as_slice() {
+                    [] => self.players.names(),
+                    [word] if word == "uuids" => {
+                        let players = self.players.snapshots()?;
+                        let named = players.iter().map(|p| format!("{} ({})", p.name, p.uuid));
+                        named.collect()
+                    }
+                    _ => return usage(command),
+                };
+                Ok(vec![format!(
+                    "There are {} of a max of {} players online: {}",
+                    self.online(),
+                    self.properties.max_players,
+                    names.join(", ")
+                )])
+            }
+            "tps" | "tpsbar" => Ok(vec![self.tps_line()]),
             "plugins" => self.plugins_report().await,
             "time" => daylight::command(self, &args, level).await,
             "weather" => daylight::weather_command(self, &args, level).await,
+            "worldborder" => {
+                let (dimension, _) = self.command_origin(source)?;
+                let world = self.world_in(dimension).ok_or("World unavailable")?;
+                match self.border_command(world, &args).await? {
+                    Some(text) => Ok(vec![text]),
+                    None => usage(command),
+                }
+            }
             "difficulty" => self.difficulty_command(&args),
-            "spark" => Ok(self.profiler.execute(&args, level >= 4).await?),
+            "spark" => self.spark_command(level, &args).await,
             "gamemode" => self.gamemode_command(source, command, &args).await,
             "defaultgamemode" => self.default_mode_command(source, command, &args),
             "clear" => self.clear_command(source, command, &args).await,
-            "gamerule"|"spawnpoint"|"setworldspawn"=>self.world_settings_command(source,command,&args).await,
-            "give" => self.give_command(command, &args).await,
+            "gamerule" | "spawnpoint" | "setworldspawn" => {
+                self.world_settings_command(source, command, &args).await
+            }
+            "give" => self.give_command(source, command, &args).await,
             "givebook" => {
                 let [target, spec] = &args[..] else {
                     return usage(command);
@@ -260,20 +582,54 @@ impl State {
                     player.name
                 )])
             }
-            "xp"|"experience"|"effect"|"enchant"|"damage"|"title"|"tellraw"|"playsound"|"stopsound"|"rotate"|"swing"|"particle"=>self.gameplay_command(source,command,&args).await,
+            "xp" | "experience" | "effect" | "enchant" | "damage" | "title" | "tellraw"
+            | "playsound" | "stopsound" => self.gameplay_command(source, command, &args).await,
+            "attribute" => self.attribute_command(source, command, &args).await,
+            "forceload" => self.forceload_command(source, command, &args).await,
+            "dialog" => self.dialog_command(source, command, &args).await,
+            "fetchprofile" => self.profile_command(source, command, &args).await,
+            "advancement" => self.advancement_command(source, command, &args).await,
+            "recipe" => self.recipe_command(source, command, &args).await,
+            "locate" => self.locate_command(source, command, &args).await,
+            "rotate" => self.rotate_command(source, command, &args).await,
+            "swing" => self.swing_command(source, command, &args).await,
+            "particle" => self.particle_command(source, command, &args).await,
+            "loot" => self.loot_command(source, command, &args).await,
             "summon" => self.summon_command(source, command, &args).await,
             "setblock" => self.setblock_command(source, command, &args).await,
             "fill" => self.fill_command(source, command, &args).await,
-            "msg" | "tell" | "w" => self.message_command(source, &args),
+            "msg" | "tell" | "w" => self.message_command(source, &args).await,
             "me" => self.say_command(source, &args, true),
             "say" => self.say_command(source, &args, false),
-            "tp" | "teleport" => self.teleport_command(source, &args),
-            "kill" => self.kill_command(source, &args).await,
+            "tp" | "teleport" => self.teleport_command(source, command, &args).await,
+            "spectate" => self.spectate_command(source, command, &args).await,
+            "kill" => self.kill_command(source, command, &args).await,
+            "execute" => self.execute_command(source, level, &args).await,
+            "item" => self.item_command(source, command, &args).await,
+            "data" => self.data_command(source, command, &args).await,
+            "function" => self.function_command(source, command, &args).await,
+            "return" => self.return_command(source, level, command, &args).await,
+            "schedule" => self.schedule_command(command, &args),
+            "datapack" => self.pack_command(command, &args).await,
+            "reload" => self.reload_command().await,
+            "random" => self.random_command(source, command, level, &args),
+            "stopwatch" => self.stopwatch_command(command, &args),
+            "transfer" => self.transfer_command(source, command, &args).await,
+            "setidletimeout" => self.idle_command(command, &args),
+            "clone" => self.clone_command(source, command, &args).await,
+            "spreadplayers" => self.spread_command(source, command, &args).await,
+            "scoreboard" => self.scoreboard_command(source, command, &args).await,
+            "team" => self.team_command(source, command, &args).await,
+            "tag" => self.tag_command(source, command, &args).await,
+            "trigger" => self.trigger_command(source, command, &args),
+            "teammsg" | "tm" => self.team_message_command(source, command, &args),
+            "bossbar" => self.bossbar_command(source, command, &args).await,
+            "tick" => self.tick_command(command, &args),
             "seed" => Ok(vec![format!(
                 "Seed: [{}]",
                 self.world.as_ref().map_or(0, |world| world.seed as i64)
             )]),
-            "kick" => self.kick_command(&args),
+            "kick" => self.kick_command(source, &args).await,
             "ban" => self.ban_command(source, &args).await,
             "ban-ip" => self.ban_ip_command(source, &args),
             "pardon" => self.pardon_command(&args, false),
@@ -283,11 +639,13 @@ impl State {
             "op" => self.operator_command(source, &args, true).await,
             "deop" => self.operator_command(source, &args, false).await,
             "save-all" => self.save_command().await,
+            "save-off" => self.autosave_command(false).await,
+            "save-on" => self.autosave_command(true).await,
             "stop" => {
                 let _ = self.shutdown.send(true);
-                Ok(vec!["Stopping Zerqon".into()])
+                Ok(vec!["Stopping the server".into()])
             }
-            _ => Ok(vec!["Unknown command; use /help".into()]),
+            _ => Ok(vec![UNKNOWN.into()]),
         }
     }
 
@@ -329,48 +687,125 @@ impl State {
         &self,
         source: CommandSource<'_>,
     ) -> Result<crate::players::PlayerSnapshot> {
-        match source {
-            CommandSource::Console => Err("This command requires a player".into()),
-            CommandSource::Player {
-                uuid, session_id, ..
-            } => Ok(self
-                .players
-                .snapshot_of(uuid)?
-                .filter(|player| player.id == session_id)
-                .ok_or("Player is not connected")?),
+        let entity = self
+            .frame(source)?
+            .entity
+            .filter(select::Entity::is_player)
+            .ok_or("This command requires a player")?;
+        Ok(self
+            .players
+            .snapshot_of(entity.uuid)?
+            .filter(|player| player.id == entity.id)
+            .ok_or("Player is not connected")?)
+    }
+
+    /// How messages name the sender.
+    pub(super) fn source_label(&self, source: CommandSource<'_>) -> String {
+        match self.frame(source) {
+            Ok(select::Frame {
+                entity: Some(entity),
+                ..
+            }) => entity.name,
+            _ => match source {
+                CommandSource::Console => "Server".into(),
+                CommandSource::Player { name, .. } => name.into(),
+            },
         }
     }
 
-    async fn plugins_report(&self) -> Result<Vec<String>> {
-        let rust = self
+    async fn version_command(&self, args: &[String]) -> Result<Vec<String>> {
+        let Some(name) = args.first() else {
+            return Ok(vec![crate::server::console_version()]);
+        };
+        let found = self
+            .plugin_states()
+            .await?
+            .into_iter()
+            .find(|(plugin, _)| plugin.eq_ignore_ascii_case(name));
+        Ok(vec![match found {
+            Some((plugin, true)) => format!("§a{plugin}§f is enabled"),
+            Some((plugin, false)) => format!("§c{plugin}§f is disabled"),
+            None => "This server is not running any plugin by that name.".into(),
+        }])
+    }
+
+    async fn plugin_states(&self) -> Result<Vec<(String, bool)>> {
+        let mut plugins: Vec<_> = self
             .plugins
             .list()
+            .into_iter()
+            .map(|plugin| (plugin.name, plugin.enabled))
+            .collect();
+        if let Some(java) = self.java.current() {
+            plugins.extend(
+                java.list()
+                    .await?
+                    .into_iter()
+                    .map(|plugin| (plugin.title.unwrap_or(plugin.name), plugin.enabled)),
+            );
+        }
+        plugins.sort_by_cached_key(|(name, _)| name.to_ascii_lowercase());
+        Ok(plugins)
+    }
+
+    async fn plugins_report(&self) -> Result<Vec<String>> {
+        let plugins = self.plugin_states().await?;
+        let names: Vec<_> = plugins
             .iter()
-            .map(|plugin| format!("{} ({})", plugin.name, enabled_label(plugin.enabled)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let java = match self.java.current() {
-            Some(java) => java
-                .list()
-                .await?
-                .iter()
-                .map(|plugin| format!("{} ({})", plugin.name, enabled_label(plugin.enabled)))
-                .collect::<Vec<_>>()
-                .join(", "),
-            None => "disabled".into(),
-        };
-        let callbacks = self.plugins.stats();
-        let reads = self.native_read_budget.snapshot();
-        let controls = self.player_control_budget.snapshot();
+            .map(|(name, enabled)| format!("§{}{name}", if *enabled { 'a' } else { 'c' }))
+            .collect();
         Ok(vec![format!(
-            "Rust: {rust}; Java: {java} | Rust callbacks: {}; event bytes: {}; native read memory: {}/{} bytes; control memory: {}/{} bytes",
-            callbacks.callbacks,
-            callbacks.bytes,
-            reads.reserved_bytes,
-            reads.limit_bytes,
-            controls.reserved_bytes,
-            controls.limit_bytes
+            "Plugins ({}): {}",
+            names.len(),
+            names.join("§f, ")
         )])
+    }
+
+    pub(crate) fn tps_line(&self) -> String {
+        self.stats.lock().map_or_else(
+            |_| "Tick metrics unavailable".into(),
+            |stats| stats.history.tps_line(Instant::now()),
+        )
+    }
+
+    async fn spark_command(&self, level: u8, args: &[String]) -> Result<Vec<String>> {
+        use crate::spark::Request;
+        let request = match crate::spark::parse(args) {
+            None => return Ok(self.profiler.execute(args, level >= 4).await?),
+            Some(Err(usage)) => return Ok(vec![usage.into()]),
+            Some(Ok(request)) => request,
+        };
+        let tps = || {
+            self.stats.lock().map_or_else(
+                |_| vec!["Tick metrics unavailable".into()],
+                |stats| self.spark.tps(&stats.history, Instant::now()),
+            )
+        };
+        match request {
+            Request::Tps => Ok(tps()),
+            Request::Ping(target) => Ok(self.spark.ping(&self.players.pings()?, target.as_deref())),
+            _ if level == 0 => denied(),
+            Request::Health => {
+                let mut lines = tps();
+                let spark = Arc::clone(&self.spark);
+                lines.extend(tokio::task::spawn_blocking(move || spark.storage()).await?);
+                let callbacks = self.plugins.stats();
+                let reads = self.native_read_budget.snapshot();
+                let controls = self.player_control_budget.snapshot();
+                lines.push(self.report());
+                lines.push(format!(
+                    "Rust callbacks: {}; event bytes: {}; native read memory: {}/{} bytes; control memory: {}/{} bytes",
+                    callbacks.callbacks,
+                    callbacks.bytes,
+                    reads.reserved_bytes,
+                    reads.limit_bytes,
+                    controls.reserved_bytes,
+                    controls.limit_bytes
+                ));
+                Ok(lines)
+            }
+            Request::Monitor(request) => Ok(self.spark.set_monitor(request)),
+        }
     }
 
     async fn gamemode_command(
@@ -382,13 +817,38 @@ impl State {
         if !(1..=2).contains(&args.len()) {
             return usage(command);
         }
-        let (mode, label) = match args[0].as_str() {
-            "creative" | "1" => (GameMode::Creative, "creative"),
-            "survival" | "0" => (GameMode::Survival, "survival"),
-            _ => return Ok(vec!["Use creative or survival".into()]),
+        let Some(mode) = GameMode::parse(&args[0]) else {
+            return Ok(vec![
+                "Use survival, creative, adventure or spectator".into(),
+            ]);
         };
-        let target = args.get(1).map_or(source.name(), String::as_str);
-        let player = self.online_player(target)?;
+        let targets = match args.get(1) {
+            Some(target) => self.select_players(source, target).await?,
+            None => vec![self.source_player(source)?],
+        };
+        let mut lines = Vec::new();
+        for player in targets {
+            lines.extend(self.set_game_mode(source, &player, mode).await?);
+        }
+        Ok(lines)
+    }
+
+    async fn set_game_mode(
+        &self,
+        source: CommandSource<'_>,
+        player: &crate::players::PlayerSnapshot,
+        mode: GameMode,
+    ) -> Result<Vec<String>> {
+        if self.players.game_mode_of(player.uuid) != Some(mode) {
+            let event = serde_json::json!({"gamemode": mode.name()});
+            if self
+                .paper_decides(player.uuid, player.id, "player_gamemode", event)
+                .await
+                .cancelled
+            {
+                return Ok(Vec::new());
+            }
+        }
         mixed::edit_item(
             self,
             player.uuid,
@@ -397,10 +857,7 @@ impl State {
             mixed::ItemAction::SetGameMode(mode),
         )
         .await?;
-        let key = match mode {
-            GameMode::Creative => "gameMode.creative",
-            GameMode::Survival => "gameMode.survival",
-        };
+        let key = mode.key();
         if matches!(source, CommandSource::Player {uuid,..} if uuid == player.uuid) {
             self.notify_operators(source, "commands.gamemode.success.self", &[], Some(key))?;
         } else {
@@ -416,82 +873,11 @@ impl State {
         if matches!(source, CommandSource::Player { .. }) {
             return Ok(vec![]);
         }
-        Ok(vec![format!("Set {} to {label}", player.name)])
+        let mode = mode.title();
+        Ok(vec![format!("Set {}'s game mode to {mode}", player.name)])
     }
 
-    async fn give_command(&self, command: &Builtin, args: &[String]) -> Result<Vec<String>> {
-        if !(2..=3).contains(&args.len()) {
-            return usage(command);
-        }
-        let count = args.get(2).map_or(Ok(1), |count| count.parse::<u32>())?;
-        let player = self.online_player(&args[0])?;
-        self.inventories
-            .as_ref()
-            .ok_or("Inventory service unavailable")?
-            .give(player.uuid, player.id, &args[1], count)
-            .await?;
-        Ok(vec![format!("Gave {count} {} to {}", args[1], player.name)])
-    }
-
-    async fn summon_command(
-        &self,
-        source: CommandSource<'_>,
-        command: &Builtin,
-        args: &[String],
-    ) -> Result<Vec<String>> {
-        if args.len() != 1 && args.len() != 4 {
-            return usage(command);
-        }
-        let name = args[0].strip_prefix("minecraft:").unwrap_or(&args[0]);
-        let kind = zerqon_entities::MobKind::from_name(name);
-        if kind.is_none() && name != "tnt" {
-            let names = zerqon_entities::MobKind::ALL
-                .map(|kind| kind.identifier().trim_start_matches("minecraft:"));
-            return Ok(vec![format!(
-                "Supported entities: {}, tnt",
-                names.join(", ")
-            )]);
-        }
-        let position = if args.len() == 4 {
-            [
-                args[1].parse::<f64>()?,
-                args[2].parse::<f64>()?,
-                args[3].parse::<f64>()?,
-            ]
-        } else if matches!(source, CommandSource::Console) {
-            let spawn = self.world.as_ref().ok_or("World unavailable")?.spawn();
-            [
-                f64::from(spawn.position[0]) + 0.5,
-                f64::from(spawn.position[1]),
-                f64::from(spawn.position[2]) + 0.5,
-            ]
-        } else {
-            self.source_player(source)?.position.xyz
-        };
-        let Some(kind) = kind else {
-            let dimension = match source {
-                CommandSource::Console => Dimension::Overworld,
-                CommandSource::Player { uuid, .. } => self.dimension_of(uuid),
-            };
-            let tnt = self.tnt_in(dimension).ok_or("TNT simulation unavailable")?;
-            let id = tnt.summon(position, 80).await?;
-            return Ok(vec![format!("Summoned minecraft:tnt (entity {id})")]);
-        };
-        let dimension = match source {
-            CommandSource::Console => Dimension::Overworld,
-            CommandSource::Player { uuid, .. } => self.dimension_of(uuid),
-        };
-        let mobs = self
-            .mobs_in(dimension)
-            .ok_or("mob simulation unavailable")?;
-        let id = mobs.summon(kind, position).await?;
-        Ok(vec![format!(
-            "Summoned {} (entity {id})",
-            kind.identifier()
-        )])
-    }
-
-    fn block_state(&self, text: &str) -> Result<u32> {
+    pub(in crate::runtime) fn block_state(&self, text: &str) -> Result<u32> {
         if let Ok(state) = text.parse::<u32>() {
             return Ok(state);
         }
@@ -522,61 +908,6 @@ impl State {
             .0)
     }
 
-    fn source_world(&self, source: CommandSource<'_>) -> Result<&Arc<World>> {
-        let dimension = match source {
-            CommandSource::Console => Dimension::Overworld,
-            CommandSource::Player { uuid, .. } => self.dimension_of(uuid),
-        };
-        Ok(self.world_in(dimension).ok_or("world unavailable")?)
-    }
-
-    async fn fill_command(
-        &self,
-        source: CommandSource<'_>,
-        command: &Builtin,
-        args: &[String],
-    ) -> Result<Vec<String>> {
-        let [x1, y1, z1, x2, y2, z2, block] = args else {
-            return usage(command);
-        };
-        let from = [x1.parse::<i32>()?, y1.parse::<i32>()?, z1.parse::<i32>()?];
-        let to = [x2.parse::<i32>()?, y2.parse::<i32>()?, z2.parse::<i32>()?];
-        let min = [0, 1, 2].map(|axis| from[axis].min(to[axis]));
-        let max = [0, 1, 2].map(|axis| from[axis].max(to[axis]));
-        let volume = fill_volume(min, max);
-        if volume > 32_768 {
-            return Ok(vec![format!(
-                "Too many blocks in the specified area (maximum 32768, specified {volume})"
-            )]);
-        }
-        let state = self.block_state(block)?;
-        let mut edits = Vec::with_capacity(volume as usize);
-        for x in min[0]..=max[0] {
-            for y in min[1]..=max[1] {
-                for z in min[2]..=max[2] {
-                    edits.push(([x, y, z], state));
-                }
-            }
-        }
-        let changed = self.source_world(source)?.edit_blocks(edits).await?;
-        Ok(vec![format!("Successfully filled {changed} block(s)")])
-    }
-
-    async fn setblock_command(
-        &self,
-        source: CommandSource<'_>,
-        command: &Builtin,
-        args: &[String],
-    ) -> Result<Vec<String>> {
-        let [x, y, z, block] = args else {
-            return usage(command);
-        };
-        let (x, y, z) = (x.parse::<i32>()?, y.parse::<i32>()?, z.parse::<i32>()?);
-        let block = self.block_state(block)?;
-        self.source_world(source)?.set_block(x, y, z, block).await?;
-        Ok(vec![format!("Block set at {x} {y} {z}")])
-    }
-
     async fn plugin_command(
         &self,
         source: CommandSource<'_>,
@@ -592,19 +923,16 @@ impl State {
             .get(&name)
             .cloned();
         let Some((plugin, permission)) = registered else {
-            if name == "?" {
-                return Ok(self.help_command(source, level, &args));
-            }
-            // These are stdin fallbacks, never reserved command names or player aliases.
-            if matches!(source, CommandSource::Console) && args.is_empty() {
-                match name.as_str() {
-                    "ver" => return Ok(vec![crate::server::console_version()]),
-                    "pl" => return self.plugins_report().await,
-                    "mspt" => return Ok(vec![self.tick_report()]),
-                    _ => {}
-                }
-            }
-            return Ok(vec!["Unknown command; use /help".into()]);
+            return match name.as_str() {
+                "?" => Ok(self.help_command(source, level, &args)),
+                "ver" | "about" => self.version_command(&args).await,
+                "pl" => self.plugins_report().await,
+                "mspt" => Ok(self.stats.lock().map_or_else(
+                    |_| vec!["Tick metrics unavailable".into()],
+                    |stats| stats.history.mspt_lines(Instant::now()),
+                )),
+                _ => Ok(vec![UNKNOWN.into()]),
+            };
         };
         let mut event = Event::Command {
             sender: source.name().into(),
@@ -634,10 +962,10 @@ impl State {
             let mut replies = Vec::new();
             for result in results {
                 if let Some(error) = result.error.clone() {
-                    self.apply_java(result);
+                    self.apply_java(result).await;
                     return Err(error.into());
                 }
-                replies.extend(self.apply_java(result));
+                replies.extend(self.apply_java(result).await.replies);
             }
             return Ok(replies);
         }
@@ -687,7 +1015,7 @@ impl State {
                 }
                 Ok(output) => output,
             };
-            replies.extend(self.apply_rust_output(&result.name, &output));
+            replies.extend(self.apply_rust_output(&result.name, &output).await.replies);
         }
         Ok(replies)
     }
@@ -709,7 +1037,7 @@ fn fill_volume_is_exact_before_applying_the_limit() {
 }
 
 #[tokio::test]
-async fn console_aliases_defer_to_plugins_and_do_not_affect_players() {
+async fn spigot_aliases_defer_to_plugins() {
     let directory = tempfile::tempdir().unwrap();
     crate::config::initialize(directory.path()).unwrap();
     let (shutdown, _) = tokio::sync::watch::channel(false);
@@ -730,13 +1058,12 @@ async fn console_aliases_defer_to_plugins_and_do_not_affect_players() {
     };
     assert!(console_help().contains("/tp <player> <x> <y> <z>"));
     assert!(console_help().contains("/teleport <player> <x> <y> <z>"));
-    assert!(!help(4, false).contains("Console aliases"));
+    assert!(!help(4, false).contains("Aliases"));
     let console = CommandSource::Console;
     for (name, expected) in [
         ("?", console_help()),
         ("ver", crate::server::console_version()),
         ("pl", state.plugins_report().await.unwrap().remove(0)),
-        ("mspt", state.tick_report()),
     ] {
         assert!(!is_builtin(name));
         assert!(!client_names(4).any(|s| s == name));
@@ -749,7 +1076,7 @@ async fn console_aliases_defer_to_plugins_and_do_not_affect_players() {
         } else {
             assert_eq!(
                 state.command(player, name).await.unwrap(),
-                ["Unknown command; use /help"]
+                state.command(console, name).await.unwrap()
             );
         }
         // A registered Java owner must still take the plugin path when its host is unavailable.

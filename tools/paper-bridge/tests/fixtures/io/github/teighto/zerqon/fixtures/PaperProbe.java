@@ -10,6 +10,8 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public final class PaperProbe extends JavaPlugin implements Listener {
@@ -50,6 +52,13 @@ public final class PaperProbe extends JavaPlugin implements Listener {
     public void cancel(ProbeEvent event) { order += "low"; event.setCancelled(true); }
     @EventHandler(priority = EventPriority.MONITOR)
     public void monitor(ProbeEvent event) { checkContext(); order += "monitor"; }
+
+    @EventHandler public void protect(BlockBreakEvent event) {
+        if (event.getBlock().getX() == 0) event.setCancelled(true);
+    }
+    @SuppressWarnings("deprecation") @EventHandler public void loud(AsyncPlayerChatEvent event) {
+        if (event.getMessage().startsWith("loud ")) event.setMessage(event.getMessage().toUpperCase(java.util.Locale.ROOT));
+    }
 
     public static final class ProbeEvent extends Event implements Cancellable {
         private static final HandlerList HANDLERS = new HandlerList();

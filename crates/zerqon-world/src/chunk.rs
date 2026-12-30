@@ -73,6 +73,11 @@ impl Chunk {
         let key = entity_key(x, y, z)?;
         self.block_entities.get(&key).map(AsRef::as_ref)
     }
+    /// The stored record itself. Every write replaces it, so a kept copy
+    /// tells whether the record has changed.
+    pub fn shared_block_entity(&self, x: u8, y: i32, z: u8) -> Option<&Arc<[u8]>> {
+        self.block_entities.get(&entity_key(x, y, z)?)
+    }
     pub fn set_block_entity(
         &mut self,
         x: u8,

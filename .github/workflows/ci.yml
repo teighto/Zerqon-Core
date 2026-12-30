@@ -67,6 +67,8 @@ jobs:
           subprocess.run(["cargo", "build", "-p", "zerqon-hello-plugin", "--target", "wasm32-unknown-unknown", "--release", "--locked", "--features", "native-read"], check=True)
           shutil.copy2(source, fixtures / "hello-native-read.wasm")
           shutil.copy2(fixtures / "hello-abi1.wasm", source)
+          subprocess.run(["cargo", "build", "-p", "zerqon-guard-plugin", "--target", "wasm32-unknown-unknown", "--release", "--locked"], check=True)
+          shutil.copy2(source.with_name("zerqon_guard_plugin.wasm"), fixtures / "guard.wasm")
       - name: Java plugin API and host
         run: python scripts/build-java-plugins.py
       - name: Python tests
@@ -93,7 +95,11 @@ jobs:
           subprocess.run([sys.executable, "tools/crafting-menu-oracle/test_oracle.py", "--report", str(Path(evidence[0]) / "report.json")],
                          check=True, timeout=180)
       - name: Verify embedded block metadata
-        run: python tools/block-data/generate.py --check
+        run: |
+          python tools/block-data/generate.py --check
+          python tools/block-data/generate-support.py --check
+          python tools/block-data/generate-loot.py --check
+          python tools/block-data/generate-advancements.py --check
       - name: Prepare official inventory codec fixtures
         run: python scripts/test-inventory-codec.py --export .cache/inventory-oracle/official.json --export-default-items
       - name: Inventory oracle self-checks

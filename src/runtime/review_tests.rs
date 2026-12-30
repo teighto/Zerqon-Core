@@ -4,6 +4,7 @@ use crate::{
     players::{Identity, PacketBatch, PlayerHandle},
 };
 use tokio::sync::mpsc;
+use zerqon_plugin_api::Action;
 use zerqon_plugin_api::SenderKind;
 
 #[tokio::test]
@@ -54,14 +55,14 @@ async fn java_quit_context_failure_still_delivers_the_rust_quit_event() {
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
-            paper_1_21_11_preview: false,
+            paper_directory: None,
+            game_data: None,
         },
         state.queries.clone(),
     )
     .await
     .unwrap();
-    Arc::get_mut(&mut state).unwrap().java =
-        crate::runtime::java_host::JavaHost::new(Some(java), None);
+    Arc::get_mut(&mut state).unwrap().java = crate::runtime::java_host::JavaHost::running(java);
     state
         .player_event(Uuid::from_u128(42), player.id(), "Builder", true)
         .await
@@ -141,7 +142,7 @@ async fn rust_actions(state: &State, plugin: &str, event: &Event) -> Vec<Action>
         .collect()
 }
 
-async fn state() -> (tempfile::TempDir, Arc<State>) {
+pub(super) async fn state() -> (tempfile::TempDir, Arc<State>) {
     state_in(tempfile::tempdir().unwrap()).await
 }
 
@@ -682,7 +683,9 @@ async fn abandoned_corrupt_chunk_still_records_the_storage_failure() {
     );
 }
 
-async fn actor(state: &Arc<State>) -> (PlayerHandle, InventoryHandle, mpsc::Receiver<PacketBatch>) {
+pub(super) async fn actor(
+    state: &Arc<State>,
+) -> (PlayerHandle, InventoryHandle, mpsc::Receiver<PacketBatch>) {
     let uuid = Uuid::from_u128(42);
     let (sender, receiver) = mpsc::channel(32);
     let (disconnect, _disconnected) = watch::channel(false);

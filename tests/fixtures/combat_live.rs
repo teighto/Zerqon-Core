@@ -11,24 +11,31 @@ fn read_double(data: &mut &[u8]) -> f64 {
     f64::from_be_bytes(take(data, 8).unwrap().try_into().unwrap())
 }
 
-async fn attributes(player: &mut Client, weapon: Option<&str>, creative: bool) {
+/// The base and the modifiers of each attribute that the server told about.
+type Known = BTreeMap<i32, (f64, BTreeMap<String, f64>)>;
+
+/// Reads until the client knows exactly what this weapon and mode give.
+async fn attributes(player: &mut Client, known: &mut Known, weapon: Option<&str>, creative: bool) {
     let registry = report("registries");
-    let keys = &registry["minecraft:attribute"]["entries"];
-    let mut expected = BTreeMap::new();
-    for (name, value) in [
-        ("minecraft:attack_speed", 4.0),
-        ("minecraft:attack_damage", 1.0),
-        (
-            "minecraft:block_interaction_range",
-            if creative { 5.0 } else { 4.5 },
-        ),
-        (
-            "minecraft:entity_interaction_range",
-            if creative { 5.0 } else { 3.0 },
-        ),
-    ] {
-        let id = keys[name]["protocol_id"].as_i64().unwrap() as i32;
-        expected.insert(id, (name, value, None));
+    let id = |name: &str| {
+        let entry = &registry["minecraft:attribute"]["entries"][name];
+        entry["protocol_id"].as_i64().unwrap() as i32
+    };
+    let speed = id("minecraft:attack_speed");
+    let block = id("minecraft:block_interaction_range");
+    let entity = id("minecraft:entity_interaction_range");
+    let mut wanted = BTreeMap::from([
+        (speed, (4.0, BTreeMap::new())),
+        (block, (4.5, BTreeMap::new())),
+        (entity, (3.0, BTreeMap::new())),
+    ]);
+    let mut add = |attribute, name: &str, amount| {
+        let (_, modifiers) = wanted.get_mut(&attribute).unwrap();
+        modifiers.insert(name.to_owned(), amount);
+    };
+    if creative {
+        add(block, "minecraft:creative_mode_block_range", 0.5);
+        add(entity, "minecraft:creative_mode_entity_range", 2.0);
     }
     if let Some(item) = weapon {
         let data = report(&format!("minecraft/components/item/{item}"));
@@ -37,47 +44,49 @@ async fn attributes(player: &mut Client, weapon: Option<&str>, creative: bool) {
             .unwrap();
         assert_eq!(modifiers.len(), 2);
         for modifier in modifiers {
-            let key = modifier["type"].as_str().unwrap();
-            let id = keys[key]["protocol_id"].as_i64().unwrap() as i32;
-            let entry = expected.get_mut(&id).unwrap();
             assert_eq!(modifier["slot"], "mainhand");
             assert_eq!(modifier["operation"], "add_value");
-            entry.2 = Some((
-                modifier["id"].as_str().unwrap().to_string(),
-                modifier["amount"].as_f64().unwrap(),
-            ));
+            // Only the server knows the damage.
+            if modifier["type"] == "minecraft:attack_speed" {
+                let amount = modifier["amount"].as_f64().unwrap();
+                add(speed, modifier["id"].as_str().unwrap(), amount);
+            }
         }
     }
-    let body = loop {
-        let (id, body) = player.read().await;
-        player.inspect(id, &body).await;
-        if id == 134 {
-            break body;
-        }
+    let same = |known: &Known| {
+        wanted.iter().all(|(id, (base, modifiers))| {
+            let usual = (*base, BTreeMap::new());
+            let (own, given) = known.get(id).unwrap_or(&usual);
+            own == base
+                && given.len() == modifiers.len()
+                && modifiers.iter().all(|(name, amount)| {
+                    let own = given.get(name);
+                    own.is_some_and(|own| (own - amount).abs() < 1e-6)
+                })
+        })
     };
-    let mut data = body.as_slice();
-    assert_eq!(get_varint(&mut data).unwrap(), player.entity);
-    let count = get_varint(&mut data).unwrap();
-    assert_eq!(count, 4);
-    for _ in 0..count {
-        let id = get_varint(&mut data).unwrap();
-        let (name, base, modifier) = expected.remove(&id).expect("unknown or repeated attribute");
-        assert_eq!(read_double(&mut data), base, "{name}");
-        assert_eq!(
-            get_varint(&mut data).unwrap(),
-            i32::from(modifier.is_some()),
-            "{weapon:?} {name}"
-        );
-        if let Some((key, amount)) = modifier {
-            assert_eq!(get_string(&mut data, 128).unwrap(), key);
-            assert!(
-                (read_double(&mut data) - amount).abs() < 1e-6,
-                "{weapon:?} {name}"
-            );
-            assert_eq!(take(&mut data, 1).unwrap(), [0], "expected add_value");
+    while !same(known) {
+        let (packet, body) = player.read().await;
+        player.inspect(packet, &body).await;
+        if packet != 134 {
+            continue;
         }
+        let mut data = body.as_slice();
+        assert_eq!(get_varint(&mut data).unwrap(), player.entity);
+        for _ in 0..get_varint(&mut data).unwrap() {
+            let attribute = get_varint(&mut data).unwrap();
+            assert_ne!(attribute, id("minecraft:attack_damage"));
+            let base = read_double(&mut data);
+            let mut modifiers = BTreeMap::new();
+            for _ in 0..get_varint(&mut data).unwrap() {
+                let name = get_string(&mut data, 128).unwrap().to_owned();
+                modifiers.insert(name, read_double(&mut data));
+                assert_eq!(take(&mut data, 1).unwrap(), [0], "expected add_value");
+            }
+            known.insert(attribute, (base, modifiers));
+        }
+        assert!(data.is_empty());
     }
-    assert!(data.is_empty() && expected.is_empty());
 }
 
 #[tokio::test]
@@ -87,9 +96,10 @@ async fn equipped_attack_attributes_match_item_reports_and_game_mode_reach() {
         let dir = tempfile::tempdir().unwrap();
         let mut server = Server::start_in_mode(dir.path(), "survival");
         let mut player = Client::join(&server.address, "Equipped").await;
+        let mut known = Known::new();
         player.ordered_snapshot().await;
         server.command("give Equipped diamond_sword");
-        attributes(&mut player, Some("diamond_sword"), false).await;
+        attributes(&mut player, &mut known, Some("diamond_sword"), false).await;
         server.command("give Equipped diamond_axe");
         player.sync().await;
         for (slot, held) in [
@@ -98,14 +108,14 @@ async fn equipped_attack_attributes_match_item_reports_and_game_mode_reach() {
             (0, Some("diamond_sword")),
         ] {
             player.send(54, &slot.to_be_bytes()).await;
-            attributes(&mut player, held, false).await;
+            attributes(&mut player, &mut known, held, false).await;
         }
         server.command("gamemode creative Equipped");
-        attributes(&mut player, Some("diamond_sword"), true).await;
+        attributes(&mut player, &mut known, Some("diamond_sword"), true).await;
         player.send(54, &2_i16.to_be_bytes()).await;
-        attributes(&mut player, None, true).await;
+        attributes(&mut player, &mut known, None, true).await;
         server.command("gamemode survival Equipped");
-        attributes(&mut player, None, false).await;
+        attributes(&mut player, &mut known, None, false).await;
         drop(player);
         server.stop().await;
     })
@@ -201,7 +211,10 @@ async fn pvp_and_mob_hits_use_box_reach_visibility_and_one_recharge_clock() {
             let mut victim = Client::join(&server.address, "Shield").await;
             if mode == "creative" {
                 server
-                    .confirmed("gamemode survival Shield", "Set Shield to survival")
+                    .confirmed(
+                        "gamemode survival Shield",
+                        "Set Shield's game mode to Survival Mode",
+                    )
                     .await;
             }
             move_to(&mut victim, f64::from(reach) + 0.54, 0.25).await;

@@ -14,6 +14,7 @@ pub enum Workstation {
     Smithing,
     Grindstone,
     Loom,
+    Beacon,
 }
 
 impl Workstation {
@@ -23,6 +24,7 @@ impl Workstation {
             "minecraft:smithing_table" => Some(Self::Smithing),
             "minecraft:grindstone" => Some(Self::Grindstone),
             "minecraft:loom" => Some(Self::Loom),
+            "minecraft:beacon" => Some(Self::Beacon),
             _ => None,
         }
     }
@@ -32,18 +34,19 @@ impl Workstation {
             Self::Smithing => "minecraft:smithing_table",
             Self::Grindstone => "minecraft:grindstone",
             Self::Loom => "minecraft:loom",
+            Self::Beacon => "minecraft:beacon",
         }
     }
     pub fn inputs(self) -> usize {
-        if matches!(self, Self::Grindstone | Self::Enchanting) {
-            2
-        } else {
-            3
+        match self {
+            Self::Beacon => 1,
+            Self::Grindstone | Self::Enchanting => 2,
+            Self::Smithing | Self::Loom => 3,
         }
     }
 
     pub fn has_result(self) -> bool {
-        self != Self::Enchanting
+        !matches!(self, Self::Enchanting | Self::Beacon)
     }
 
     pub(crate) fn top(self) -> usize {
@@ -259,6 +262,14 @@ impl WorkstationBook {
                 let lapis = c.item(item.item())?.key == "minecraft:lapis_lazuli";
                 (slot == 1) == lapis
             }
+            Workstation::Beacon => matches!(
+                c.item(item.item())?.key.as_str(),
+                "minecraft:netherite_ingot"
+                    | "minecraft:emerald"
+                    | "minecraft:diamond"
+                    | "minecraft:gold_ingot"
+                    | "minecraft:iron_ingot"
+            ),
             Workstation::Smithing => self.ingredients[slot].contains(&item.item()),
             Workstation::Grindstone => {
                 let book = c.item(item.item())?.key == "minecraft:enchanted_book";
@@ -299,6 +310,18 @@ impl WorkstationBook {
         };
         Ok(self.patterns.get(&tag).map_or(&[], Vec::as_slice))
     }
+    /// The recipe for what lies in a smithing table.
+    pub(crate) fn smithing_recipe(&self, slots: &[Slot]) -> Option<&str> {
+        let [Some(template), Some(base), Some(addition)] = slots else {
+            return None;
+        };
+        let fits = |row: &&Recipe| {
+            let mut pairs = row.inputs.iter().zip([template, base, addition]);
+            pairs.all(|(ids, item)| ids.contains(&item.item()))
+        };
+        self.smithing.iter().find(fits).map(|row| row.name.as_str())
+    }
+
     pub fn loom_options(&self, c: &ItemCatalog, slots: &[Slot]) -> Result<usize, ItemError> {
         let [Some(banner), Some(_), template] = slots else {
             return Ok(0);
@@ -336,7 +359,7 @@ impl WorkstationBook {
             }
         }
         let output = match kind {
-            Workstation::Enchanting => return Ok(None),
+            Workstation::Enchanting | Workstation::Beacon => return Ok(None),
             Workstation::Grindstone => return grind(c, slots),
             Workstation::Smithing => {
                 let [Some(template), Some(base), Some(addition)] = slots else {
@@ -406,29 +429,12 @@ impl WorkstationBook {
     }
 }
 
-fn dye(name: &str, suffix: &str) -> Option<u8> {
+pub(crate) fn dye(name: &str, suffix: &str) -> Option<u8> {
     let color = name.strip_prefix("minecraft:")?.strip_suffix(suffix)?;
-    [
-        "white",
-        "orange",
-        "magenta",
-        "light_blue",
-        "yellow",
-        "lime",
-        "pink",
-        "gray",
-        "light_gray",
-        "cyan",
-        "purple",
-        "blue",
-        "brown",
-        "green",
-        "red",
-        "black",
-    ]
-    .iter()
-    .position(|key| *key == color)
-    .map(|index| index as u8)
+    crate::DYE_NAMES
+        .iter()
+        .position(|key| *key == color)
+        .map(|index| index as u8)
 }
 
 fn grind(c: &ItemCatalog, slots: &[Slot]) -> Result<Option<(ItemStack, u32)>, ItemError> {
@@ -491,15 +497,32 @@ fn grind(c: &ItemCatalog, slots: &[Slot]) -> Result<Option<(ItemStack, u32)>, It
             );
         }
     }
-    let cost = (1u32 << curses.len()) - 1;
-    set(c, &mut patch, ComponentValue::RepairCost(cost))?;
-    let item = if book && curses.is_empty() {
-        if let Some(id) = c.component_id("minecraft:stored_enchantments") {
+    // Every item has an empty list and a zero cost by default. The original
+    // game stores no component for them.
+    let mut reset = |key: &str| {
+        if let Some(id) = c.component_id(key) {
             patch.added.remove(&id);
             patch.removed.remove(&id);
         }
-        c.item_id("minecraft:book")
-            .ok_or(ItemError::Invalid("missing book"))?
+    };
+    if curses.is_empty() {
+        reset("minecraft:repair_cost");
+        reset(if book {
+            "minecraft:stored_enchantments"
+        } else {
+            "minecraft:enchantments"
+        });
+    } else {
+        let cost = (1u32 << curses.len()) - 1;
+        set(c, &mut patch, ComponentValue::RepairCost(cost))?;
+    }
+    let item = if curses.is_empty() {
+        if book {
+            c.item_id("minecraft:book")
+                .ok_or(ItemError::Invalid("missing book"))?
+        } else {
+            first.item()
+        }
     } else {
         set(
             c,

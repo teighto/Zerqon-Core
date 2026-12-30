@@ -109,14 +109,14 @@ async def console_probe(args, native):
             declared = set(re.findall(r'builtin\(\s*"([a-z0-9_-]+)"', table))
             check(roots == declared, f'Binary and source command lists differ: {sorted(roots ^ declared)}')
             summoned = []
-            for index, key in enumerate([*native['mobs'], 'minecraft:tnt']):
-                await expect(f'Summoned {key} (entity ', f'summon {key} {index + 2}.5 64 1.5')
+            for index, key in enumerate([*native['mobs'], 'minecraft:tnt', 'minecraft:lightning_bolt']):
+                await expect('Summoned new ', f'summon {key} {index + 2}.5 64 1.5')
                 summoned.append(key)
             await expect('Killed ', 'kill @e')
             hint = await expect('Supported entities: ', 'summon missing_type')
             advertised = {'minecraft:' + key.strip() for key in hint.split(',')}
             check(advertised == set(summoned), f'Wrong summon hint: {sorted(advertised ^ set(summoned))}')
-            await expect('Players (0):', 'list')
+            await expect('There are 0 of a max of', 'list')
             await expect('Saved the game', 'save-all')
     return roots, summoned, digest
 

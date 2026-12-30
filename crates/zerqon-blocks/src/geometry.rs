@@ -45,6 +45,11 @@ impl Direction {
         Self::ALL.get(usize::from(id)).copied()
     }
 
+    /// The number that packets use.
+    pub fn id(self) -> u8 {
+        self as u8
+    }
+
     pub fn horizontal(self) -> bool {
         !matches!(self, Self::Up | Self::Down)
     }
@@ -70,6 +75,16 @@ impl Direction {
         }
     }
 
+    /// The yaw of a player who looks this way.
+    pub fn yaw(self) -> f32 {
+        match self {
+            Self::West => 90.0,
+            Self::North => 180.0,
+            Self::East => 270.0,
+            _ => 0.0,
+        }
+    }
+
     pub fn axis(self) -> &'static str {
         match self {
             Self::Down | Self::Up => "y",
@@ -89,13 +104,13 @@ impl Direction {
         }
     }
 
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|direction| direction.name() == value)
     }
 
-    fn offset(self) -> [i32; 3] {
+    pub fn offset(self) -> [i32; 3] {
         match self {
             Self::Down => [0, -1, 0],
             Self::Up => [0, 1, 0],

@@ -52,6 +52,22 @@ pub(super) fn mode_changed(mode: &str) -> Bytes {
 }
 
 impl State {
+    pub(crate) fn tell_operators(&self, message: &str) -> Result<()> {
+        let recipients: Vec<_> = self
+            .operators
+            .lock()
+            .map_err(|_| "operator lock poisoned")?
+            .entries()
+            .filter(|op| op.level > 0)
+            .map(|op| op.uuid)
+            .collect();
+        for uuid in recipients {
+            self.players
+                .send_to(uuid, crate::packets::system_chat(message).into())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn notify_operators(
         &self,
         source: CommandSource<'_>,
@@ -59,6 +75,7 @@ impl State {
         names: &[&str],
         mode: Option<&str>,
     ) -> Result<()> {
+        let feedback = self.players.rules.enabled(super::rules::Rule::Feedback);
         let (sender, exclude) = match source {
             CommandSource::Console => ("Server", None),
             CommandSource::Player {
@@ -66,15 +83,22 @@ impl State {
                 session_id,
                 name,
             } => {
-                self.players.dispatch_batches(vec![(
-                    uuid,
-                    session_id,
-                    vec![translated(key, names, mode, None)],
-                )])?;
-                if self.players.rules.enabled(super::rules::Rule::CommandLog){tracing::info!(player=%name,command_result=key, ?names, ?mode, "Operator command");}
+                if feedback {
+                    self.players.dispatch_batches(vec![(
+                        uuid,
+                        session_id,
+                        vec![translated(key, names, mode, None)],
+                    )])?;
+                }
+                if self.players.rules.enabled(super::rules::Rule::CommandLog) {
+                    tracing::info!(player=%name,command_result=key, ?names, ?mode, "Operator command");
+                }
                 (name, Some(uuid))
             }
         };
+        if !feedback {
+            return Ok(());
+        }
         let recipients: Vec<_> = self
             .operators
             .lock()

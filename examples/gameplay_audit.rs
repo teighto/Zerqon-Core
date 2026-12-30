@@ -86,6 +86,7 @@ fn placements(blocks: &Catalog) -> Result<BTreeMap<&str, String>> {
         eye: [0.5, 65.62, 3.5],
         block_range: 4.5,
         creative: false,
+        operator: true,
         bounds: Bounds::default(),
         blockers: &[],
     };
@@ -98,7 +99,7 @@ fn placements(blocks: &Catalog) -> Result<BTreeMap<&str, String>> {
             clicked: base,
             face: Direction::Up,
             local_hit: [0.5, 1.0, 0.5],
-            facing: Direction::North,
+            look: [Direction::North.yaw(), 0.0],
             item: id,
             secondary_use: false,
             properties: &BTreeMap::new(),

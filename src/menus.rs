@@ -1,11 +1,14 @@
 use crate::{
     Result,
-    game_data::GameData,
+    game_data::{GameData, STORAGE_KINDS},
     player_store::{StoredStack, decode_stack, encode_stack, serialize_payload},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zerqon_inventory::{ItemCatalog, MenuLayout, MenuViewState, Slot};
+
+/// The place of a station that has no block. It lies far below every world.
+pub const NOWHERE: [i32; 3] = [0, -1_000_000, 0];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuKind {
@@ -30,6 +33,10 @@ pub enum MenuKind {
         positions: Vec<[i32; 3]>,
         block: String,
     },
+    /// Shows the player's own slots, which are the same in every ender chest.
+    EnderChest {
+        position: [i32; 3],
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -41,19 +48,33 @@ pub struct OpenMenu {
     pub cooking: Option<zerqon_inventory::CookingProgress>,
     pub menu_type: i32,
     pub title: String,
+    /// The name of the block, if it has one of its own.
+    pub name: Option<serde_json::Value>,
     // Transient only. The first two persisted player-owned table slots hold
     // the inputs. A preview is never part of a save or a block entity.
     pub rename: Option<String>,
     pub offer: Option<zerqon_inventory::AnvilOffer>,
     pub offer_host: Option<u64>,
+    /// The bits of closed slots, and whether the block gets a signal. Only
+    /// crafters have these.
+    pub closed: u16,
+    pub powered: bool,
+    /// The effects that a beacon gives.
+    pub powers: [Option<u8>; 2],
 }
 impl OpenMenu {
+    /// The blocks that must stay near the player. A station that a plugin opened
+    /// has none.
     pub fn positions(&self) -> Vec<[i32; 3]> {
         match &self.kind {
             MenuKind::Crafting { position }
+            | MenuKind::EnderChest { position }
             | MenuKind::Workstation { position, .. }
             | MenuKind::Anvil { position, .. }
-            | MenuKind::Stonecutter { position, .. } => vec![*position],
+            | MenuKind::Stonecutter { position, .. } => (*position != NOWHERE)
+                .then_some(*position)
+                .into_iter()
+                .collect(),
             MenuKind::Storage { positions, .. } => positions.clone(),
         }
     }
@@ -67,6 +88,10 @@ impl OpenMenu {
         } else if matches!(&self.kind,MenuKind::Storage{block,..} if block=="minecraft:brewing_stand")
         {
             MenuLayout::Brewing
+        } else if matches!(&self.kind, MenuKind::Storage { block, .. } if block == SHULKER_BOX) {
+            MenuLayout::ShulkerBox
+        } else if matches!(&self.kind, MenuKind::Storage { block, .. } if block == CRAFTER) {
+            MenuLayout::Crafter(self.closed)
         } else if self.cooking_kind().is_some() {
             MenuLayout::Cooking
         } else if matches!(self.kind, MenuKind::Crafting { .. }) {
@@ -84,38 +109,56 @@ impl OpenMenu {
     pub fn new(id: i32, kind: MenuKind, contents: Vec<Slot>, data: &GameData) -> Result<Self> {
         let (key, title) = match &kind {
             MenuKind::Workstation { kind, .. } => match kind {
-                zerqon_inventory::Workstation::Enchanting => ("minecraft:enchantment", "Enchant"),
-                zerqon_inventory::Workstation::Smithing => ("minecraft:smithing", "Upgrade Gear"),
-                zerqon_inventory::Workstation::Grindstone => {
-                    ("minecraft:grindstone", "Repair & Disenchant")
+                zerqon_inventory::Workstation::Enchanting => {
+                    ("minecraft:enchantment", "container.enchant")
                 }
-                zerqon_inventory::Workstation::Loom => ("minecraft:loom", "Loom"),
+                zerqon_inventory::Workstation::Smithing => {
+                    ("minecraft:smithing", "container.upgrade")
+                }
+                zerqon_inventory::Workstation::Grindstone => {
+                    ("minecraft:grindstone", "container.grindstone_title")
+                }
+                zerqon_inventory::Workstation::Loom => ("minecraft:loom", "container.loom"),
+                zerqon_inventory::Workstation::Beacon => ("minecraft:beacon", "container.beacon"),
             },
-            MenuKind::Stonecutter { .. } => ("minecraft:stonecutter", "Stonecutter"),
-            MenuKind::Anvil { .. } => ("minecraft:anvil", "Repair & Name"),
-            MenuKind::Crafting { .. } => ("minecraft:crafting", "Crafting"),
+            MenuKind::Stonecutter { .. } => ("minecraft:stonecutter", "container.stonecutter"),
+            MenuKind::Anvil { .. } => ("minecraft:anvil", "container.repair"),
+            MenuKind::Crafting { .. } => ("minecraft:crafting", "container.crafting"),
+            MenuKind::EnderChest { .. } => ("minecraft:generic_9x3", "container.enderchest"),
             MenuKind::Storage { positions, block } => {
                 if block == "minecraft:brewing_stand" {
-                    ("minecraft:brewing_stand", "Brewing Stand")
+                    ("minecraft:brewing_stand", "container.brewing")
                 } else if block == "minecraft:hopper" {
-                    ("minecraft:hopper", "Item Hopper")
+                    ("minecraft:hopper", "container.hopper")
+                } else if block == "minecraft:dispenser" {
+                    ("minecraft:generic_3x3", "container.dispenser")
+                } else if block == "minecraft:dropper" {
+                    ("minecraft:generic_3x3", "container.dropper")
                 } else if let Some(kind) = zerqon_inventory::CookingKind::from_block(block) {
                     match kind {
-                        zerqon_inventory::CookingKind::Furnace => ("minecraft:furnace", "Furnace"),
-                        zerqon_inventory::CookingKind::BlastFurnace => {
-                            ("minecraft:blast_furnace", "Blast Furnace")
+                        zerqon_inventory::CookingKind::Furnace => {
+                            ("minecraft:furnace", "container.furnace")
                         }
-                        zerqon_inventory::CookingKind::Smoker => ("minecraft:smoker", "Smoker"),
+                        zerqon_inventory::CookingKind::BlastFurnace => {
+                            ("minecraft:blast_furnace", "container.blast_furnace")
+                        }
+                        zerqon_inventory::CookingKind::Smoker => {
+                            ("minecraft:smoker", "container.smoker")
+                        }
                     }
+                } else if block == CRAFTER {
+                    ("minecraft:crafter_3x3", "container.crafter")
+                } else if block == SHULKER_BOX {
+                    (SHULKER_BOX, "container.shulkerBox")
                 } else if positions.len() == 2 {
-                    ("minecraft:generic_9x6", "Large Chest")
+                    ("minecraft:generic_9x6", "container.chestDouble")
                 } else {
                     (
                         "minecraft:generic_9x3",
                         if block == "minecraft:barrel" {
-                            "Barrel"
+                            "container.barrel"
                         } else {
-                            "Chest"
+                            "container.chest"
                         },
                     )
                 }
@@ -131,9 +174,13 @@ impl OpenMenu {
                 .menu_type(key)
                 .ok_or("Menu registry entry unavailable")?,
             title: title.into(),
+            name: None,
             rename: None,
             offer: None,
             offer_host: None,
+            closed: 0,
+            powered: false,
+            powers: [None; 2],
         })
     }
 }
@@ -145,18 +192,98 @@ pub fn anvil_block(key: &str) -> bool {
     )
 }
 
+pub const ENDER_CHEST: &str = "minecraft:ender_chest";
+pub const ENDER_SLOTS: usize = 27;
+
+pub const SHULKER_BOX: &str = STORAGE_KINDS[10];
+pub const CRAFTER: &str = STORAGE_KINDS[11];
+
+/// The kind of a block with slots. Blocks of one kind keep their items when one
+/// turns into another, as a chest of copper does with age.
+pub fn storage_kind(key: &str) -> Option<&'static str> {
+    if key.ends_with("copper_chest") {
+        Some("minecraft:chest")
+    } else if key.ends_with("shulker_box") {
+        Some(SHULKER_BOX)
+    } else {
+        STORAGE_KINDS.into_iter().find(|kind| *kind == key)
+    }
+}
+
 pub fn container_block(key: &str) -> bool {
-    matches!(
-        key,
-        "minecraft:chest"
-            | "minecraft:trapped_chest"
-            | "minecraft:barrel"
-            | "minecraft:furnace"
-            | "minecraft:blast_furnace"
-            | "minecraft:smoker"
-            | "minecraft:brewing_stand"
-            | "minecraft:hopper"
-    )
+    storage_kind(key).is_some()
+}
+
+/// Older versions of the server placed these blocks without a record.
+pub fn late_container(key: &str) -> bool {
+    key.ends_with("copper_chest") || key.ends_with("shulker_box") || key == CRAFTER
+}
+
+const MAX_RECORD: usize = 65_536;
+/// Boxes in a chest take much text, which packs well.
+const MAX_UNPACKED: usize = 1024 * 1024;
+const PACKED: &[u8] = b"ZC1\0";
+const PACK_FROM: usize = 4096;
+
+fn pack(record: Vec<u8>) -> Result<Vec<u8>> {
+    use std::io::Write;
+    if record.len() < PACK_FROM {
+        return Ok(record);
+    }
+    let level = flate2::Compression::fast();
+    let mut packer = flate2::write::DeflateEncoder::new(PACKED.to_vec(), level);
+    packer.write_all(&record)?;
+    let packed = packer.finish()?;
+    if packed.len() > MAX_RECORD {
+        return Err("The items in this container hold too much data".into());
+    }
+    Ok(packed)
+}
+
+fn unpack(record: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    use std::io::Read;
+    if record.len() > MAX_RECORD {
+        return Err("Container record exceeds limit".into());
+    }
+    let Some(packed) = record.strip_prefix(PACKED) else {
+        return Ok(record.into());
+    };
+    let mut plain = Vec::new();
+    flate2::read::DeflateDecoder::new(packed)
+        .take(MAX_UNPACKED as u64 + 1)
+        .read_to_end(&mut plain)?;
+    if plain.len() > MAX_UNPACKED {
+        return Err("Container record exceeds limit".into());
+    }
+    Ok(plain.into())
+}
+
+/// What a block with slots remembers besides its items.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Kept {
+    /// The name that it got from its item: text, or a text component.
+    #[serde(default)]
+    pub name: Option<serde_json::Value>,
+    /// The bits of the slots of a crafter that somebody closed.
+    #[serde(default)]
+    pub closed: u16,
+}
+
+impl Kept {
+    pub fn of(record: &[u8]) -> Self {
+        unpack(record)
+            .ok()
+            .and_then(|record| serde_json::from_slice(&record).ok())
+            .unwrap_or_default()
+    }
+}
+
+pub fn fresh_progress(kind: &str) -> Option<zerqon_inventory::CookingProgress> {
+    if kind == "minecraft:brewing_stand" {
+        Some(zerqon_inventory::BrewingBook::initial())
+    } else {
+        zerqon_inventory::CookingKind::from_block(kind).map(|_| Default::default())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -169,12 +296,20 @@ struct StoredContainer {
     slots: Vec<Option<StoredStack>>,
     #[serde(default)]
     cooking: Option<zerqon_inventory::CookingProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    closed: u16,
+}
+
+fn is_zero(bits: &u16) -> bool {
+    *bits == 0
 }
 
 pub fn empty_container(world: Uuid, position: [i32; 3], kind: &str) -> Result<Vec<u8>> {
-    if world.is_nil() || !container_block(kind) {
-        return Err("Invalid container identity".into());
-    }
+    let kind = storage_kind(kind)
+        .filter(|_| !world.is_nil())
+        .ok_or("Invalid container identity")?;
     Ok(serialize_payload(
         &StoredContainer {
             schema: 1,
@@ -184,19 +319,19 @@ pub fn empty_container(world: Uuid, position: [i32; 3], kind: &str) -> Result<Ve
             slots: std::iter::repeat_with(|| None)
                 .take(container_slots(kind))
                 .collect(),
-            cooking: if kind == "minecraft:brewing_stand" {
-                Some(zerqon_inventory::BrewingBook::initial())
-            } else {
-                zerqon_inventory::CookingKind::from_block(kind).map(|_| Default::default())
-            },
+            cooking: fresh_progress(kind),
+            name: None,
+            closed: 0,
         },
-        65536,
+        MAX_RECORD,
     )?)
 }
 
 pub fn container_slots(kind: &str) -> usize {
     if matches!(kind, "minecraft:brewing_stand" | "minecraft:hopper") {
         5
+    } else if matches!(kind, "minecraft:dispenser" | "minecraft:dropper" | CRAFTER) {
+        9
     } else if zerqon_inventory::CookingKind::from_block(kind).is_some() {
         3
     } else {
@@ -212,10 +347,11 @@ pub fn encode_container_state(
     kind: &str,
     slots: &[Slot],
     cooking: Option<&zerqon_inventory::CookingProgress>,
+    kept: Kept,
     catalog: &ItemCatalog,
 ) -> Result<Vec<u8>> {
+    let kind = storage_kind(kind).ok_or("Invalid container identity or size")?;
     if world.is_nil()
-        || !container_block(kind)
         || slots.len() != container_slots(kind)
         || (cooking.is_some() != timed_container(kind))
     {
@@ -231,7 +367,7 @@ pub fn encode_container_state(
         .iter()
         .map(|slot| encode_stack(slot, catalog))
         .collect::<std::result::Result<_, _>>()?;
-    Ok(serialize_payload(
+    pack(serialize_payload(
         &StoredContainer {
             schema: 1,
             world,
@@ -239,8 +375,10 @@ pub fn encode_container_state(
             kind: kind.into(),
             slots,
             cooking: cooking.cloned(),
+            name: kept.name,
+            closed: kept.closed,
         },
-        65536,
+        MAX_UNPACKED,
     )?)
 }
 pub fn decode_container_state(
@@ -250,14 +388,11 @@ pub fn decode_container_state(
     kind: &str,
     catalog: &ItemCatalog,
 ) -> Result<(Vec<Slot>, Option<zerqon_inventory::CookingProgress>)> {
-    if bytes.len() > 65536 {
-        return Err("Container record exceeds limit".into());
-    }
-    let stored: StoredContainer = serde_json::from_slice(bytes)?;
+    let stored: StoredContainer = serde_json::from_slice(&unpack(bytes)?)?;
     if stored.schema != 1
         || stored.world != world
         || stored.position != position
-        || stored.kind != kind
+        || storage_kind(kind) != Some(stored.kind.as_str())
         || stored.slots.len() != container_slots(kind)
         || stored.cooking.is_some() != timed_container(kind)
     {
@@ -283,7 +418,18 @@ pub fn open_packet(menu: &OpenMenu) -> Vec<u8> {
     let mut out = vec![60];
     zerqon_protocol::codec::put_varint(menu.id, &mut out);
     zerqon_protocol::codec::put_varint(menu.menu_type, &mut out);
-    crate::packets::text_component(&menu.title, &mut out);
+    if let Some(name) = &menu.name {
+        match name.as_str() {
+            Some(text) => crate::packets::text_component(text, &mut out),
+            None => zerqon_inventory::encode_text(name, &mut out).expect("checked with the item"),
+        }
+    } else if menu.title.starts_with("container.") {
+        // Clients show the name in their own language.
+        let title = serde_json::json!({"translate": menu.title});
+        zerqon_inventory::encode_text(&title, &mut out).expect("a short key always fits");
+    } else {
+        crate::packets::text_component(&menu.title, &mut out);
+    }
     out
 }
 pub fn close_packet(id: i32) -> Vec<u8> {
@@ -483,6 +629,7 @@ pub fn storage_positions(menu: Option<&OpenMenu>) -> Vec<([i32; 3], &str)> {
             .iter()
             .map(|position| (*position, block.as_str()))
             .collect(),
+        Some(MenuKind::EnderChest { position }) => vec![(*position, ENDER_CHEST)],
         _ => Vec::new(),
     }
 }
@@ -542,25 +689,37 @@ pub fn load_storage(
         std::sync::Arc<zerqon_world::Chunk>,
     >,
     world: Uuid,
+    imported: bool,
     catalog: &ItemCatalog,
 ) -> Result<Vec<Slot>> {
     let MenuKind::Storage { positions, block } = &menu.kind else {
         return Ok(Vec::new());
     };
     let mut slots = Vec::with_capacity(positions.len() * 27);
+    menu.name = None;
     for position in positions {
         let chunk = chunks
             .get(&chunk_key(*position))
             .ok_or("Container chunk is not loaded")?;
-        let payload = chunk
-            .block_entity(
-                position[0].rem_euclid(16) as u8,
-                position[1],
-                position[2].rem_euclid(16) as u8,
-            )
-            .ok_or(
-                "This container has no item record; imported container contents are not available",
-            )?;
+        let payload = chunk.block_entity(
+            position[0].rem_euclid(16) as u8,
+            position[1],
+            position[2].rem_euclid(16) as u8,
+        );
+        // Every other block gets its record together with its place.
+        let late = matches!(block.as_str(), "minecraft:chest" | SHULKER_BOX | CRAFTER);
+        if payload.is_none() && late && !imported {
+            slots.extend(std::iter::repeat_with(|| None).take(container_slots(block)));
+            continue;
+        }
+        let payload = payload.ok_or(
+            "This container has no item record; imported container contents are not available",
+        )?;
+        let kept = Kept::of(payload);
+        menu.closed = kept.closed;
+        if menu.name.is_none() {
+            menu.name = kept.name;
+        }
         let (contents, cooking) =
             decode_container_state(payload, world, *position, block, catalog)?;
         slots.extend(contents);
@@ -581,6 +740,7 @@ pub fn valid_blocks(
         MenuKind::Workstation { kind, .. } => kind.block(),
         MenuKind::Stonecutter { .. } => "minecraft:stonecutter",
         MenuKind::Crafting { .. } => "minecraft:crafting_table",
+        MenuKind::EnderChest { .. } => ENDER_CHEST,
         MenuKind::Storage { block, .. } | MenuKind::Anvil { block, .. } => block,
     };
     menu.positions().iter().all(|position| {
@@ -594,6 +754,6 @@ pub fn valid_blocks(
                 )
             })
             .and_then(|id| rules.state(zerqon_blocks::StateId(id)).ok())
-            .is_some_and(|state| state.key() == expected)
+            .is_some_and(|state| storage_kind(state.key()).unwrap_or(state.key()) == expected)
     })
 }

@@ -41,10 +41,13 @@ struct CookingMatch {
     duration: u32,
 }
 
+const CAMPFIRE: usize = 3;
+
 #[derive(Default)]
 pub struct CookingBook {
-    recipes: [CraftingRecipes; 3],
-    outputs: [BTreeMap<ItemId, CookingMatch>; 3],
+    // The last one is for campfires, which have no menu.
+    recipes: [CraftingRecipes; 4],
+    outputs: [BTreeMap<ItemId, CookingMatch>; 4],
     values: BTreeMap<String, (u32, f32)>,
     fuels: BTreeMap<ItemId, [CookingFuel; 2]>,
 }
@@ -55,13 +58,14 @@ impl CookingBook {
         tags: &BTreeMap<String, Value>,
         fuels: BTreeMap<ItemId, [CookingFuel; 2]>,
     ) -> Result<Self, CraftingError> {
-        let mut lists: [BTreeMap<String, Value>; 3] = std::array::from_fn(|_| BTreeMap::new());
+        let mut lists: [BTreeMap<String, Value>; 4] = std::array::from_fn(|_| BTreeMap::new());
         let mut values = BTreeMap::new();
         for (key, value) in recipes {
             let index = match value["type"].as_str() {
                 Some("minecraft:smelting") => 0,
                 Some("minecraft:blasting") => 1,
                 Some("minecraft:smoking") => 2,
+                Some("minecraft:campfire_cooking") => CAMPFIRE,
                 _ => continue,
             };
             let time = value
@@ -130,6 +134,11 @@ impl CookingBook {
             values,
             fuels,
         })
+    }
+    /// What a campfire makes of an item, and in how many ticks.
+    pub fn campfire(&self, stack: &ItemStack) -> Option<(&ItemStack, u32)> {
+        let found = self.outputs[CAMPFIRE].get(&stack.item())?;
+        Some((&found.output, found.duration))
     }
     pub fn recipes(&self, kind: CookingKind) -> &CraftingRecipes {
         &self.recipes[kind.index()]
@@ -326,6 +335,11 @@ impl CookingProgress {
         }
         Ok(drops)
     }
+    /// The recipes whose results nobody took yet.
+    pub fn unclaimed(&self) -> impl Iterator<Item = &String> {
+        self.used.keys()
+    }
+
     pub fn claim_experience(
         &mut self,
         book: &CookingBook,

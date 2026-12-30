@@ -23,6 +23,20 @@ fn effect(name: &str) -> Result<u8> {
         .ok_or("Unknown effect")? as u8)
 }
 
+/// `minecraft:fire_resistance` becomes `Fire Resistance`, as in the game.
+pub(super) fn title(id: &str) -> String {
+    id.rsplit(':')
+        .next()
+        .unwrap_or(id)
+        .split('_')
+        .map(|word| {
+            let (first, rest) = word.split_at(word.len().min(1));
+            first.to_ascii_uppercase() + rest
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn source_id(label: &str) -> Result<u8> {
     let labels = [
         "master", "music", "record", "weather", "block", "hostile", "neutral", "player", "ambient",
@@ -57,143 +71,33 @@ fn coordinate(args: &[String], origin: [f64; 3]) -> Result<[f64; 3]> {
     ])
 }
 
-/// Only plain text and presentation attributes are accepted. Never turn
-/// arbitrary input into binary NBT, click actions or a command to execute.
-fn component(raw: &str, out: &mut Vec<u8>) -> Result<()> {
-    if raw.starts_with('{') {
-        let json: serde_json::Value = serde_json::from_str(raw)?;
-        let map = json.as_object().ok_or("Expected a text component")?;
-        if !map.contains_key("text") {
-            return Err("A text component needs text".into());
-        }
-        out.push(10);
-        for (k, v) in map {
-            let tag = match k.as_str() {
-                "text" | "color" => 8,
-                "bold" | "italic" | "underlined" | "strikethrough" | "obfuscated" => 1,
-                _ => return Err("Unsupported text style".into()),
-            };
-            out.push(tag);
-            out.extend_from_slice(&(k.len() as u16).to_be_bytes());
-            out.extend_from_slice(k.as_bytes());
-            if tag == 1 {
-                out.push(v.as_bool().ok_or("Expected true or false")? as u8);
-            } else {
-                let s = v.as_str().ok_or("Expected a string")?;
-                if k == "color"
-                    && !matches!(
-                        s,
-                        "black"
-                            | "dark_blue"
-                            | "dark_green"
-                            | "dark_aqua"
-                            | "dark_red"
-                            | "dark_purple"
-                            | "gold"
-                            | "gray"
-                            | "dark_gray"
-                            | "blue"
-                            | "green"
-                            | "aqua"
-                            | "red"
-                            | "light_purple"
-                            | "yellow"
-                            | "white"
-                    )
-                    && !(s.len() == 7
-                        && s.starts_with('#')
-                        && s[1..].bytes().all(|c| c.is_ascii_hexdigit()))
-                {
-                    return Err("Unknown color".into());
-                }
-                let at = out.len();
-                packets::text_component(s, out);
-                out.remove(at);
-            }
-        }
-        out.push(0);
-    } else if raw.starts_with('"') {
-        packets::text_component(&serde_json::from_str::<String>(raw)?, out)
-    } else {
-        packets::text_component(raw, out)
-    }
-    Ok(())
+fn text_packet(name: &str, action: Option<&str>, text: &serde_json::Value) -> Result<Bytes> {
+    let id = match (name, action) {
+        ("tellraw", _) => return Ok(crate::rich_text::system_chat(text, false)?.into()),
+        (_, Some("title")) => 116,
+        (_, Some("subtitle")) => 114,
+        _ => 89,
+    };
+    Ok(crate::rich_text::packet(id, text)?.into())
 }
 
-fn text_packet(name: &str, args: &[String]) -> Result<Bytes> {
+/// The forms of `/title` that carry no text.
+fn title_packet(args: &[String]) -> Result<Bytes> {
     let mut packet = Vec::new();
-    if name == "tellraw" {
-        packet.push(124);
-        component(&args.join(" "), &mut packet)?;
-        packet.push(0);
-    } else {
-        let (action, values) = args.split_first().ok_or("Expected a title action")?;
-        match action.as_str() {
-            "clear" | "reset" if values.is_empty() => {
-                packet.extend_from_slice(&[14, u8::from(action == "reset")])
-            }
-            "times" if values.len() == 3 => {
-                packet.push(117);
-                for raw in values {
-                    let n = raw.parse::<u32>()?;
-                    packet.extend_from_slice(&i32::try_from(n)?.to_be_bytes());
-                }
-            }
-            "title" | "subtitle" | "actionbar" if !values.is_empty() => {
-                packet.push(match action.as_str() {
-                    "title" => 116,
-                    "subtitle" => 114,
-                    _ => 89,
-                });
-                component(&values.join(" "), &mut packet)?;
-            }
-            _ => return Err("Expected title, subtitle, actionbar, times, clear or reset".into()),
+    match args {
+        [action] if matches!(action.as_str(), "clear" | "reset") => {
+            packet.extend_from_slice(&[14, u8::from(action == "reset")]);
         }
+        [action, times @ ..] if action == "times" && times.len() == 3 => {
+            packet.push(117);
+            for raw in times {
+                let ticks = i32::try_from(raw.parse::<u32>()?)?;
+                packet.extend_from_slice(&ticks.to_be_bytes());
+            }
+        }
+        _ => return Err("Expected title, subtitle, actionbar, times, clear or reset".into()),
     }
     Ok(packet.into())
-}
-
-fn particle_id(name: &str) -> Result<i32> {
-    Ok(match name.strip_prefix("minecraft:").unwrap_or(name) {
-        "angry_villager" => 0,
-        "ash" => 94,
-        "bubble" => 3,
-        "campfire_cosy_smoke" => 87,
-        "cloud" => 11,
-        "crit" => 13,
-        "damage_indicator" => 14,
-        "electric_spark" => 113,
-        "enchant" => 26,
-        "enchanted_hit" => 25,
-        "end_rod" => 27,
-        "explosion" => 30,
-        "explosion_emitter" => 29,
-        "flame" => 39,
-        "glow" => 110,
-        "happy_villager" => 53,
-        "heart" => 55,
-        "large_smoke" => 65,
-        "lava" => 66,
-        "note" => 68,
-        "poof" => 69,
-        "portal" => 70,
-        "rain" => 71,
-        "reverse_portal" => 101,
-        "smoke" => 72,
-        "snowflake" => 104,
-        "soul" => 51,
-        "soul_fire_flame" => 50,
-        "spit" => 75,
-        "splash" => 80,
-        "sweep_attack" => 77,
-        "totem_of_undying" => 78,
-        "underwater" => 79,
-        "wax_off" => 112,
-        "wax_on" => 111,
-        "white_ash" => 102,
-        "witch" => 81,
-        _ => return Err("Unknown or parameterized particle".into()),
-    })
 }
 
 impl State {
@@ -212,21 +116,41 @@ impl State {
             let rule = Rule::from_name(&args[0]).ok_or("Unknown game rule")?;
             if let Some(raw) = args.get(1) {
                 let value = rule.parse(raw)?;
+                if self.players.rules.get(rule) == value {
+                    let (name, value) = (rule.key(), rule.display(value));
+                    return Err(format!("Game rule {name} is already set to {value}").into());
+                }
                 world.save_rule(Edit::Value(rule, value)).await?;
-                if matches!(rule, Rule::Time) {
-                    world.players.broadcast(world.time_packet()?.into())?;
+                match rule {
+                    Rule::Time => world.broadcast_time()?,
+                    // Clients hide the death screen and the coordinates themselves.
+                    Rule::Respawn | Rule::LimitedCrafting => {
+                        let event = if rule == Rule::Respawn { 11 } else { 12 };
+                        let packet = crate::packets::game_event(event, value as f32);
+                        self.players.broadcast(packet.into())?;
+                    }
+                    Rule::ReducedDebug => {
+                        for player in self.players.snapshots()? {
+                            let event = if value == 1 { 22 } else { 23 };
+                            let packet = entity_packets::entity_event(player.id, event);
+                            self.players.send_to(player.uuid, packet.into())?;
+                        }
+                    }
+                    _ => {}
                 }
             }
+            outcome(self.players.rules.get(rule));
             let message = format!(
-                "{} = {}",
+                "Game rule {} is {} set to {}",
                 rule.key(),
+                if args.len() == 1 { "currently" } else { "now" },
                 rule.display(self.players.rules.get(rule))
             );
             return Ok(vec![message]);
         }
         let world_spawn = command.name == "setworldspawn";
         let (dim, origin) = self.command_origin(source)?;
-        if dim != Dimension::Overworld {
+        if world_spawn && dim != Dimension::Overworld {
             return Err("Use this command in the Overworld".into());
         }
         let parameters = if world_spawn {
@@ -247,7 +171,10 @@ impl State {
         if !dim.contains_y(y) {
             return Err("Spawn is outside the world height".into());
         }
-        world.chunk(x.div_euclid(16), z.div_euclid(16)).await?;
+        self.world_in(dim)
+            .ok_or("World unavailable")?
+            .chunk(x.div_euclid(16), z.div_euclid(16))
+            .await?;
         if world_spawn {
             let yaw = parameters
                 .get(3)
@@ -263,68 +190,36 @@ impl State {
             world
                 .players
                 .broadcast(packets::world_spawn(dim.key(), position, [yaw, 0.]).into())?;
-            Ok(vec![format!("Set world spawn to {x}, {y}, {z}")])
+            Ok(vec![format!(
+                "Set the world spawn point to {x}, {y}, {z} [{yaw}]"
+            )])
         } else {
-            let players = self.select_players(source, args.first().map_or("@s", String::as_str))?;
+            let players = self
+                .select_players(source, args.first().map_or("@s", String::as_str))
+                .await?;
             let inventory = self.inventories.as_ref().ok_or("Inventory unavailable")?;
             for p in &players {
-                inventory.set_spawnpoint(p.uuid, p.id, position).await?;
+                inventory
+                    .set_spawnpoint(p.uuid, p.id, dim, position, true)
+                    .await?;
             }
             Ok(vec![format!(
-                "Set spawn point to {x}, {y}, {z} for {} player(s)",
-                players.len()
+                "Set spawn point to {x}, {y}, {z} [0.0] in {} for {}",
+                dim.key(),
+                match players.as_slice() {
+                    [player] => player.name.clone(),
+                    _ => format!("{} players", players.len()),
+                }
             )])
         }
     }
 
-    fn command_origin(&self, source: CommandSource<'_>) -> Result<(Dimension, [f64; 3])> {
-        if matches!(source, CommandSource::Console) {
-            let spawn = self.world.as_ref().ok_or("World unavailable")?.spawn();
-            return Ok((Dimension::Overworld, spawn.position.map(f64::from)));
-        }
-        let p = self.source_player(source)?;
-        Ok((p.dimension, p.position.xyz))
-    }
-
-    pub(super) fn select_players(
+    pub(super) fn command_origin(
         &self,
         source: CommandSource<'_>,
-        name: &str,
-    ) -> Result<Vec<PlayerSnapshot>> {
-        let list = match name {
-            "@s" => vec![self.source_player(source)?],
-            "@a" => self.players.snapshots()?,
-            "@p" | "@r" => {
-                let (dimension, origin) = self.command_origin(source)?;
-                let mut players = self.players.snapshots_in(dimension)?;
-                if players.is_empty() {
-                    return Err("No players found".into());
-                }
-                let index = if name == "@r" {
-                    Uuid::new_v4().as_u128() as usize % players.len()
-                } else {
-                    let distance = |p: &PlayerSnapshot| {
-                        p.position
-                            .xyz
-                            .iter()
-                            .zip(origin)
-                            .map(|(a, b)| (a - b).powi(2))
-                            .sum::<f64>()
-                    };
-                    players
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
-                        .map_or(0, |(i, _)| i)
-                };
-                vec![players.swap_remove(index)]
-            }
-            _ => vec![self.online_player(name)?],
-        };
-        if list.is_empty() {
-            return Err("No players found".into());
-        }
-        Ok(list)
+    ) -> Result<(Dimension, [f64; 3])> {
+        let frame = self.frame(source)?;
+        Ok((frame.dimension, frame.xyz))
     }
 
     fn send_gameplay(&self, targets: Vec<PlayerSnapshot>, packet: Bytes) -> Result<Vec<String>> {
@@ -362,7 +257,7 @@ impl State {
                 if !matches!(unit, "levels" | "points") || action == "set" && value < 0 {
                     return usage(command);
                 }
-                let players = self.select_players(source, target)?;
+                let players = self.select_players(source, target).await?;
                 if action == "query" && players.len() != 1 {
                     return usage(command);
                 }
@@ -379,9 +274,9 @@ impl State {
                     };
                     if n == 1 {
                         reply = match action {
-                            "query" => format!("{} has {total} {unit}", p.name),
-                            "add" => format!("Added {value} {unit} to {}", p.name),
-                            _ => format!("Set {} to {value} {unit}", p.name),
+                            "query" => format!("{} has {total} experience {unit}", p.name),
+                            "add" => format!("Gave {value} experience {unit} to {}", p.name),
+                            _ => format!("Set {value} experience {unit} on {}", p.name),
                         }
                     }
                 }
@@ -417,29 +312,46 @@ impl State {
                         EffectChange::Apply {
                             effects: &effects,
                             strength: 1.0,
-                            hide,
+                            flags: if hide { 0 } else { 6 },
                         }
                     }
                     _ => return usage(command),
                 };
                 let _guard = self.gameplay.read().await;
+                let players = self.select_players(source, target).await?;
+                let single = (players.len() == 1).then(|| players[0].name.clone());
                 let mut changed = 0;
-                for p in self.select_players(source, target)? {
+                for p in players {
                     changed += usize::from(self.players.change_effects(p.uuid, p.id, operation)?);
                 }
-                Ok(vec![format!("Updated effects for {changed} player(s)")])
+                let who = single.unwrap_or_else(|| format!("{changed} targets"));
+                let shown = arg(2).map(|name| title(&key(name)));
+                Ok(vec![match (arg(0), shown) {
+                    _ if changed == 0 => {
+                        "Unable to apply or remove this effect (target has no such effect, or has something stronger)".into()
+                    }
+                    (Some("give"), Some(effect)) => format!("Applied effect {effect} to {who}"),
+                    (_, Some(effect)) => format!("Removed effect {effect} from {who}"),
+                    _ => format!("Removed every effect from {who}"),
+                }])
             }
             "enchant" if (2..=3).contains(&args.len()) => {
                 let enchantment = key(&args[1]);
                 let level = arg(2).unwrap_or("1").parse::<u8>()?;
+                let players = self.select_players(source, &args[0]).await?;
                 let mut changed = 0;
-                for p in self.select_players(source, &args[0])? {
+                let single = (players.len() == 1).then(|| players[0].name.clone());
+                for p in players {
                     inventory()?
                         .enchant_main_hand(p.uuid, p.id, enchantment.clone(), level)
                         .await?;
                     changed += 1;
                 }
-                Ok(vec![format!("Enchanted {changed} item(s)")])
+                let shown = title(&enchantment);
+                Ok(vec![match single {
+                    Some(name) => format!("Applied enchantment {shown} {level} to {name}'s item"),
+                    None => format!("Applied enchantment {shown} {level} to {changed} entities"),
+                }])
             }
             "damage" if (2..=3).contains(&args.len()) => {
                 let amount = args[1].parse::<f32>()?;
@@ -451,53 +363,58 @@ impl State {
                 {
                     return Err("Unknown damage type".into());
                 }
-                let _guard = self.gameplay.read().await;
-                let victims = self.select_players(source, &args[0])?;
-                if victims.len() != 1 {
-                    return usage(command);
+                let victim = self.select_entity(source, &args[0]).await?;
+                if !victim.is_player() {
+                    let mobs = self
+                        .mobs_in(victim.dimension)
+                        .filter(|mobs| mobs.contains(victim.id))
+                        .ok_or("Target is invulnerable to the given damage type")?;
+                    let edit = zerqon_entities::MobEdit {
+                        damage: Some(amount),
+                        ..Default::default()
+                    };
+                    mobs.edit_all(vec![victim.id], edit).await?;
+                    return Ok(vec![format!(
+                        "Applied {amount:.1} damage to {}",
+                        victim.name
+                    )]);
                 }
-                let p = &victims[0];
+                let _guard = self.gameplay.read().await;
+                let p = &victim;
                 let msg = format!("{} died", p.name);
-                let before = self.players.saved_location(p.uuid, p.id)?.health;
-                if self.players.damage(p.uuid, amount, &msg, &kind, false)? {
-                    self.players.broadcast(packets::system_chat(&msg).into())?;
-                }
-                let after = self.players.saved_location(p.uuid, p.id)?.health;
-                Ok(vec![format!("{} took {} damage", p.name, before - after)])
-            }
-            "rotate" if args.len() == 3 => {
-                let targets = self.select_players(source, &args[0])?;
-                if targets.len() != 1 {
-                    return usage(command);
-                }
-                let _guard = self.gameplay.read().await;
-                let p = &targets[0];
-                let mut pos = p.position;
-                pos.yaw = number(&args[1], f64::from(pos.yaw))? as f32;
-                pos.pitch = number(&args[2], f64::from(pos.pitch))?.clamp(-90., 90.) as f32;
-                self.players.teleport_in(p.uuid, None, pos)?;
-                Ok(vec![format!("Rotated {}", p.name)])
-            }
-            "swing" if (1..=2).contains(&args.len()) => {
-                let hand = match arg(1).unwrap_or("mainhand") {
-                    "mainhand" => zerqon_inventory::Hand::Main,
-                    "offhand" => zerqon_inventory::Hand::Off,
-                    _ => return usage(command),
+                let left = || -> Result<f64> {
+                    let view = self
+                        .players
+                        .plugin_view(p.uuid)?
+                        .ok_or("No player was found")?;
+                    let part = |name: &str| view[name].as_f64().unwrap_or_default();
+                    Ok(part("health") + part("absorption"))
                 };
-                let targets = self.select_players(source, &args[0])?;
-                for p in &targets {
-                    self.players.swing(p.uuid, p.id, hand, false)?;
-                    self.players.dispatch_batches(vec![(
-                        p.uuid,
-                        p.id,
-                        vec![Bytes::from(entity_packets::swing_hand(p.id, hand))],
-                    )])?;
+                let before = left()?;
+                if self
+                    .players
+                    .damage_now(p.uuid, amount, &msg, &kind, false)?
+                {
+                    self.players.announce_death(&msg)?;
                 }
-                Ok(vec![format!("Swung {} hand(s)", targets.len())])
+                if left()? >= before {
+                    return Err("Target is invulnerable to the given damage type".into());
+                }
+                Ok(vec![format!("Applied {amount:.1} damage to {}", p.name)])
             }
             "title" | "tellraw" if args.len() >= 2 => {
-                let packet = text_packet(name, &args[1..])?;
-                self.send_gameplay(self.select_players(source, &args[0])?, packet)
+                let action = args[1].as_str();
+                let start = if name == "tellraw" { 1 } else { 2 };
+                let packet = if name == "tellraw"
+                    || matches!(action, "title" | "subtitle" | "actionbar") && args.len() > 2
+                {
+                    let text = super::board::component(&args[start..].join(" "))?;
+                    let text = self.resolve_text(source, text).await?;
+                    text_packet(name, Some(action), &text)?
+                } else {
+                    title_packet(&args[1..])?
+                };
+                self.send_gameplay(self.select_players(source, &args[0]).await?, packet)
             }
             "stopsound" if (1..=3).contains(&args.len()) => {
                 let source_id = arg(1).filter(|s| *s != "*").map(source_id).transpose()?;
@@ -516,7 +433,7 @@ impl State {
                     }
                     put_string(&sound, &mut packet);
                 }
-                self.send_gameplay(self.select_players(source, &args[0])?, packet.into())
+                self.send_gameplay(self.select_players(source, &args[0]).await?, packet.into())
             }
             "playsound" if matches!(args.len(),1..=3|6..=8) => {
                 let sound = key(&args[0]);
@@ -545,46 +462,9 @@ impl State {
                 packet.extend_from_slice(&volume.to_be_bytes());
                 packet.extend_from_slice(&pitch.to_be_bytes());
                 packet.extend_from_slice(&Uuid::new_v4().as_bytes()[..8]);
-                let mut targets = self.select_players(source, target)?;
+                let mut targets = self.select_players(source, target).await?;
                 targets.retain(|p| p.dimension == dim);
                 self.send_gameplay(targets, packet.into())
-            }
-            "particle" if matches!(args.len(), 1 | 4 | 9) => {
-                let kind = particle_id(&args[0])?;
-                let (dim, origin) = self.command_origin(source)?;
-                let pos = if args.len() == 1 {
-                    origin
-                } else {
-                    coordinate(&args[1..4], origin)?
-                };
-                let mut packet = vec![48, 0, 0];
-                for v in pos {
-                    packet.extend_from_slice(&v.to_be_bytes());
-                }
-                for i in 4..8 {
-                    let value = arg(i).unwrap_or("0").parse::<f32>()?;
-                    if !value.is_finite() || value.abs() > 1024.0 {
-                        return usage(command);
-                    }
-                    packet.extend_from_slice(&value.to_be_bytes());
-                }
-                let count = arg(8).unwrap_or("1").parse::<i32>()?;
-                if !(0..=16384).contains(&count) {
-                    return usage(command);
-                }
-                packet.extend_from_slice(&count.to_be_bytes());
-                put_varint(kind, &mut packet);
-                let mut recipients = self.players.snapshots_in(dim)?;
-                recipients.retain(|p| {
-                    p.position
-                        .xyz
-                        .iter()
-                        .zip(pos)
-                        .map(|(a, b)| (a - b).powi(2))
-                        .sum::<f64>()
-                        <= 32. * 32.
-                });
-                self.send_gameplay(recipients, packet.into())
             }
             _ => usage(command),
         }

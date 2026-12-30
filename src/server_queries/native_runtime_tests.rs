@@ -50,6 +50,7 @@ fn fixture() -> (
             OperatorStore::load(&directory.path().join("ops.json")).unwrap(),
         )),
         worlds: Arc::from([world()]),
+        access: Default::default(),
     });
     let budget = NativeReadBudget::new(2 * WORKSPACE_BYTES).unwrap();
     let runtime = NativeQueryRuntime::new(

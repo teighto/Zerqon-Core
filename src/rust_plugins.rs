@@ -430,6 +430,7 @@ enum DispatchMode {
     Ordinary,
     AdmittedJoin,
     TargetedQuit,
+    Decision,
 }
 
 impl DispatchMode {
@@ -869,6 +870,47 @@ impl RustPlugins {
         parent: &StopToken,
         deadline: Instant,
     ) -> Vec<RustDispatchResult> {
+        self.dispatch_mode(
+            event,
+            context,
+            target,
+            parent,
+            deadline,
+            DispatchMode::Ordinary,
+        )
+        .await
+    }
+
+    /// Waits for a free queue place until the deadline instead of failing at once,
+    /// because the server cannot continue without this plugin's answer.
+    pub async fn dispatch_decision(
+        &self,
+        event: &Event,
+        context: &NativeCallbackContext,
+        plugin: &str,
+        parent: &StopToken,
+        deadline: Instant,
+    ) -> Vec<RustDispatchResult> {
+        self.dispatch_mode(
+            event,
+            context,
+            Some(plugin),
+            parent,
+            deadline,
+            DispatchMode::Decision,
+        )
+        .await
+    }
+
+    async fn dispatch_mode(
+        &self,
+        event: &Event,
+        context: &NativeCallbackContext,
+        target: Option<&str>,
+        parent: &StopToken,
+        deadline: Instant,
+        mode: DispatchMode,
+    ) -> Vec<RustDispatchResult> {
         let targets: Vec<_> = {
             let actors = self
                 .inner
@@ -901,15 +943,8 @@ impl RustPlugins {
                     .collect(),
             }
         };
-        self.dispatch_selected(
-            event,
-            context,
-            targets,
-            parent,
-            deadline,
-            DispatchMode::Ordinary,
-        )
-        .await
+        self.dispatch_selected(event, context, targets, parent, deadline, mode)
+            .await
     }
 
     /// Targeted Quit accepts at most one receipt and waits for bounded admission.
@@ -1958,9 +1993,28 @@ fn event_bytes(
                     .saturating_mul(2),
             )
             .saturating_add(args.iter().map(String::len).sum::<usize>()),
-        Event::PlayerJoin { uuid, name } | Event::PlayerQuit { uuid, name } => {
-            uuid.len() + name.len()
-        }
+        Event::PlayerJoin { uuid, name }
+        | Event::PlayerQuit { uuid, name }
+        | Event::PlayerDeath { uuid, name } => uuid.len() + name.len(),
+        Event::PlayerChat {
+            uuid,
+            name,
+            message,
+        } => uuid.len() + name.len() + message.len(),
+        Event::BlockBreak {
+            uuid,
+            name,
+            dimension,
+            ..
+        } => uuid.len() + name.len() + dimension.len(),
+        Event::BlockInteract {
+            uuid,
+            name,
+            dimension,
+            item,
+            ..
+        } => uuid.len() + name.len() + dimension.len() + item.as_ref().map_or(0, String::len),
+        Event::Timer { id } => id.len(),
         Event::Disable | Event::Tick { .. } => 0,
     };
     Ok(event_size

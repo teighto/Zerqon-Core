@@ -23,8 +23,8 @@ use std::{
 use tokio::sync::{RwLock, Semaphore, watch};
 use uuid::Uuid;
 use zerqon_inventory::ItemCatalog;
+use zerqon_plugin_api::Event;
 use zerqon_plugin_api::native::{NativeCallbackContext, NativeSource};
-use zerqon_plugin_api::{Action, Event, LogLevel};
 use zerqon_plugins::Limits;
 #[cfg(test)]
 use zerqon_plugins::PluginManager;
@@ -34,29 +34,52 @@ use zerqon_world::{
 };
 
 mod admin;
-mod bulk;
+mod anchor;
+mod beacons;
+mod books;
+mod border;
+pub(crate) mod bulk;
 mod chunk_frames;
 mod commands;
 mod cooking;
-pub(crate) mod farming;
+mod farming;
 mod feedback;
 mod fluids;
+pub(crate) mod forced;
 mod gravity;
-mod redstone;
+mod hearths;
 pub mod java_host;
+mod journal;
+pub(crate) use journal::LOOK_TICKS;
+mod landing;
+mod lightning;
+mod redstone;
+mod signs;
+mod spawn_guard;
+mod spawning;
+mod spectating;
 pub use bulk::BulkEditConflict;
 pub use commands::console_help;
 use commands::is_builtin;
+#[cfg(test)]
+mod blast_tests;
 pub(crate) mod daylight;
 mod mixed;
+pub(crate) mod nature;
+mod noise;
 mod ore;
-pub(crate) mod rules;
+pub mod paper;
+mod plugin_effects;
 mod portal_read;
 mod relight;
 #[cfg(test)]
 mod review_tests;
+pub(crate) mod rules;
+mod settle;
 #[cfg(test)]
 mod startup_tests;
+#[cfg(test)]
+mod uses_tests;
 
 async fn startup_work<T: Send + 'static>(
     lifecycle: &crate::lifecycle::Lifecycle,
@@ -124,10 +147,16 @@ pub enum BlockInteraction {
     },
     Place(zerqon_inventory::UseOnRequest),
     Break(zerqon_inventory::PlayerActionRequest),
+    /// The first hit on a block, before it is mined.
+    Punch(zerqon_inventory::PlayerActionRequest),
+    /// The button in the menu of a lectern.
+    TakeBook(zerqon_inventory::PlayerActionRequest),
     Mined {
         request: zerqon_inventory::PlayerActionRequest,
         expected: u32,
         held: zerqon_inventory::Slot,
+        /// Whether the block drops its items. Plugins can take them away.
+        loot: bool,
     },
 }
 impl<'a> CommandSource<'a> {
@@ -143,6 +172,7 @@ pub struct State {
     pub properties: Properties,
     pub settings: Settings,
     pub stats: Mutex<TickStats>,
+    pub spark: Arc<crate::spark::Spark>,
     pub tick: Arc<AtomicU64>,
     pub gameplay: Arc<RwLock<()>>,
     pub data: Option<Arc<GameData>>,
@@ -155,6 +185,10 @@ pub struct State {
     pub auth: Option<Authenticator>,
     pub players: Arc<Players>,
     pub fishing: crate::fishing::Fishing,
+    pub(crate) digs: noise::Digs,
+    pub(crate) readers: books::Readers,
+    memory: commands::functions::Memory,
+    pub(crate) pace: commands::pace::Pace,
     pub throwables: crate::players::throwables::Throwables,
     pub queries: Arc<crate::server_queries::ServerQueries>,
     pub native_read_budget: crate::native_query_runtime::NativeReadBudget,
@@ -168,6 +202,7 @@ pub struct State {
     pub slots: Arc<Semaphore>,
     pub plugins: RustPlugins,
     pub commands: Mutex<HashMap<String, (String, Option<String>)>>,
+    extensions: plugin_effects::Extensions,
     pub operators: Arc<Mutex<crate::operator_store::OperatorStore>>,
     pub access: Mutex<crate::access::AccessLists>,
     pub throttle: Mutex<crate::access::ConnectionThrottle>,
@@ -175,6 +210,7 @@ pub struct State {
     pub profiler: crate::profiling::ProfilerService,
     pub shutdown: watch::Sender<bool>,
     pub java: java_host::JavaHost,
+    paper: paper::Paper,
     pub updates: Option<watch::Receiver<Option<crate::updates::UpdateAvailable>>>,
 }
 
@@ -212,11 +248,6 @@ impl State {
             .iter()
             .find(|realm| realm.world.dimension == dimension)
             .and_then(|realm| realm.mobs.as_ref())
-    }
-    pub fn all_mobs(&self) -> impl Iterator<Item = &Arc<Mobs>> {
-        self.mobs
-            .iter()
-            .chain(self.realms.iter().filter_map(|realm| realm.mobs.as_ref()))
     }
     pub fn tnt_in(&self, dimension: Dimension) -> Option<&Arc<crate::tnt::TntService>> {
         if dimension == Dimension::Overworld {
@@ -266,7 +297,9 @@ impl State {
         .await
     }
     pub async fn tick_furnaces(&self, tick: u64) -> Result<()> {
-        cooking::tick(self, tick).await
+        cooking::tick(self, tick).await?;
+        self.tick_hearths(tick).await?;
+        self.tick_beacons(tick).await
     }
     pub async fn close_inventory(
         &self,
@@ -281,7 +314,9 @@ impl State {
             Some(inventory),
             mixed::ItemAction::CloseCurrent,
         )
-        .await
+        .await?;
+        self.paper_close_menu(uuid, id).await;
+        Ok(())
     }
     pub async fn refresh_menus(&self) -> Result<()> {
         if let Some(inventories) = &self.inventories {
@@ -346,50 +381,15 @@ impl State {
         )
         .await
     }
-    async fn explode_bed(
+    pub async fn empty_bundle(
         &self,
-        world: &World,
-        dimension: Dimension,
-        position: [i32; 3],
-        block: zerqon_blocks::State<'_>,
+        uuid: Uuid,
+        id: i32,
+        inventory: &InventoryHandle,
+        hand: zerqon_inventory::Hand,
     ) -> Result<()> {
-        let facing = match block.property("facing") {
-            Some("north") => [0, -1],
-            Some("south") => [0, 1],
-            Some("west") => [-1, 0],
-            _ => [1, 0],
-        };
-        let sign = if block.property("part") == Some("head") {
-            -1
-        } else {
-            1
-        };
-        let other = [
-            position[0] + facing[0] * sign,
-            position[1],
-            position[2] + facing[1] * sign,
-        ];
-        let air = self.data.as_ref().ok_or("game data unavailable")?.flat.air;
-        world
-            .edit_blocks(vec![(position, air), (other, air)])
-            .await?;
-        if let Some(tnt) = self.tnt_in(dimension) {
-            tnt.summon(
-                [
-                    f64::from(position[0]) + 0.5,
-                    f64::from(position[1]) + 0.5,
-                    f64::from(position[2]) + 0.5,
-                ],
-                1,
-            )
-            .await?;
-        }
-        tracing::debug!(
-            ?position,
-            dimension = dimension.key(),
-            "Bed exploded outside the overworld"
-        );
-        Ok(())
+        let action = mixed::ItemAction::EmptyBundle { hand };
+        mixed::edit_item(self, uuid, id, Some(inventory), action).await
     }
     pub async fn pickup_item(&self, uuid: Uuid, id: i32, key: zerqon_world::DropKey) -> Result<()> {
         mixed::edit_item(self, uuid, id, None, mixed::ItemAction::Pickup(key)).await
@@ -399,8 +399,37 @@ impl State {
         uuid: Uuid,
         entity_id: i32,
         inventory: &crate::player_inventory::InventoryHandle,
-        action: BlockInteraction,
+        mut action: BlockInteraction,
     ) -> Result<()> {
+        let place = match &action {
+            BlockInteraction::Break(request)
+            | BlockInteraction::Punch(request)
+            | BlockInteraction::TakeBook(request)
+            | BlockInteraction::Mined { request, .. } => Some(request.block),
+            BlockInteraction::Place(request) => Some(request.block),
+            _ => None,
+        };
+        if let Some(place) = place
+            && let Some(player) = self.players.snapshot_of(uuid)?
+            && let Some(world) = self.world_in(player.dimension)
+            && !world.border().contains([place.x, place.y, place.z])
+        {
+            return Err("This block lies outside the world border".into());
+        }
+        if let BlockInteraction::Break(request) | BlockInteraction::Mined { request, .. } = &action
+        {
+            let block = [request.block.x, request.block.y, request.block.z];
+            if !self.break_allowed(uuid, entity_id, block).await? {
+                return Err("A plugin refused to break this block".into());
+            }
+            let (allowed, drops) = self.paper_break(uuid, entity_id, block).await;
+            if !allowed {
+                return Err("A plugin refused to break this block".into());
+            }
+            if let BlockInteraction::Mined { loot, .. } = &mut action {
+                *loot &= drops;
+            }
+        }
         if let BlockInteraction::Place(request) = &action {
             let secondary = self.players.is_sneaking(uuid, entity_id)?;
             let holding = inventory
@@ -412,11 +441,25 @@ impl State {
                 && let (Some(world), Some(rules)) = (self.world_in(dimension), &self.blocks)
             {
                 let position = [request.block.x, request.block.y, request.block.z];
+                if let Some(player) = self.players.snapshot_of(uuid)?
+                    && self
+                        .use_sign(&player, inventory, position, request.hand)
+                        .await?
+                {
+                    return Ok(());
+                }
                 if let Ok(values) = world.read_blocks(vec![position]).await
                     && let Ok(block) = rules.state(zerqon_blocks::StateId(values[0]))
                 {
                     if block.key().ends_with("_bed") && dimension != Dimension::Overworld {
-                        return self.explode_bed(world, dimension, position, block).await;
+                        return self.explode_bed(world, position, block).await;
+                    }
+                    if block.key() == "minecraft:respawn_anchor"
+                        && self
+                            .use_anchor(uuid, entity_id, inventory, request.hand, position, block)
+                            .await?
+                    {
+                        return Ok(());
                     }
                     if block.key().ends_with("_bed") {
                         return mixed::edit_item(
@@ -428,12 +471,21 @@ impl State {
                         )
                         .await;
                     }
+                    if block.key() == "minecraft:lectern"
+                        && request.hand == zerqon_inventory::Hand::Main
+                        && self
+                            .read_lectern(uuid, entity_id, inventory, position)
+                            .await?
+                    {
+                        return Ok(());
+                    }
                     if matches!(
                         block.key(),
                         "minecraft:crafting_table" | "minecraft:stonecutter"
                     ) || zerqon_inventory::Workstation::from_block(block.key()).is_some()
                         || crate::menus::anvil_block(block.key())
                         || crate::menus::container_block(block.key())
+                        || block.key() == crate::menus::ENDER_CHEST
                     {
                         return mixed::edit_item(
                             self,
@@ -444,6 +496,31 @@ impl State {
                         )
                         .await;
                     }
+                }
+            }
+            let held = inventory.held_stack(request.hand)?;
+            if !self.paper_place(uuid, entity_id, request, &held).await? {
+                return Err("A plugin refused to place this block".into());
+            }
+            if let (Some(stack), Some(items)) = (&held, &self.items)
+                && crate::decor::is_sign(&items.item(stack.item())?.key)
+                && let Some(face) = zerqon_blocks::Direction::from_id(request.face as u8)
+                && let Some(world) = self.world_in(self.dimension_of(uuid))
+            {
+                let clicked = [request.block.x, request.block.y, request.block.z];
+                let beside = zerqon_blocks::Position::new(clicked[0], clicked[1], clicked[2])
+                    .relative(face)
+                    .map_or(clicked, |place| [place.x, place.y, place.z]);
+                let places = if beside == clicked {
+                    vec![clicked]
+                } else {
+                    vec![clicked, beside]
+                };
+                if let Ok(before) = world.read_blocks(places).await {
+                    mixed::edit_block(self, uuid, entity_id, inventory, action).await?;
+                    return self
+                        .write_placed_sign(uuid, [clicked, beside], &before)
+                        .await;
                 }
             }
         }
@@ -516,6 +593,7 @@ impl State {
         let shutdown = lifecycle.shutdown_sender();
         let packet_budget =
             zerqon_protocol::inbound::PacketBudget::new(settings.packet_memory_mib * 1024 * 1024)?;
+        let spark = Arc::new(crate::spark::Spark::new(directory));
         let profiler = crate::profiling::ProfilerService::new(
             directory.to_owned(),
             zerqon_profiler::ProfileConfig::default(),
@@ -733,15 +811,18 @@ impl State {
                     Arc::clone(blocks),
                     Arc::clone(&gameplay),
                 ));
-                Some(Arc::new(crate::tnt::TntService::new(
-                    Arc::clone(world),
-                    world.players.clone(),
-                    Arc::clone(data),
-                    Arc::clone(&entity_ids),
-                    settings.tnt_explosions_per_tick,
-                    Arc::clone(blocks),
-                    damage,
-                )?))
+                Some(Arc::new(
+                    crate::tnt::TntService::new(
+                        Arc::clone(world),
+                        world.players.clone(),
+                        Arc::clone(data),
+                        Arc::clone(&entity_ids),
+                        settings.tnt_explosions_per_tick,
+                        Arc::clone(blocks),
+                        damage,
+                    )?
+                    .dropping(drops.clone(), items.clone()),
+                ))
             }
             _ => None,
         };
@@ -839,15 +920,18 @@ impl State {
                         Arc::clone(blocks),
                         Arc::clone(&gameplay),
                     ));
-                    Some(Arc::new(crate::tnt::TntService::new(
-                        Arc::clone(&realm_world),
-                        realm_world.players.clone(),
-                        Arc::clone(data),
-                        Arc::clone(&entity_ids),
-                        settings.tnt_explosions_per_tick,
-                        Arc::clone(blocks),
-                        damage,
-                    )?))
+                    Some(Arc::new(
+                        crate::tnt::TntService::new(
+                            Arc::clone(&realm_world),
+                            realm_world.players.clone(),
+                            Arc::clone(data),
+                            Arc::clone(&entity_ids),
+                            settings.tnt_explosions_per_tick,
+                            Arc::clone(blocks),
+                            damage,
+                        )?
+                        .dropping(drops.clone(), Some(Arc::clone(items))),
+                    ))
                 } else {
                     None
                 };
@@ -866,13 +950,23 @@ impl State {
             }
         }
         let tick = Arc::new(AtomicU64::new(0));
-        let worlds: Arc<[crate::plugin_services::NativeWorld]> = world
-            .as_ref()
+        let levels: Vec<Arc<World>> = world
+            .iter()
+            .chain(realms.iter().map(|realm| &realm.world))
+            .cloned()
+            .collect();
+        let worlds: Arc<[crate::plugin_services::NativeWorld]> = levels
+            .iter()
             .map(|world| world.descriptor(&properties.level_name))
-            .transpose()?
-            .into_iter()
-            .collect::<Vec<_>>()
+            .collect::<Result<Vec<_>>>()?
             .into();
+        let storage_path = directory.join("plugins/rust-data");
+        let plugin_storage = Arc::new(
+            startup_work(lifecycle, stop, "open plugin storage", move || {
+                crate::plugin_storage::PluginStorage::open(storage_path)
+            })
+            .await?,
+        );
         let queries = Arc::new(crate::server_queries::ServerQueries {
             players: Arc::clone(&players),
             tick: Arc::clone(&tick),
@@ -880,6 +974,11 @@ impl State {
             shutdown: shutdown.subscribe(),
             operators: Arc::clone(&operators),
             worlds,
+            access: crate::server_queries::ServerAccess {
+                levels,
+                blocks: blocks.clone(),
+                storage: Arc::clone(&plugin_storage),
+            },
         });
         let native_read_budget = crate::native_query_runtime::NativeReadBudget::new(
             crate::native_query_runtime::DEFAULT_READ_BUDGET_BYTES,
@@ -895,20 +994,12 @@ impl State {
         let java_present = if status_only {
             false
         } else {
-            let path = directory.join("plugins/java-plugins");
+            let directory = directory.to_owned();
             crate::managed_tasks::blocking(
                 lifecycle,
                 stop,
                 "inspect runtime Java plugins",
-                move |stop| {
-                    for entry in std::fs::read_dir(path)? {
-                        stop.check()?;
-                        if entry?.path().extension().is_some_and(|ext| ext == "jar") {
-                            return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(true);
-                        }
-                    }
-                    Ok(false)
-                },
+                move |_| crate::java_plugins::plugins_present(&directory),
             )
             .await??
         };
@@ -930,7 +1021,8 @@ impl State {
                 startup_timeout: Duration::from_secs(settings.java_startup_timeout_seconds),
                 queue_capacity: 32,
                 heap_mib: settings.java_heap_mib,
-                paper_1_21_11_preview: settings.paper_1_21_11_preview,
+                paper_directory: Some(directory.join("plugins")),
+                game_data: Some(directory.join(&settings.data_directory)),
             })
         } else {
             None
@@ -960,46 +1052,10 @@ impl State {
                 )
                 .await?
         };
-        let java_restart = java_config
-            .clone()
-            .map(|config| (config, native_reads.clone()));
-        let java_start: Result<Option<JavaPlugins>> = async {
-            if let Some(config) = java_config {
-                Ok(Some(
-                    JavaPlugins::spawn_with_query_runtime(
-                        config,
-                        native_reads.clone(),
-                        lifecycle,
-                        stop,
-                    )
-                    .await?,
-                ))
-            } else {
-                Ok(None)
-            }
-        }
-        .await;
-        let mut java = match java_start {
-            Ok(java) => java,
-            Err(error) => {
-                let cleanup = cleanup_startup_plugins(&plugins, None, lifecycle).await;
-                return match cleanup {
-                    Ok(()) => Err(error),
-                    Err(cleanup) => Err(format!("{error}; {cleanup}").into()),
-                };
-            }
-        };
-        if stop.is_stopped() {
-            cleanup_startup_plugins(&plugins, java.as_ref(), lifecycle).await?;
-            return Err(crate::lifecycle::Stopped.into());
-        }
         if java_present && !settings.java_plugins {
             tracing::warn!("Java plugins are disabled in server.settings");
         }
-        let java_loaded = java
-            .as_mut()
-            .map(JavaPlugins::take_startup_results)
-            .unwrap_or_default();
+        let paper_link = Arc::new(paper::PaperLink::default());
         let state = Arc::new(Self {
             slots: Arc::new(Semaphore::new(properties.max_players)),
             tnt,
@@ -1009,6 +1065,7 @@ impl State {
             properties,
             settings,
             stats: Mutex::new(TickStats::new()),
+            spark,
             tick,
             gameplay,
             data,
@@ -1021,6 +1078,10 @@ impl State {
             players,
             throwables: crate::players::throwables::Throwables::new(Arc::clone(&entity_ids)),
             fishing: crate::fishing::Fishing::new(entity_ids),
+            digs: noise::Digs::default(),
+            readers: books::Readers::default(),
+            memory: commands::functions::Memory::default(),
+            pace: commands::pace::Pace::default(),
             queries,
             native_read_budget,
             player_control_budget: crate::player_control::ControlBudget::default(),
@@ -1029,13 +1090,19 @@ impl State {
             player_events: Mutex::new(HashMap::new()),
             plugins,
             commands: Mutex::new(HashMap::new()),
+            extensions: plugin_effects::Extensions::new(plugin_storage),
             operators,
             access: Mutex::new(access),
             throttle: Mutex::new(crate::access::ConnectionThrottle::new(throttle_window)),
             addresses: Mutex::new(HashMap::new()),
             profiler,
             shutdown,
-            java: java_host::JavaHost::new(java, java_restart),
+            java: java_host::JavaHost::new(java_config.map(|config| java_host::Launch {
+                config,
+                queries: native_reads,
+                paper: paper_link.clone(),
+            })),
+            paper: paper::Paper::new(paper_link.clone()),
             updates,
         });
         if let Some(items) = &state.items {
@@ -1053,19 +1120,26 @@ impl State {
                 .unwrap_or("invalid");
             match loaded.result {
                 Ok(actions) => {
-                    state.apply_rust_output(name, &actions);
+                    state.apply_rust_output(name, &actions).await;
                     tracing::info!("Loaded Rust plugin {name}");
                 }
                 Err(error) => tracing::error!(%error,plugin=name,"Plugin failed to load"),
             }
         }
-        for result in java_loaded {
-            if let Some(error) = &result.error {
-                tracing::error!(plugin=result.name,%error,"Java plugin failed to load");
-            } else {
-                tracing::info!(plugin = result.name, "Loaded Java plugin");
-                state.apply_java(result);
-            }
+        // Bukkit plugins ask about the server while they load, so it exists before them.
+        let started = match state.open_commands().await {
+            Ok(()) => java_host::start(&state, stop).await,
+            Err(error) => Err(error),
+        };
+        if started.is_err() || stop.is_stopped() {
+            let java = state.java.current();
+            let cleanup = cleanup_startup_plugins(&state.plugins, java.as_deref(), lifecycle).await;
+            return match (started, cleanup) {
+                (Err(error), Ok(())) => Err(error),
+                (Err(error), Err(cleanup)) => Err(format!("{error}; {cleanup}").into()),
+                (Ok(()), Err(cleanup)) => Err(cleanup),
+                (Ok(()), Ok(())) => Err(crate::lifecycle::Stopped.into()),
+            };
         }
         java_host::supervise(&state);
         Ok(state)
@@ -1152,41 +1226,12 @@ impl State {
             Ok(operators.revoke(uuid)?)
         }
     }
-    fn apply_actions(
-        &self,
-        plugin: &str,
-        actions: impl IntoIterator<Item = Action>,
-    ) -> Vec<String> {
-        let mut replies = Vec::new();
-        for action in actions {
-            match action {
-                Action::Log { level, message } => match level {
-                    LogLevel::Info => tracing::info!(%plugin,"{message}"),
-                    LogLevel::Warn => tracing::warn!(%plugin,"{message}"),
-                    LogLevel::Error => tracing::error!(%plugin,"{message}"),
-                },
-                Action::Reply { message } => replies.push(message),
-                Action::RegisterCommand {
-                    name, permission, ..
-                } => {
-                    if let Ok(mut commands) = self.commands.lock() {
-                        if is_builtin(&name) || commands.contains_key(&name) {
-                            tracing::warn!(%plugin,%name,"Command name already registered");
-                        } else {
-                            commands.insert(name, (plugin.to_owned(), permission));
-                        }
-                    }
-                }
-            }
-        }
-        replies
-    }
-
-    fn apply_rust_output(
-        &self,
-        plugin: &str,
+    /// The output stays with the caller, whose lease covers the actions until they are done.
+    fn apply_rust_output<'a>(
+        &'a self,
+        plugin: &'a str,
         output: &crate::rust_plugins::RustCallbackOutput,
-    ) -> Vec<String> {
+    ) -> impl Future<Output = plugin_effects::Applied> + Send + use<'a> {
         let usage = output.stats();
         tracing::debug!(
             plugin,
@@ -1195,7 +1240,7 @@ impl State {
             segments = usage.segments,
             "Rust callback completed"
         );
-        self.apply_actions(plugin, output.actions().iter().cloned())
+        self.apply_actions(plugin, output.actions().to_vec())
     }
 
     pub async fn event(&self, event: Event) -> Result<()> {
@@ -1250,11 +1295,13 @@ impl State {
         name: &str,
         joining: bool,
     ) -> Result<()> {
-        if joining {
+        let result = if joining {
             self.player_join(uuid, session, name).await
         } else {
             self.player_quit(uuid, session, name).await
-        }
+        };
+        self.paper_session(uuid, session, joining).await;
+        result
     }
 
     async fn player_join(&self, uuid: Uuid, session: i32, name: &str) -> Result<()> {
@@ -1308,7 +1355,7 @@ impl State {
                         if let Some(error) = &result.error {
                             tracing::error!(plugin=result.name,%error,"Java Join callback failed");
                         }
-                        self.apply_java(result);
+                        self.apply_java(result).await;
                     }
                 }
                 Err(error) => {
@@ -1358,7 +1405,7 @@ impl State {
                             .ok_or("player Join receipt disappeared")?
                             .rust
                             .push(recipient);
-                        self.apply_rust_output(&result.name, &output);
+                        self.apply_rust_output(&result.name, &output).await;
                     }
                     Err(error) => {
                         tracing::warn!(plugin=result.name,%error,delivery=?result.delivery,"Rust Join delivery failed");
@@ -1416,7 +1463,7 @@ impl State {
                             if let Some(error) = &result.error {
                                 tracing::error!(plugin=result.name,%error,"Java Quit callback failed");
                             }
-                            self.apply_java(result);
+                            self.apply_java(result).await;
                         }
                     }
                     Err(error) => {
@@ -1444,7 +1491,7 @@ impl State {
                     for result in results {
                         match result.result {
                             Ok(output) => {
-                                self.apply_rust_output(&result.name, &output);
+                                self.apply_rust_output(&result.name, &output).await;
                             }
                             Err(error) => {
                                 tracing::warn!(plugin=result.name,%error,delivery=?result.delivery,"Rust Quit delivery failed");
@@ -1495,7 +1542,7 @@ impl State {
                                 failures.push(format!("Java plugin {}: {error}", result.name));
                             }
                         }
-                        self.apply_java(result);
+                        self.apply_java(result).await;
                     }
                 }
                 Err(error) => {
@@ -1536,7 +1583,7 @@ impl State {
         for result in results {
             match result.result {
                 Ok(output) => {
-                    self.apply_rust_output(&result.name, &output);
+                    self.apply_rust_output(&result.name, &output).await;
                 }
                 Err(error) => {
                     tracing::error!(%error,plugin=result.name,"Rust plugin callback failed");
@@ -1554,12 +1601,14 @@ impl State {
     }
 }
 
+/// A block position as packets carry it.
+pub(crate) fn packed_position([x, y, z]: [i32; 3]) -> i64 {
+    ((i64::from(x) & 0x3ffffff) << 38) | ((i64::from(z) & 0x3ffffff) << 12) | (i64::from(y) & 0xfff)
+}
+
 pub fn block_update(x: i32, y: i32, z: i32, state: u32) -> Vec<u8> {
     let mut packet = vec![8];
-    let position = ((i64::from(x) & 0x3ffffff) << 38)
-        | ((i64::from(z) & 0x3ffffff) << 12)
-        | (i64::from(y) & 0xfff);
-    packet.extend_from_slice(&position.to_be_bytes());
+    packet.extend_from_slice(&packed_position([x, y, z]).to_be_bytes());
     zerqon_protocol::codec::put_varint(state as i32, &mut packet);
     packet
 }
@@ -1620,7 +1669,11 @@ pub struct World {
     pub(crate) seed: u64,
     pub(crate) portals: crate::portals::PortalIndex,
     daylight: Mutex<daylight::Daylight>,
+    border: Mutex<border::Border>,
+    forced: Mutex<forced::Forced>,
     cooking_epoch: u64,
+    hearths: hearths::Hearths,
+    beacons: beacons::Beacons,
     pub(crate) dimension: Dimension,
     generator: Generator,
     generated_spawn: [i32; 3],
@@ -1644,24 +1697,32 @@ pub struct World {
     lifecycle: crate::lifecycle::Lifecycle,
 }
 impl World {
-    pub fn descriptor(&self, name: &str) -> Result<crate::plugin_services::NativeWorld> {
-        use crate::plugin_services::{NativeEnvironment, NativePosition, NativeWorld};
+    pub(crate) fn native_spawn(&self) -> crate::plugin_services::NativePosition {
         let spawn = self.spawn();
+        crate::plugin_services::NativePosition {
+            x: f64::from(spawn.position[0]),
+            y: f64::from(spawn.position[1]),
+            z: f64::from(spawn.position[2]),
+            yaw: spawn.yaw,
+            pitch: spawn.pitch,
+        }
+    }
+    pub fn descriptor(&self, name: &str) -> Result<crate::plugin_services::NativeWorld> {
+        use crate::plugin_services::{NativeEnvironment, NativeWorld};
+        let min_height = self.dimension.min_y();
         let descriptor = NativeWorld {
             uuid: self.store.uuid()?,
-            name: name.into(),
-            key: spawn.dimension.clone(),
-            dimension: spawn.dimension,
-            environment: NativeEnvironment::Normal,
-            min_height: zerqon_world::MIN_Y,
-            max_height: zerqon_world::MIN_Y + zerqon_world::WORLD_HEIGHT as i32,
-            spawn: NativePosition {
-                x: f64::from(spawn.position[0]),
-                y: f64::from(spawn.position[1]),
-                z: f64::from(spawn.position[2]),
-                yaw: spawn.yaw,
-                pitch: spawn.pitch,
+            name: format!("{name}{}", self.dimension.folder_suffix()),
+            key: self.dimension.key().into(),
+            dimension: self.dimension.key().into(),
+            environment: match self.dimension {
+                Dimension::Overworld => NativeEnvironment::Normal,
+                Dimension::Nether => NativeEnvironment::Nether,
+                Dimension::End => NativeEnvironment::TheEnd,
             },
+            min_height,
+            max_height: min_height + self.dimension.height() as i32,
+            spawn: self.native_spawn(),
         };
         if !descriptor.valid() {
             return Err("invalid native world descriptor".into());
@@ -1693,16 +1754,20 @@ impl World {
         Ok(())
     }
     pub(crate) fn biome_at(&self, x: i32, z: i32) -> i32 {
-        let (x,z) = (i64::from(x), i64::from(z));
+        let (x, z) = (i64::from(x), i64::from(z));
         match self.generator {
             Generator::Flat => self.data.plains_biome,
-            Generator::Normal(g) => g.biome_at(x,z),
-            Generator::Nether(g) => g.biome_at(x,z),
-            Generator::End(g) => g.biome_at(x,z),
+            Generator::Normal(g) => g.biome_at(x, z),
+            Generator::Nether(g) => g.biome_at(x, z),
+            Generator::End(g) => g.biome_at(x, z),
         }
     }
     pub fn spawn(&self) -> SpawnPoint {
-        if self.dimension==Dimension::Overworld && let Some(spawn)=self.players.rules().spawn(){return spawn;}
+        if self.dimension == Dimension::Overworld
+            && let Some(spawn) = self.players.rules().spawn()
+        {
+            return spawn;
+        }
         self.store.metadata().map_or_else(
             || SpawnPoint {
                 dimension: "minecraft:overworld".into(),
@@ -1877,7 +1942,10 @@ impl World {
         let path = store.root().to_owned();
         let path = path.as_path();
         let store = Arc::new(store);
-        if dimension==Dimension::Overworld {players.rules().open(&store)?;}
+        if dimension == Dimension::Overworld {
+            players.rules().open(&store)?;
+            *players.board()? = crate::scoreboard::Board::open(&store)?;
+        }
         let failed = Arc::new(AtomicBool::new(false));
         if settings.world_sync_interval_ms > 0 {
             store.set_deferred_sync(true);
@@ -1900,6 +1968,9 @@ impl World {
                 .ok_or("imported spawn chunk is unavailable")?;
             validate_chunk(&spawn, &data)?;
         }
+        let forced = forced::Forced::open(path)?;
+        let mut cache = ChunkCache::with_limits(settings.chunk_cache_capacity, 256 * 1024 * 1024)?;
+        cache.pin(forced.all().iter().copied().collect());
         Ok(Self {
             seed,
             portals: crate::portals::PortalIndex::open(path),
@@ -1907,7 +1978,10 @@ impl World {
             gravity: Arc::default(),
             redstone: Arc::new(redstone::Queue::open(path, store.uuid()?, dimension)?),
             cooking_epoch: Uuid::new_v4().as_u128() as u64,
+            hearths: hearths::Hearths::default(),
+            beacons: beacons::Beacons::default(),
             daylight,
+            border: Mutex::new(border::Border::open(path)?),
             dimension,
             generator,
             generated_spawn: generator.spawn(&data),
@@ -1916,10 +1990,8 @@ impl World {
             failed,
             gameplay,
             store,
-            cache: Arc::new(Mutex::new(ChunkCache::with_limits(
-                settings.chunk_cache_capacity,
-                256 * 1024 * 1024,
-            )?)),
+            cache: Arc::new(Mutex::new(cache)),
+            forced: Mutex::new(forced),
             light_queue: Arc::default(),
             frames: Mutex::default(),
             environment_loading: AtomicBool::new(false),
@@ -2091,6 +2163,7 @@ impl World {
             _ = tokio::time::sleep_until(deadline) => Err(zerqon_world::WorldError::Timeout.into()),
         }
     }
+    #[cfg(test)]
     pub async fn set_block(&self, x: i32, y: i32, z: i32, block: u32) -> Result<()> {
         self.check_available()?;
         let gameplay = Arc::clone(&self.gameplay).write_owned().await;
@@ -2144,14 +2217,8 @@ impl World {
             let old = chunk
                 .get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)
                 .ok_or(zerqon_world::WorldError::OutOfBounds)?;
-            if old != block
-                && chunk
-                    .block_entity(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)
-                    .is_some()
-            {
-                return Err(zerqon_world::WorldError::Storage(
-                    "Break containers by hand before replacing them".into(),
-                ));
+            if old != block {
+                chunk.set_block_entity(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8, None)?;
             }
             if let Some(kind) = data.container_key(block)
                 && chunk
@@ -2237,12 +2304,6 @@ impl Generator {
     }
     fn persistent(self) -> bool {
         !matches!(self, Self::Flat)
-    }
-    pub(crate) fn normal(self) -> Option<NormalGenerator> {
-        match self {
-            Self::Normal(generator) => Some(generator),
-            _ => None,
-        }
     }
     fn encode(
         self,
@@ -2390,6 +2451,9 @@ fn spawn_world_sync(
                 let Some(store) = store.upgrade() else {
                     return;
                 };
+                if !store.autosave() {
+                    continue;
+                }
                 if let Err(error) = store.sync() {
                     tracing::error!(%error, "World sync failed; stopping to protect saved data");
                     fail_world(&failed, &shutdown);
@@ -2453,7 +2517,7 @@ mod authorization_tests {
             )
             .await
             .unwrap();
-        assert_eq!(reply, vec!["Permission denied"]);
+        assert_eq!(reply, vec![commands::DENIED]);
         assert!(!*receiver.borrow());
     }
 
@@ -2514,7 +2578,7 @@ mod authorization_tests {
         };
         assert_eq!(
             state.command(source, "stop").await.unwrap(),
-            vec!["Permission denied"]
+            vec![commands::DENIED]
         );
         assert_eq!(
             state
@@ -2522,7 +2586,7 @@ mod authorization_tests {
                 .await
                 .unwrap_err()
                 .to_string(),
-            "Permission denied"
+            "I'm sorry, but you do not have permission to perform this command."
         );
         assert!(!*receiver.borrow());
         assert!(state.is_operator(Uuid::from_u128(1)));

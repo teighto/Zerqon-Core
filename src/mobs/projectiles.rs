@@ -7,7 +7,7 @@ use crate::{
     players::ranged::ArrowHit,
 };
 use zerqon_blocks::{Aabb, Position};
-use zerqon_inventory::ArrowAmmo;
+use zerqon_inventory::{ArrowAmmo, ItemStack};
 use zerqon_protocol::codec::put_varint;
 mod fireworks;
 
@@ -18,6 +18,7 @@ type Packets = HashMap<Observer, Vec<Bytes>>;
 enum Source {
     Mob(MobKind),
     Player { uuid: Uuid, name: String, pvp: bool },
+    Dispenser,
 }
 
 pub(super) struct Arrow {
@@ -32,12 +33,17 @@ pub(super) struct Arrow {
     viewers: HashSet<Observer>,
     ammo: ArrowAmmo,
     critical: bool,
-    crossbow: bool,
+    /// The crossbow that shot it.
+    crossbow: Option<ItemStack>,
     flame: bool,
     punch: u8,
     pierce: u8,
     power: u8,
+    /// Of what the shooter held in the main hand.
+    looting: u8,
     hit: Vec<i32>,
+    /// Mobs that this very arrow killed.
+    killed: Vec<Being>,
     recovery: Option<Recovery>,
     collector: Option<Observer>,
     rocket: Option<fireworks::Flight>,
@@ -74,6 +80,7 @@ impl Mobs {
             draw.pierce,
             draw.power,
         );
+        let weapon = draw.weapon().clone();
         let (start_aim, packet_aim) = (draw.source.angles, draw.angles);
         let Some((source, ammo, mut recovery)) = inventory.spend_draw(draw).await? else {
             return Ok(());
@@ -83,6 +90,7 @@ impl Mobs {
         } else {
             source.angles
         };
+        let looting = self.players.weapon_of(owner.0)?.looting;
         let [yaw, pitch] = aim.map(|a| f64::from(a).to_radians());
         let speed = if crossbow {
             f64::from(3.15_f32)
@@ -129,12 +137,14 @@ impl Mobs {
                 viewers: HashSet::new(),
                 ammo,
                 critical: force >= 1.,
-                crossbow,
+                crossbow: crossbow.then(|| weapon.clone()),
                 flame,
                 punch,
                 pierce,
                 power,
+                looting,
                 hit: Vec::new(),
+                killed: Vec::new(),
                 // Only one projectile per transaction cost an arrow.
                 recovery: recovery.take(),
                 collector: None,
@@ -142,6 +152,12 @@ impl Mobs {
             });
         }
         drop(live);
+        let used = inventory.item_key(&weapon)?;
+        self.players
+            .tell(owner.0, Deed::Count("minecraft:used", used, 1));
+        if crossbow {
+            self.players.tell(owner.0, Deed::Shot(weapon));
+        }
         let (name, pitch) = if crossbow {
             ("minecraft:item.crossbow.shoot", 1.)
         } else {
@@ -151,6 +167,27 @@ impl Mobs {
             )
         };
         self.players.bow_sound(owner, name, pitch)?;
+        Ok(())
+    }
+
+    pub(crate) async fn dispense_arrow(
+        &self,
+        ammo: ArrowAmmo,
+        recovery: Recovery,
+        position: Point,
+        velocity: Point,
+    ) -> Result<()> {
+        let _serial = self.serial.lock().await;
+        let mut live = self.live.lock().map_err(|_| "mob lock poisoned")?;
+        if live.arrows.len() >= MAX_ARROWS {
+            return Err("Too many arrows in flight".into());
+        }
+        // The kind of a mob arrow is only read from its source, replaced here.
+        let mut arrow = Arrow::mob(self.ids.next()?, 0, MobKind::Skeleton, position, velocity);
+        arrow.source = Source::Dispenser;
+        arrow.ammo = ammo;
+        arrow.recovery = Some(recovery);
+        live.arrows.push(arrow);
         Ok(())
     }
 
@@ -218,6 +255,11 @@ impl Mobs {
 }
 
 impl Arrow {
+    /// The team of the shooter does not hurt its own.
+    fn spares(&self, players: &WorldPlayers, target: i32) -> bool {
+        matches!(&self.source, Source::Player { uuid, .. } if players.allies(*uuid, target))
+    }
+
     pub(super) fn mob(
         id: i32,
         owner: i32,
@@ -237,12 +279,14 @@ impl Arrow {
             viewers: HashSet::new(),
             ammo: ArrowAmmo::Normal,
             critical: false,
-            crossbow: false,
+            crossbow: None,
             flame: false,
             punch: 0,
             pierce: 0,
             power: 0,
+            looting: 0,
             hit: Vec::new(),
+            killed: Vec::new(),
             recovery: None,
             collector: None,
             rocket: None,
@@ -257,7 +301,7 @@ impl Arrow {
     }
 
     fn hit_sound(&self, packets: &mut Packets) {
-        let name = if self.crossbow {
+        let name = if self.crossbow.is_some() {
             "minecraft:item.crossbow.hit"
         } else {
             "minecraft:entity.arrow.hit"
@@ -337,6 +381,22 @@ impl Arrow {
     fn player_hit(&self, id: i32, players: &WorldPlayers) -> Result<bool> {
         let origin = std::array::from_fn(|i| self.position[i] - self.velocity[i]);
         let amount = self.damage();
+        let shot = |shooter, name| {
+            players.arrow_hit(
+                id,
+                ArrowHit {
+                    shooter,
+                    name,
+                    source: origin,
+                    velocity: self.velocity,
+                    damage: amount,
+                    punch: self.punch,
+                    piercing: self.pierce > 0,
+                    flame: self.flame,
+                    ammo: &self.ammo,
+                },
+            )
+        };
         match &self.source {
             Source::Mob(kind) => {
                 players.mob_attack_with_effect(
@@ -348,32 +408,42 @@ impl Arrow {
                 )?;
                 Ok(true)
             }
-            Source::Player { uuid, name, .. } => Ok(players.arrow_hit(
-                id,
-                ArrowHit {
-                    shooter: (*uuid, self.owner),
-                    name,
-                    source: origin,
-                    velocity: self.velocity,
-                    damage: amount,
-                    punch: self.punch,
-                    piercing: self.pierce > 0,
-                    flame: self.flame,
-                    ammo: &self.ammo,
-                },
-            )?),
+            Source::Player { uuid, name, .. } => Ok(shot((*uuid, self.owner), name)?),
+            Source::Dispenser => Ok(shot((Uuid::nil(), 0), "Arrow")?),
         }
     }
 
     fn mob_hit(
-        &self,
+        &mut self,
         id: i32,
+        players: &WorldPlayers,
         engine: &mut EntityWorld,
         changes: &mut Vec<EntityChange>,
     ) -> Result<bool> {
+        engine.set_weapon(zerqon_entities::Weapon {
+            by_player: matches!(self.source, Source::Player { .. }),
+            skeleton: matches!(self.source, Source::Mob(_)),
+            looting: self.looting,
+            ..Default::default()
+        });
+        let old = engine.get(id).cloned();
         let hit = engine.attacked(id, self.damage(), self.position, DamageCause::Arrow)?;
         if hit.is_empty() {
             return Ok(false);
+        }
+        if let (Source::Player { uuid, .. }, Some(old)) = (&self.source, old) {
+            let mut killed = None;
+            super::tell_hit(engine, &old, "minecraft:arrow", self.position, |deed| {
+                if let Deed::Killed { victim, .. } = &deed {
+                    killed = Some(victim.clone());
+                }
+                players.tell(*uuid, deed);
+            });
+            self.killed.extend(killed);
+            if let Some(weapon) = self.crossbow.clone().filter(|_| !self.killed.is_empty()) {
+                let victims = self.killed.clone();
+                players.tell(*uuid, Deed::Pierced { weapon, victims });
+            }
         }
         changes.extend(hit);
         if !engine.get(id).is_some_and(Mob::alive) {
@@ -456,7 +526,7 @@ impl Arrow {
             let hurt = if player {
                 self.player_hit(id, players)?
             } else {
-                self.mob_hit(id, engine, changes)?
+                self.mob_hit(id, players, engine, changes)?
             };
             self.hit.push(id);
             if hurt {
@@ -585,6 +655,7 @@ impl LiveMobs {
                             && !arrow.hit.contains(&player.id)
                             && let Some(&size) = targets.get(&player.id)
                             && let Some(t) = body_hit(start, end, pos, size)
+                            && !arrow.spares(players, player.id)
                         {
                             hits.push((t, player.id, true));
                         }

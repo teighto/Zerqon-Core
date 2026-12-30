@@ -89,33 +89,90 @@ pub struct GameData {
     configuration: Vec<Vec<u8>>,
     full_configuration: Option<Vec<Vec<u8>>>,
     block_flags: Vec<u8>,
+    /// In the order of their network identifiers.
+    biomes: Vec<String>,
     entity_types: BTreeMap<String, i32>,
     block_defaults: BTreeMap<String, u32>,
     menu_types: BTreeMap<String, i32>,
+    particle_types: BTreeMap<String, i32>,
     block_types: BTreeMap<String, i32>,
     block_entity_states: BTreeMap<u32, i32>,
-    container_types: [Option<i32>; 8],
+    block_tags: NamedTags,
+    biome_tags: NamedTags,
+    dialogs: BTreeMap<String, i32>,
+    item_tags: NamedTags,
+    container_types: [Option<i32>; 12],
+    songs: BTreeMap<String, Song>,
+}
+
+/// A song that a jukebox plays.
+#[derive(Clone, Copy, Debug)]
+pub struct Song {
+    /// The number that clients know it by.
+    pub id: i32,
+    /// How long the jukebox counts as playing.
+    pub ticks: u64,
+    /// The reading of a comparator.
+    pub signal: u8,
+}
+
+/// Every kind of block with slots that a player can look into.
+pub const STORAGE_KINDS: [&str; 12] = [
+    "minecraft:chest",
+    "minecraft:trapped_chest",
+    "minecraft:barrel",
+    "minecraft:furnace",
+    "minecraft:blast_furnace",
+    "minecraft:smoker",
+    "minecraft:brewing_stand",
+    "minecraft:hopper",
+    "minecraft:dispenser",
+    "minecraft:dropper",
+    "minecraft:shulker_box",
+    "minecraft:crafter",
+];
+
+/// The block entity type of a block, if it has one at all.
+fn block_entity_name(block: &str) -> &str {
+    let name = block.trim_start_matches("minecraft:");
+    match name {
+        "spawner" => "minecraft:mob_spawner",
+        "moving_piston" => "minecraft:piston",
+        "soul_campfire" => "minecraft:campfire",
+        "bee_nest" => "minecraft:beehive",
+        "suspicious_sand" | "suspicious_gravel" => "minecraft:brushable_block",
+        "repeating_command_block" | "chain_command_block" => "minecraft:command_block",
+        // This one is no wooden shelf and has a type of its own.
+        "piston" => "",
+        "chiseled_bookshelf" | "piston_head" => block,
+        _ if name.ends_with("_hanging_sign") => "minecraft:hanging_sign",
+        _ if name.ends_with("_sign") => "minecraft:sign",
+        _ if name.ends_with("_head") || name.ends_with("_skull") => "minecraft:skull",
+        _ if name.ends_with("_banner") => "minecraft:banner",
+        _ if name.ends_with("_shulker_box") => "minecraft:shulker_box",
+        _ if name.ends_with("_shelf") => "minecraft:shelf",
+        _ if name.ends_with("copper_chest") => "minecraft:chest",
+        _ if name.ends_with("copper_golem_statue") => "minecraft:copper_golem_statue",
+        _ => block,
+    }
 }
 
 impl GameData {
     pub fn container_key(&self, state: u32) -> Option<&'static str> {
         let kind = self.block_entity_type(state)?;
-        [
-            "minecraft:chest",
-            "minecraft:trapped_chest",
-            "minecraft:barrel",
-            "minecraft:furnace",
-            "minecraft:blast_furnace",
-            "minecraft:smoker",
-            "minecraft:brewing_stand",
-            "minecraft:hopper",
-        ]
-        .into_iter()
-        .zip(self.container_types)
-        .find_map(|(key, id)| (id == Some(kind)).then_some(key))
+        STORAGE_KINDS
+            .into_iter()
+            .zip(self.container_types)
+            .find_map(|(key, id)| (id == Some(kind)).then_some(key))
+    }
+    pub fn song(&self, name: &str) -> Option<Song> {
+        self.songs.get(name).copied()
     }
     pub fn menu_type(&self, name: &str) -> Option<i32> {
         self.menu_types.get(name).copied()
+    }
+    pub fn particle_type(&self, name: &str) -> Option<i32> {
+        self.particle_types.get(name).copied()
     }
     pub fn block_type(&self, name: &str) -> Option<i32> {
         self.block_types.get(name).copied()
@@ -123,8 +180,39 @@ impl GameData {
     pub fn block_entity_type(&self, state: u32) -> Option<i32> {
         self.block_entity_states.get(&state).copied()
     }
+    pub(crate) fn item_tag(&self, tag: &str) -> Option<&HashSet<String>> {
+        self.item_tags.get(tag)
+    }
+    /// The names of all blocks that a tag such as `minecraft:logs` holds.
+    pub(crate) fn block_tag(&self, tag: &str) -> Option<&HashSet<String>> {
+        self.block_tags.get(tag)
+    }
+    pub(crate) fn biome_tag(&self, tag: &str) -> Option<&HashSet<String>> {
+        self.biome_tags.get(tag)
+    }
+    /// Whether a biome has this name or stands in the tag of this name.
+    pub(crate) fn is_biome(&self, biome: &str, name: &str, tag: bool) -> bool {
+        if tag {
+            let biomes = self.biome_tags.get(name);
+            biomes.is_some_and(|biomes| biomes.contains(biome))
+        } else {
+            biome == name
+        }
+    }
+    pub(crate) fn dialog(&self, name: &str) -> Option<i32> {
+        self.dialogs.get(name).copied()
+    }
     pub fn entity_type(&self, name: &str) -> Option<i32> {
         self.entity_types.get(name).copied()
+    }
+
+    pub fn biome_names(&self) -> impl Iterator<Item = &str> {
+        self.biomes.iter().map(String::as_str)
+    }
+
+    pub fn biome_name(&self, id: i32) -> Option<&str> {
+        let name = self.biomes.get(usize::try_from(id).ok()?)?;
+        Some(name)
     }
 
     pub fn default_block_state(&self, name: &str) -> Option<u32> {
@@ -168,6 +256,7 @@ impl GameData {
             Ok(result)
         };
         let menu_types = ids("minecraft:menu")?;
+        let particle_types = ids("minecraft:particle_type")?;
         crate::entity_packets::install(crate::entity_packets::Registries {
             damage_types: registry_data
                 .registries
@@ -184,25 +273,75 @@ impl GameData {
                 .unwrap_or_default(),
             sounds: ids("minecraft:sound_event")?,
             items: ids("minecraft:item")?,
+            entity_types: ids("minecraft:entity_type")?,
         });
+        let mut songs = BTreeMap::new();
+        for (id, entry) in registry_data
+            .registries
+            .iter()
+            .filter(|registry| registry.name == "minecraft:jukebox_song")
+            .flat_map(|registry| (0..).zip(&registry.entries))
+        {
+            let number = |key: &str| entry.data.get(key).and_then(serde_json::Value::as_f64);
+            let (Some(seconds), Some(signal)) =
+                (number("length_in_seconds"), number("comparator_output"))
+            else {
+                continue;
+            };
+            let song = Song {
+                id,
+                // It ends one second after the last sound.
+                ticks: (seconds * 20.0).ceil() as u64 + 20,
+                signal: signal.clamp(0.0, 15.0) as u8,
+            };
+            songs.insert(entry.id.clone(), song);
+        }
         let block_types = ids("minecraft:block")?;
+        let named_tags = |registry: &str, ids: &BTreeMap<String, i32>| -> NamedTags {
+            let names: BTreeMap<i32, &String> = ids.iter().map(|(name, id)| (*id, name)).collect();
+            tags.registries
+                .iter()
+                .filter(|tags| tags.name == registry)
+                .flat_map(|registry| &registry.tags)
+                .map(|tag| {
+                    let names = tag.ids.iter().filter_map(|id| names.get(id));
+                    (
+                        tag.name.clone(),
+                        names.map(|name| (*name).clone()).collect(),
+                    )
+                })
+                .collect()
+        };
+        let block_tags = named_tags("minecraft:block", &block_types);
+        let item_tags = named_tags("minecraft:item", &ids("minecraft:item")?);
+        let synced = |name: &str| -> BTreeMap<String, i32> {
+            let registries = registry_data.registries.iter();
+            registries
+                .filter(|registry| registry.name == name)
+                .flat_map(|registry| {
+                    registry
+                        .entries
+                        .iter()
+                        .map(|entry| entry.id.clone())
+                        .zip(0..)
+                })
+                .collect()
+        };
+        let biome_tags = named_tags(
+            "minecraft:worldgen/biome",
+            &synced("minecraft:worldgen/biome"),
+        );
+        let dialogs = synced("minecraft:dialog");
         let block_entities = ids("minecraft:block_entity_type")?;
-        let container_types = [
-            "minecraft:chest",
-            "minecraft:trapped_chest",
-            "minecraft:barrel",
-            "minecraft:furnace",
-            "minecraft:blast_furnace",
-            "minecraft:smoker",
-            "minecraft:brewing_stand",
-            "minecraft:hopper",
-        ]
-        .map(|key| block_entities.get(key).copied());
+        let container_types = STORAGE_KINDS.map(|key| block_entities.get(key).copied());
         let block_entity_states = blocks
             .iter()
-            .filter_map(|(name, block)| block_entities.get(name).map(|id| (block, *id)))
+            .filter_map(|(name, block)| {
+                let id = block_entities.get(block_entity_name(name))?;
+                Some((block, *id))
+            })
             .flat_map(|(block, id)| block.states.iter().map(move |state| (state.id, id)))
-            .collect();
+            .collect::<BTreeMap<_, _>>();
         let mut entity_types = BTreeMap::new();
         let mut entity_ids = HashSet::new();
         for (name, entry) in &entity_registry.entries {
@@ -278,6 +417,9 @@ impl GameData {
                     ) << 2);
             }
         }
+        for state in block_entity_states.keys() {
+            block_flags[*state as usize] |= 8;
+        }
         let plains_biome = registry_id(
             &registry_data.registries,
             "minecraft:worldgen/biome",
@@ -317,8 +459,14 @@ impl GameData {
             .collect::<Result<_, DataError>>()?;
         Ok(Self {
             menu_types,
+            particle_types,
             block_types,
+            block_tags,
+            biome_tags,
+            dialogs,
+            item_tags,
             block_entity_states,
+            songs,
             container_types,
             flat,
             normal,
@@ -337,6 +485,18 @@ impl GameData {
             configuration,
             full_configuration,
             block_flags,
+            biomes: registry_data
+                .registries
+                .iter()
+                .find(|registry| registry.name == "minecraft:worldgen/biome")
+                .map(|registry| {
+                    registry
+                        .entries
+                        .iter()
+                        .map(|entry| entry.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
             entity_types,
             block_defaults,
         })
@@ -364,6 +524,12 @@ impl GameData {
             .is_some_and(|flags| flags & 2 != 0)
     }
 
+    /// Whether clients draw this block from more than its state.
+    pub fn has_block_entity(&self, state: u32) -> bool {
+        self.block_flags
+            .get(state as usize)
+            .is_some_and(|flags| flags & 8 != 0)
+    }
     pub fn has_fluid(&self, state: u32) -> bool {
         self.block_flags
             .get(state as usize)
@@ -429,13 +595,14 @@ fn normal_palette(
         if !leaves {
             return Ok(default.id);
         }
+        // Leaves fall when their log is gone, as those of the original do.
         let matching: Vec<_> = block
             .states
             .iter()
             .filter(|candidate| {
                 default.properties.iter().all(|(key, value)| {
                     let expected = match key.as_str() {
-                        "persistent" => "true",
+                        "persistent" => "false",
                         "distance" => "1",
                         _ => value.as_str(),
                     };
@@ -447,9 +614,7 @@ fn normal_palette(
             })
             .collect();
         let [leaf] = matching.as_slice() else {
-            return Err(invalid(format!(
-                "missing unique persistent leaf state for {name}"
-            )));
+            return Err(invalid(format!("missing unique leaf state for {name}")));
         };
         Ok(leaf.id)
     };
@@ -603,7 +768,11 @@ struct Registry {
 #[derive(Deserialize)]
 struct Entry {
     id: String,
+    #[serde(default)]
+    data: serde_json::Value,
 }
+/// What each tag holds, by name.
+type NamedTags = BTreeMap<String, HashSet<String>>;
 #[derive(Deserialize)]
 struct TagsFile {
     registries: Vec<RegistryTags>,

@@ -5,10 +5,7 @@ use crate::{
 };
 use std::{
     fs,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use uuid::Uuid;
 use zerqon_inventory::ItemCatalog;
@@ -44,7 +41,7 @@ pub struct PlayerStorage {
     world: Arc<WorldStore>,
     catalog: Arc<ItemCatalog>,
     world_uuid: Uuid,
-    default_survival: AtomicBool,
+    default_mode: Mutex<GameMode>,
 }
 
 impl PlayerStorage {
@@ -99,13 +96,22 @@ impl PlayerStorage {
             world,
             catalog,
             world_uuid,
-            default_survival: AtomicBool::new(default_mode == GameMode::Survival),
+            default_mode: Mutex::new(default_mode),
         })
     }
 
+    pub(crate) fn default_mode(&self) -> GameMode {
+        *self
+            .default_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub(crate) fn set_default_mode(&self, mode: GameMode) {
-        self.default_survival
-            .store(mode == GameMode::Survival, Ordering::Release);
+        *self
+            .default_mode
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = mode;
     }
 
     pub fn catalog(&self) -> &Arc<ItemCatalog> {
@@ -263,11 +269,12 @@ impl PlayerStorage {
         };
         let record = legacy.map_or_else(
             || {
-                PlayerRecord::new(if self.default_survival.load(Ordering::Acquire) {
-                    GameMode::Survival
-                } else {
-                    GameMode::Creative
-                })
+                PlayerRecord::new(
+                    *self
+                        .default_mode
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()),
+                )
             },
             PlayerRecord::from_legacy,
         );

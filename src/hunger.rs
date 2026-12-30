@@ -21,6 +21,9 @@ impl Default for Hunger {
 }
 
 impl Hunger {
+    pub fn exhaustion(self) -> f32 {
+        self.exhaustion
+    }
     pub fn valid(self) -> bool {
         self.level <= 20
             && (0.0..=f32::from(self.level)).contains(&self.saturation)
@@ -28,9 +31,9 @@ impl Hunger {
             && self.timer < 80
     }
 
-    pub fn peaceful_tick(&mut self, health: &mut f32, tick: u64) {
-        if *health < 20.0 && tick.is_multiple_of(20) {
-            *health = (*health + 1.0).min(20.0);
+    pub fn peaceful_tick(&mut self, health: &mut f32, max: f32, tick: u64) {
+        if *health < max && tick.is_multiple_of(20) {
+            *health = (*health + 1.0).min(max);
         }
         if self.level < 20 && tick.is_multiple_of(10) {
             self.level += 1;
@@ -46,9 +49,16 @@ impl Hunger {
         self.saturation = (self.saturation + food.saturation).min(f32::from(self.level));
     }
 
+    /// A slice of cake.
+    pub fn eat_cake(&mut self) {
+        self.level = self.level.saturating_add(2).min(20);
+        self.saturation = (self.saturation + 0.4).min(f32::from(self.level));
+    }
+
     pub fn tick(
         &mut self,
         health: &mut f32,
+        max: f32,
         difficulty: crate::config::Difficulty,
         regenerate: bool,
     ) {
@@ -61,12 +71,12 @@ impl Hunger {
                 self.level = self.level.saturating_sub(1);
             }
         }
-        if regenerate && *health < 20.0 && self.level >= 18 {
+        if regenerate && *health < max && self.level >= 18 {
             self.timer += 1;
             let fast = self.level == 20 && self.saturation > 0.0;
             if self.timer >= if fast { 10 } else { 80 } {
                 let cost = if fast { self.saturation.min(6.0) } else { 6.0 };
-                *health = (*health + cost / 6.0).min(20.0);
+                *health = (*health + cost / 6.0).min(max);
                 self.exhaust(cost);
                 self.timer = 0;
             }

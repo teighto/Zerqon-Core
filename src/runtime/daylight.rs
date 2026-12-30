@@ -203,6 +203,15 @@ impl Daylight {
             sleepers: Default::default(),
         })
     }
+    /// The time of the day with the strength of rain and thunder.
+    pub(super) fn sky(&self) -> (i64, [f32; 2]) {
+        let weather = self.clock.weather;
+        let levels = [weather.rain_level, weather.thunder_level];
+        (
+            self.clock.solar % DAY,
+            levels.map(|level| f32::from(level) / 100.0),
+        )
+    }
     fn dark(&self) -> bool {
         (12542..23460).contains(&(self.clock.solar % DAY))
             || self.clock.weather.raining && self.clock.weather.thundering
@@ -263,20 +272,49 @@ impl World {
         let night = (13_000..23_000).contains(&(day.clock.solar % DAY));
         Ok((night, !day.dark()))
     }
-    pub(crate) fn rain_at(&self, x: i32, z: i32) -> Result<bool> {
+    /// Rain, not snow, falls on this block if the sky above it is open.
+    pub(crate) fn rain_at(&self, x: i32, y: i32, z: i32) -> Result<bool> {
         Ok(self.dimension == zerqon_world::Dimension::Overworld
             && self.day()?.clock.weather.raining
-            && self
-                .generator
-                .normal()
-                .zip(self.data.normal)
-                .is_none_or(|(g, p)| {
-                    let biome = g.biome_at(i64::from(x), i64::from(z));
-                    biome != p.desert
-                }))
+            && self.climate_at(x, z).rains(y))
+    }
+    pub(crate) fn climate_at(&self, x: i32, z: i32) -> crate::climate::Biome {
+        let name = self.data.biome_name(self.biome_at(x, z));
+        crate::climate::Biome::of(name.unwrap_or("plains"))
     }
     pub(crate) fn weather_packets(&self) -> Result<[Vec<u8>; 3]> {
         Ok(self.day()?.clock.weather.packets())
+    }
+    pub(super) fn sky_state(&self) -> Result<serde_json::Value> {
+        let clock = self.day()?.clock;
+        let weather = clock.weather;
+        Ok(serde_json::json!({
+            "time": clock.solar,
+            "game_time": clock.game,
+            "rain": weather.raining,
+            "thunder": weather.raining && weather.thundering,
+            "weather_ticks": weather.rain_timer,
+        }))
+    }
+    /// How much of the light of the sky the night and the weather take.
+    pub(super) fn sky_dim(&self) -> Result<u8> {
+        if !self.dimension.has_skylight() {
+            return Ok(0);
+        }
+        let clock = self.day()?.clock;
+        let time = clock.solar.rem_euclid(DAY) as f32;
+        let ramp = |from: f32, to: f32| ((time - from) / (to - from)).clamp(0.0, 1.0);
+        // It darkens in the evening and brightens around the new day.
+        let night =
+            1.0 - ramp(-1670.0, 133.0) + ramp(11_867.0, 13_670.0) - ramp(22_330.0, 24_133.0);
+        let weather = |level: u8| 1.0 - f32::from(level) / 100.0 * 5.0 / 16.0;
+        let light = (1.0 - night)
+            * weather(clock.weather.rain_level)
+            * weather(clock.weather.thunder_level);
+        Ok((11.0 * (1.0 - light)) as u8)
+    }
+    pub(super) fn eyeblossoms_open(&self) -> Result<bool> {
+        Ok((12_600..23_401).contains(&self.day()?.clock.solar.rem_euclid(DAY)))
     }
     pub(super) fn raining(&self) -> Result<bool> {
         Ok(self.day()?.clock.weather.raining)
@@ -287,14 +325,32 @@ impl World {
             .map_err(|_| "World clock lock poisoned".into())
     }
     pub(crate) fn time_packet(&self) -> Result<Vec<u8>> {
+        self.clock_packet(None)
+    }
+    /// The clock as one player sees it. A plugin can give it another time.
+    pub(crate) fn time_packet_of(&self, viewer: Uuid) -> Result<Vec<u8>> {
+        let solar = self.day()?.clock.solar;
+        self.clock_packet(self.players.time_of(viewer, solar))
+    }
+    pub(crate) fn broadcast_time(&self) -> Result<()> {
+        if !self.players.anyone_has_time() {
+            return Ok(self.players.broadcast(self.time_packet()?.into())?);
+        }
+        let mut batches = Vec::new();
+        for player in self.players.snapshots()? {
+            let packet = bytes::Bytes::from(self.time_packet_of(player.uuid)?);
+            batches.push((player.uuid, player.id, vec![packet]));
+        }
+        Ok(self.players.dispatch_batches(batches)?)
+    }
+    fn clock_packet(&self, own: Option<(i64, bool)>) -> Result<Vec<u8>> {
         let clock = self.day()?.clock;
-        let mut packet=crate::packets::world_time(
-            clock.game,
-            clock.solar,
-            self.data.overworld_clock,
-        );
-        if self.data.overworld_clock.is_some() && !self.players.rules().enabled(super::rules::Rule::Time){
-            let speed=packet.len()-4;
+        let (solar, stopped) = own.unwrap_or((clock.solar, false));
+        let mut packet = crate::packets::world_time(clock.game, solar, self.data.overworld_clock);
+        if self.data.overworld_clock.is_some()
+            && (stopped || !self.players.rules().enabled(super::rules::Rule::Time))
+        {
+            let speed = packet.len() - 4;
             packet[speed..].copy_from_slice(&0f32.to_be_bytes());
         }
         Ok(packet)
@@ -350,36 +406,9 @@ impl World {
                     (0, 0),
                 ] {
                     let (x, y, z) = (base[0] + dx, base[1] + dy, base[2] + dz);
-                    let Some(floor) =
-                        read([x, y - 1, z]).and_then(|id| rules.state(StateId(id)).ok())
-                    else {
-                        continue;
-                    };
-                    let clear = |pos| {
-                        read(pos)
-                            .and_then(|id| rules.state(StateId(id)).ok())
-                            .is_some_and(|s| s.is_air())
-                    };
-                    if !floor.has_fluid()
-                        && !matches!(
-                            floor.key(),
-                            "minecraft:magma_block"
-                                | "minecraft:cactus"
-                                | "minecraft:campfire"
-                                | "minecraft:soul_campfire"
-                        )
-                        && floor.collision().is_ok_and(|shapes| {
-                            shapes.iter().any(|s| {
-                                s.max[1] == 1.0
-                                    && s.min[0] <= 0.2
-                                    && s.max[0] >= 0.8
-                                    && s.min[2] <= 0.2
-                                    && s.max[2] >= 0.8
-                            })
-                        })
-                        && clear([x, y, z])
-                        && clear([x, y + 1, z])
-                    {
+                    let block =
+                        |dy| read([x, y + dy, z]).and_then(|id| rules.state(StateId(id)).ok());
+                    if super::anchor::standable(block) {
                         return Ok(Some(Position {
                             xyz: [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5],
                             yaw: ((head[2] - z) as f32)
@@ -412,7 +441,7 @@ pub(crate) async fn command(state: &State, args: &[String], level: u8) -> Result
         return Ok(vec![format!("{field}: {value}")]);
     }
     if level < 2 {
-        return Ok(vec!["Permission denied".into()]);
+        return Ok(vec![super::commands::DENIED.into()]);
     }
     let [verb, value] = args else {
         return Ok(vec![
@@ -455,11 +484,11 @@ pub(crate) async fn command(state: &State, args: &[String], level: u8) -> Result
             }
             let time = day.clock.solar;
             drop(day);
-            handle.players.broadcast(handle.time_packet()?.into())?;
+            handle.broadcast_time()?;
             Ok(time)
         })
         .await?;
-    Ok(vec![format!("Set world time to {time}")])
+    Ok(vec![format!("Set the time to {time}")])
 }
 
 pub(crate) async fn wake(state: &State, uuid: Uuid, id: i32) -> Result<()> {
@@ -524,7 +553,7 @@ pub(crate) async fn weather_command(
     level: u8,
 ) -> Result<Vec<String>> {
     if level < 2 {
-        return Ok(vec!["Permission denied".into()]);
+        return Ok(vec![super::commands::DENIED.into()]);
     }
     let (mode, span) = match args {
         [mode] => (mode, None),
@@ -590,18 +619,37 @@ pub(crate) async fn weather_command(
             Ok(())
         })
         .await?;
-    Ok(vec![format!("Weather set to {mode}")])
+    Ok(vec![format!(
+        "Set the weather to {}",
+        if mode == "thunder" {
+            "rain & thunder"
+        } else {
+            mode
+        }
+    )])
 }
 
 pub(crate) async fn tick(state: &State, tick: u64) -> Result<()> {
     let Some(world) = &state.world else {
         return Ok(());
     };
+    for dimension in zerqon_world::Dimension::ALL {
+        if let Some(world) = state.world_in(dimension) {
+            world.border_tick();
+            if tick.is_multiple_of(20) {
+                world.keep_forced().await?;
+            }
+        }
+    }
+    let mut storm = false;
     let sleepers = {
         let mut day = world.day()?;
         let previous = day.clock.weather;
-        if state.players.rules.enabled(super::rules::Rule::Weather){day.clock.weather.tick();}
+        if state.players.rules.enabled(super::rules::Rule::Weather) {
+            day.clock.weather.tick();
+        }
         let weather = day.clock.weather;
+        storm |= weather.raining && weather.thunder_level >= 90;
         if previous.raining != weather.raining {
             world.players.broadcast(
                 crate::packets::game_event(if weather.raining { 1 } else { 2 }, 0.0).into(),
@@ -618,13 +666,18 @@ pub(crate) async fn tick(state: &State, tick: u64) -> Result<()> {
             }
         }
         day.clock.game = day.clock.game.saturating_add(1).min(MAX_TIME);
-        if state.players.rules.enabled(super::rules::Rule::Time){day.clock.solar = day.clock.solar.saturating_add(1).min(MAX_TIME);}
+        if state.players.rules.enabled(super::rules::Rule::Time) {
+            day.clock.solar = day.clock.solar.saturating_add(1).min(MAX_TIME);
+        }
         if tick.is_multiple_of(5) {
             day.sleepers.clone()
         } else {
             BTreeMap::new()
         }
     };
+    if storm && let Err(error) = state.storm(world).await {
+        tracing::warn!(%error, "The thunderstorm failed to strike");
+    }
     let mut skipped = false;
     if !sleepers.is_empty() {
         let mut wake_list = Vec::new();
@@ -671,8 +724,11 @@ pub(crate) async fn tick(state: &State, tick: u64) -> Result<()> {
                 }
             }
             tracing::trace!(living, ready, "Sleep check");
-            let needed=(living*state.players.rules.get(super::rules::Rule::Sleep)as usize).div_ceil(100).max(1);
-            if living > 0 && ready>=needed {
+            let needed = (living
+                * state.players.rules.get(super::rules::Rule::Sleep).max(0) as usize)
+                .div_ceil(100)
+                .max(1);
+            if living > 0 && ready >= needed {
                 let mut day = world.day()?;
                 day.clock.solar = ((day.clock.solar / DAY + 1) * DAY).min(MAX_TIME);
                 if day.clock.weather.raining {
@@ -690,10 +746,15 @@ pub(crate) async fn tick(state: &State, tick: u64) -> Result<()> {
         }
     }
     if skipped || tick.is_multiple_of(20) {
-        world.players.broadcast(world.time_packet()?.into())?;
+        world.broadcast_time()?;
     }
     if skipped || tick.is_multiple_of(1200) {
         world.save_clock().await?;
+        for dimension in zerqon_world::Dimension::ALL {
+            if let Some(world) = state.world_in(dimension) {
+                world.save_border().await?;
+            }
+        }
     }
     Ok(())
 }

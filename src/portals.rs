@@ -185,11 +185,11 @@ pub async fn destination(
     from: Dimension,
     kind: PortalKind,
     position: Position,
-    respawn: Position,
+    respawn: (Dimension, Position),
 ) -> Result<Option<(Dimension, Position)>> {
     match kind {
         PortalKind::End => match from {
-            Dimension::End => Ok(Some((Dimension::Overworld, respawn))),
+            Dimension::End => Ok(Some(respawn)),
             _ => {
                 let Some(end) = state.world_in(Dimension::End) else {
                     return Ok(None);

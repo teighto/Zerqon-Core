@@ -8,8 +8,15 @@ pub const CAP_SERVER_SNAPSHOT: u64 = 1 << 1;
 pub const CAP_ONLINE_PLAYERS: u64 = 1 << 2;
 pub const CAP_PLAYER: u64 = 1 << 3;
 pub const CAP_WORLDS: u64 = 1 << 4;
-pub const READ_CAPABILITIES: u64 =
-    CAP_CONTEXT | CAP_SERVER_SNAPSHOT | CAP_ONLINE_PLAYERS | CAP_PLAYER | CAP_WORLDS;
+pub const CAP_BLOCK: u64 = 1 << 5;
+pub const CAP_STORAGE: u64 = 1 << 6;
+pub const READ_CAPABILITIES: u64 = CAP_CONTEXT
+    | CAP_SERVER_SNAPSHOT
+    | CAP_ONLINE_PLAYERS
+    | CAP_PLAYER
+    | CAP_WORLDS
+    | CAP_BLOCK
+    | CAP_STORAGE;
 pub const MAX_NATIVE_CONTEXT_BYTES: usize = 256;
 pub const MAX_NATIVE_TOTAL_REQUEST_BYTES: usize = 1_048_576;
 pub const MAX_NATIVE_CONTEXT_COPY_BYTES: usize = 65_536;
@@ -31,6 +38,17 @@ pub enum NativeQuery {
         session_id: Option<i32>,
     },
     Worlds,
+    /// The block state at a position, such as `minecraft:oak_log[axis=y]`.
+    Block {
+        dimension: String,
+        x: i32,
+        y: i32,
+        z: i32,
+    },
+    /// A value this plugin saved with `StorageSet`.
+    Storage {
+        key: String,
+    },
 }
 
 impl<'de> Deserialize<'de> for NativeQuery {
@@ -46,12 +64,23 @@ impl<'de> Deserialize<'de> for NativeQuery {
                 session_id: Option<i32>,
             },
             Worlds {},
+            Block {
+                dimension: String,
+                x: i32,
+                y: i32,
+                z: i32,
+            },
+            Storage {
+                key: String,
+            },
         }
         Ok(match WireQuery::deserialize(deserializer)? {
             WireQuery::ServerSnapshot {} => Self::ServerSnapshot,
             WireQuery::OnlinePlayers {} => Self::OnlinePlayers,
             WireQuery::Player { uuid, session_id } => Self::Player { uuid, session_id },
             WireQuery::Worlds {} => Self::Worlds,
+            WireQuery::Block { dimension, x, y, z } => Self::Block { dimension, x, y, z },
+            WireQuery::Storage { key } => Self::Storage { key },
         })
     }
 }
@@ -63,6 +92,8 @@ impl NativeQuery {
             Self::OnlinePlayers => CAP_ONLINE_PLAYERS,
             Self::Player { .. } => CAP_PLAYER,
             Self::Worlds => CAP_WORLDS,
+            Self::Block { .. } => CAP_BLOCK,
+            Self::Storage { .. } => CAP_STORAGE,
         }
     }
 
@@ -79,6 +110,14 @@ impl NativeQuery {
             Self::Player { uuid, session_id } => {
                 !uuid.is_nil() && session_id.is_none_or(|session| session > 0)
             }
+            Self::Block {
+                dimension, x, z, ..
+            } => {
+                native_key(dimension)
+                    && x.unsigned_abs() <= 30_000_000
+                    && z.unsigned_abs() <= 30_000_000
+            }
+            Self::Storage { key } => crate::storage_key(key),
             _ => true,
         }
     }
@@ -220,6 +259,8 @@ pub enum NativeQueryValue {
     OnlinePlayers { players: Vec<NativePlayer> },
     Player { player: Option<NativePlayer> },
     Worlds { worlds: Vec<NativeWorld> },
+    Block { block: String },
+    Storage { stored: Option<String> },
 }
 
 impl<'de> Deserialize<'de> for NativeQueryValue {
@@ -255,6 +296,12 @@ impl<'de> Deserialize<'de> for NativeQueryValue {
                             .next_value_seed(BoundedSequence::<NativeWorld, MAX_QUERY_WORLDS>(
                                 PhantomData,
                             ))?,
+                    },
+                    "block" => NativeQueryValue::Block {
+                        block: map.next_value()?,
+                    },
+                    "stored" => NativeQueryValue::Storage {
+                        stored: map.next_value()?,
                     },
                     "server_version" | "minecraft_version" | "protocol" | "max_players"
                     | "online_players" | "tick" => {
@@ -396,6 +443,12 @@ impl NativeQueryValue {
                         world.valid() && uuids.insert(world.uuid) && keys.insert(&world.key)
                     })
             }
+            (Self::Block { block }, NativeQuery::Block { .. }) => {
+                !block.is_empty() && block.len() <= 1024 && !block.chars().any(char::is_control)
+            }
+            (Self::Storage { stored }, NativeQuery::Storage { .. }) => stored
+                .as_ref()
+                .is_none_or(|text| text.len() <= crate::MAX_STORAGE_VALUE_BYTES),
             _ => false,
         }
     }
@@ -430,17 +483,11 @@ impl NativeEventContext {
                     && self.player.name == *sender
                     && self.player.operator == *operator
             }
-            Event::PlayerJoin { uuid, name } => {
+            event => event.player().is_some_and(|(uuid, name)| {
                 self.player.online
-                    && self.player.name == *name
+                    && self.player.name == name
                     && Uuid::parse_str(uuid).ok() == Some(self.player.uuid)
-            }
-            Event::PlayerQuit { uuid, name } => {
-                self.player.online
-                    && self.player.name == *name
-                    && Uuid::parse_str(uuid).ok() == Some(self.player.uuid)
-            }
-            _ => false,
+            }),
         }
     }
 }
@@ -542,7 +589,10 @@ impl NativeCallbackContext {
             return false;
         }
         match (&self.source, event) {
-            (NativeSource::Server, Event::Enable { .. } | Event::Disable | Event::Tick { .. })
+            (
+                NativeSource::Server,
+                Event::Enable { .. } | Event::Disable | Event::Tick { .. } | Event::Timer { .. },
+            )
             | (
                 NativeSource::Console,
                 Event::Command {
@@ -557,15 +607,9 @@ impl NativeCallbackContext {
                     ..
                 },
             ) => true,
-            (
-                NativeSource::Player { uuid, .. },
-                Event::PlayerJoin {
-                    uuid: event_uuid, ..
-                }
-                | Event::PlayerQuit {
-                    uuid: event_uuid, ..
-                },
-            ) => Uuid::parse_str(event_uuid).ok() == Some(*uuid),
+            (NativeSource::Player { uuid, .. }, event) => event
+                .player()
+                .is_some_and(|(player, _)| Uuid::parse_str(player).ok() == Some(*uuid)),
             _ => false,
         }
     }

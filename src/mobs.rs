@@ -1,5 +1,7 @@
 use crate::{
-    Result, entity_packets,
+    Result,
+    deeds::{Being, Blow, Deed},
+    entity_packets,
     game_data::GameData,
     mob_store,
     players::{EntityIds, PacketBatch, PlayerSnapshot, WorldPlayers},
@@ -35,8 +37,11 @@ pub struct Mobs {
     ids: Arc<EntityIds>,
     live: Arc<Mutex<LiveMobs>>,
     serial: tokio::sync::Mutex<()>,
-    explosions: Mutex<Vec<[f64; 3]>>,
+    explosions: Mutex<Vec<Explosion>>,
+    landings: Mutex<Vec<([i32; 3], f64)>>,
 }
+/// Where a creeper blew up, and the creeper as plugins read it.
+type Explosion = ([f64; 3], serde_json::Value);
 type Observer = (Uuid, i32);
 type Dispatch = Vec<(Uuid, i32, PacketBatch)>;
 #[derive(Default)]
@@ -51,14 +56,58 @@ struct LiveMobs {
     last_head: BTreeMap<i32, u8>,
     arrows: Vec<Arrow>,
     dirty: bool,
+    /// Who fed an animal last.
+    feeders: HashMap<i32, Uuid>,
 }
 
-mod projectiles;
 mod effects;
 mod eggs;
 mod husbandry;
+mod projectiles;
+mod rewards;
 pub(crate) use eggs::EggTarget;
 use projectiles::Arrow;
+
+/// Tells what a hit did to a mob, if it did anything.
+fn tell_hit(
+    engine: &EntityWorld,
+    old: &Mob,
+    cause: &str,
+    from: [f64; 3],
+    mut tell: impl FnMut(Deed),
+) {
+    let now = engine.get(old.id);
+    let left = now.map_or(0.0, |mob| mob.health);
+    if !old.alive() || left >= old.health {
+        return;
+    }
+    let shot = cause == "minecraft:arrow";
+    let player = Being::player(from);
+    let blow = Blow {
+        cause: cause.to_owned(),
+        direct: Some(if shot {
+            Being {
+                kind: cause.to_owned(),
+                at: from,
+                ..Being::default()
+            }
+        } else {
+            player.clone()
+        }),
+        source: Some(player),
+        dealt: old.health - left,
+        taken: old.health - left,
+        blocked: false,
+    };
+    let victim = Being::mob(now.unwrap_or(old));
+    tell(Deed::Hurt {
+        victim: victim.clone(),
+        blow: blow.clone(),
+    });
+    if !now.is_some_and(Mob::alive) {
+        tell(Deed::Killed { victim, blow });
+    }
+}
 
 pub fn display_name(kind: MobKind) -> &'static str {
     match kind {
@@ -96,6 +145,53 @@ fn voice_name(mob: &Mob, event: &str) -> String {
 
 fn voice_pitch(mob: &Mob) -> f32 {
     (noise() - noise()) * 0.2 + if mob.is_baby() { 1.5 } else { 1.0 }
+}
+
+/// A mob as Bukkit plugins read it.
+pub(crate) fn plugin_entity(mob: &Mob) -> serde_json::Value {
+    let [width, height] = mob.dimensions();
+    let mut view = serde_json::json!({
+        "uuid": mob.uuid, "id": mob.id, "type": mob.kind.identifier(),
+        "x": mob.position[0], "y": mob.position[1], "z": mob.position[2],
+        "motion_x": mob.velocity[0], "motion_y": mob.velocity[1], "motion_z": mob.velocity[2],
+        "yaw": mob.yaw, "pitch": mob.pitch, "on_ground": mob.on_ground,
+        "health": mob.health, "max_health": mob.kind.maximum_health(),
+        "width": width, "height": height, "age": mob.age, "fire": mob.fire_ticks,
+        "fall_distance": mob.fall_distance, "aggressive": mob.aggressive,
+        "sheared": mob.sheared,
+    });
+    if mob.kind == MobKind::Sheep {
+        view["color"] = dye_name(mob.coat).into();
+    }
+    view
+}
+
+/// Dye colors in the order of their identifiers.
+const DYES: [&str; 16] = [
+    "white",
+    "orange",
+    "magenta",
+    "light_blue",
+    "yellow",
+    "lime",
+    "pink",
+    "gray",
+    "light_gray",
+    "cyan",
+    "purple",
+    "blue",
+    "brown",
+    "green",
+    "red",
+    "black",
+];
+
+fn dye_name(id: u8) -> &'static str {
+    DYES[usize::from(id & 15)]
+}
+
+pub(crate) fn dye_id(name: &str) -> Option<u8> {
+    DYES.iter().position(|dye| *dye == name).map(|id| id as u8)
 }
 
 fn voice_volume(mob: &Mob) -> f32 {
@@ -160,59 +256,31 @@ fn noise() -> f32 {
     (Uuid::new_v4().as_u128() as u32) as f32 / u32::MAX as f32
 }
 
-pub fn weapon(item: Option<&str>) -> (f32, f32) {
-    let Some(item) = item else {
-        return (1.0, 4.0);
-    };
-    let name = item.strip_prefix("minecraft:").unwrap_or(item);
-    let tier = |prefix: &str| -> Option<usize> {
-        [
-            "wooden",
-            "golden",
-            "stone",
-            "copper",
-            "iron",
-            "diamond",
-            "netherite",
-        ]
-        .iter()
-        .position(|material| prefix == *material)
-    };
-    let Some((material, tool)) = name.rsplit_once('_') else {
-        return match name {
-            "trident" => (9.0, 1.1),
-            "mace" => (6.0, 0.6),
-            _ => (1.0, 4.0),
-        };
-    };
-    let Some(index) = tier(material) else {
-        return (1.0, 4.0);
-    };
-    match tool {
-        "sword" => ([4.0, 4.0, 5.0, 5.0, 6.0, 7.0, 8.0][index], 1.6),
-        "axe" => (
-            [7.0, 7.0, 9.0, 9.0, 9.0, 9.0, 10.0][index],
-            [0.8, 1.0, 0.8, 0.8, 0.9, 1.0, 1.0][index],
-        ),
-        "pickaxe" => ([2.0, 2.0, 3.0, 3.0, 4.0, 5.0, 6.0][index], 1.2),
-        "shovel" => ([2.5, 2.5, 3.5, 3.5, 4.5, 5.5, 6.5][index], 1.0),
-        "hoe" => (1.0, [1.0, 1.0, 2.0, 2.0, 3.0, 4.0, 4.0][index]),
-        _ => (1.0, 4.0),
-    }
-}
-
 impl Mobs {
     pub(crate) fn active_count(&self) -> Option<usize> {
         self.live.try_lock().ok().map(|live| live.engine.len())
     }
 
-    pub(crate) fn take_explosions(&self) -> Result<Vec<[f64; 3]>> {
+    pub(crate) fn plugin_view(&self) -> Result<Vec<serde_json::Value>> {
+        let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
+        Ok(live.engine.entities().map(plugin_entity).collect())
+    }
+
+    pub(crate) fn take_explosions(&self) -> Result<Vec<Explosion>> {
         Ok(std::mem::take(
             &mut *self
                 .explosions
                 .lock()
                 .map_err(|_| "mob explosion lock poisoned")?,
         ))
+    }
+    pub(crate) fn world(&self) -> &Arc<World> {
+        &self.world
+    }
+    /// Where something heavy came down, and from how high.
+    pub(crate) fn take_landings(&self) -> Result<Vec<([i32; 3], f64)>> {
+        let mut landings = self.landings.lock().map_err(|_| "mob lock poisoned")?;
+        Ok(std::mem::take(&mut *landings))
     }
     pub(crate) fn unsafe_bed(&self, bed: [i32; 3]) -> Result<bool> {
         let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
@@ -225,9 +293,21 @@ impl Mobs {
                 })
         }))
     }
+    /// Experience for the mobs that players killed or bred.
+    pub(crate) fn take_rewards(&self) -> Result<Vec<([f64; 3], u32)>> {
+        let mut live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
+        let rewards = live.engine.take_rewards();
+        let rules = self.players.rules();
+        Ok(if rules.enabled(crate::runtime::rules::Rule::MobDrops) {
+            rewards
+        } else {
+            Vec::new()
+        })
+    }
     pub(crate) async fn deliver_loot(
         &self,
         drops: &Arc<crate::item_drops::ItemDrops>,
+        recipes: Arc<crate::crafting_data::CraftingData>,
     ) -> Result<()> {
         if self
             .live
@@ -244,13 +324,19 @@ impl Mobs {
         let live = Arc::clone(&self.live);
         let path = self.config.path.clone();
         let capacity = self.config.capacity;
+        let wanted = self
+            .players
+            .rules()
+            .enabled(crate::runtime::rules::Rule::MobDrops);
         self.world
             .execute(move || {
                 let _gameplay = gameplay;
                 let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
                 let mut delivered = Vec::new();
                 for (&id, drop) in live.engine.pending_loot().iter().take(16) {
-                    if !items.deliver_animal(id, *drop)? {
+                    // Shorn wool is not a drop of a dead mob.
+                    let wanted = wanted || drop.death.is_none();
+                    if wanted && !items.deliver_animal(id, *drop, &recipes.cooking)? {
                         break;
                     }
                     delivered.push(id);
@@ -266,13 +352,13 @@ impl Mobs {
             })
             .await
     }
-    pub(crate) fn blast_targets(&self, center: [f64; 3]) -> Result<Vec<(i32, Uuid)>> {
+    pub(crate) fn blast_targets(&self, center: [f64; 3], reach: f64) -> Result<Vec<(i32, Uuid)>> {
         let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
         Ok(live
             .engine
             .entities()
             .filter(|mob| {
-                mob.health > 0.0 && crate::blast_damage::within_blast(center, mob.position)
+                mob.health > 0.0 && crate::blast_damage::within_blast(center, mob.position, reach)
             })
             .map(|mob| (mob.id, mob.uuid))
             .collect())
@@ -341,6 +427,16 @@ impl Mobs {
         Ok(())
     }
 
+    pub(crate) fn living_bounds(&self) -> Result<Vec<zerqon_blocks::Aabb>> {
+        let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
+        Ok(live
+            .engine
+            .entities()
+            .filter(|mob| mob.health > 0.0)
+            .map(|mob| zerqon_entities::scaled_bounds(mob.position, mob.kind, mob.scale()))
+            .collect())
+    }
+
     pub fn blockers_near(&self, position: [f64; 3]) -> Result<Vec<zerqon_blocks::Aabb>> {
         let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
         let mut blockers = Vec::new();
@@ -400,9 +496,11 @@ impl Mobs {
                 last_head: BTreeMap::new(),
                 arrows: Vec::new(),
                 dirty: false,
+                feeders: HashMap::new(),
             })),
             serial: tokio::sync::Mutex::new(()),
             explosions: Mutex::new(Vec::new()),
+            landings: Mutex::default(),
         }))
     }
 
@@ -419,7 +517,8 @@ impl Mobs {
         let _serial = self.serial.lock().await;
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
         let observers = self.players.snapshots()?;
-        if observers.is_empty() {
+        let forced = self.world.forced();
+        if observers.is_empty() && forced.is_empty() {
             {
                 let mut live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
                 live.visible.clear();
@@ -427,7 +526,13 @@ impl Mobs {
             }
             return self.flush_locked().await;
         }
-        let natural = self.config.natural_spawning && tick.is_multiple_of(20) && self.players.rules().enabled(crate::runtime::rules::Rule::SpawnMobs);
+        let natural = self.config.natural_spawning
+            && !observers.is_empty()
+            && tick.is_multiple_of(20)
+            && self
+                .players
+                .rules()
+                .enabled(crate::runtime::rules::Rule::SpawnMobs);
         let no_work = {
             let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
             live.engine.is_empty()
@@ -454,7 +559,7 @@ impl Mobs {
         let capacity = self.config.capacity;
         let targets = self.players.combat_targets()?;
         let players = self.players.clone();
-        let (batches, save_error, explosions, grazing) = self
+        let (batches, save_error, explosions, grazing, landings) = self
             .world
             .execute(move || {
                 let _gameplay = gameplay;
@@ -464,22 +569,41 @@ impl Mobs {
                 } else {
                     (true, false)
                 };
+                let mut chunks = world.chunk_index()?;
+                if observers.is_empty() {
+                    // Others may still be in memory, but nobody is there.
+                    let kept = chunks
+                        .iter()
+                        .filter(|(column, _)| forced.contains(column))
+                        .map(|(column, chunk)| (*column, Arc::clone(chunk)));
+                    chunks = Arc::new(kept.collect());
+                }
                 let view = ChunkView {
-                    chunks: world.chunk_index()?,
+                    chunks,
                     blocks,
                     daytime: !night,
                 };
                 let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
                 live.engine
                     .set_peaceful(players.difficulty() == crate::config::Difficulty::Peaceful);
-                live.engine.set_hard(players.difficulty() == crate::config::Difficulty::Hard);
+                live.engine.set_monsters(
+                    players
+                        .rules()
+                        .enabled(crate::runtime::rules::Rule::SpawnMonsters),
+                );
+                live.engine
+                    .set_hard(players.difficulty() == crate::config::Difficulty::Hard);
                 live.update_gazes(&observers, &targets);
                 let mut changes = live.engine.tick_with_food(&view, &targets, &food);
                 if tick.is_multiple_of(20) {
                     let zombies: Vec<_> = live
                         .engine
                         .entities()
-                        .filter(|mob| mob.kind.burns_in_daylight() || mob.kind == MobKind::Enderman || mob.fire_ticks != 0)
+                        .filter(|mob| {
+                            mob.kind.burns_in_daylight()
+                                || mob.kind == MobKind::Enderman
+                                || mob.fire_ticks != 0
+                        })
                         .map(|mob| (mob.id, mob.position, mob.kind.eye_height() * mob.scale()))
                         .collect();
                     for (id, pos, eye_height) in zombies {
@@ -496,7 +620,7 @@ impl Mobs {
                             && view.direct_sky(x, (pos[1] + eye_height).floor() as i32, z);
                         let wet = view.water_at(x, y, z)
                             || view.water_at(x, y + 1, z)
-                            || (open && world.rain_at(x, z)?);
+                            || (open && world.rain_at(x, y, z)?);
                         changes.extend(live.engine.zombie_sunlight(id, open && sunlight, wet)?);
                     }
                 }
@@ -509,8 +633,17 @@ impl Mobs {
                         && let Some(mob) = live.engine.get(*attacker)
                     {
                         let source = (*attacker, display_name(mob.kind), false);
-                        if matches!(mob.kind, MobKind::CaveSpider | MobKind::WitherSkeleton | MobKind::Husk) {
-                            players.mob_attack_with_effect(*player, mob.position, *damage, source, Some(mob.kind))?;
+                        if matches!(
+                            mob.kind,
+                            MobKind::CaveSpider | MobKind::WitherSkeleton | MobKind::Husk
+                        ) {
+                            players.mob_attack_with_effect(
+                                *player,
+                                mob.position,
+                                *damage,
+                                source,
+                                Some(mob.kind),
+                            )?;
                         } else {
                             players.mob_attack(*player, mob.position, *damage, source)?;
                         }
@@ -528,12 +661,19 @@ impl Mobs {
                             .get(*shooter)
                             .map_or(MobKind::Skeleton, |mob| mob.kind);
                         if live.arrows.len() < projectiles::MAX_ARROWS {
-                            live.arrows.push(Arrow::mob(ids.next()?, *shooter, kind, *origin, *velocity));
+                            live.arrows.push(Arrow::mob(
+                                ids.next()?,
+                                *shooter,
+                                kind,
+                                *origin,
+                                *velocity,
+                            ));
                         }
                     }
                 }
                 let before_arrows = changes.len();
-                let arrow_packets = live.tick_arrows(&view, &observers, &data, radius, &players, &mut changes)?;
+                let arrow_packets =
+                    live.tick_arrows(&view, &observers, &data, radius, &players, &mut changes)?;
                 let arrow_damage = changes.len() != before_arrows;
                 for change in &changes {
                     if let EntityChange::PhysicsBlocked { id, reason } = change {
@@ -550,6 +690,16 @@ impl Mobs {
                             live.engine
                                 .breed(first, second, ids.next()?, Uuid::new_v4(), &view)?
                         {
+                            let feeders = [first, second].map(|id| live.feeders.remove(&id));
+                            if let Some(feeder) = feeders.into_iter().flatten().next()
+                                && let Some(parent) = live.engine.get(first)
+                            {
+                                let child = Being {
+                                    baby: true,
+                                    ..Being::mob(parent)
+                                };
+                                players.tell(feeder, Deed::Bred { child });
+                            }
                             births.push(child);
                         }
                     }
@@ -560,13 +710,14 @@ impl Mobs {
                 }
                 if natural && live.engine.len() < capacity {
                     let id = ids.next()?;
-                    let habitat = |x,z| husbandry::habitat(&world, &data, x, z);
-                    if let Some(change) =
-                        live.engine
-                            .try_natural_spawn_in(&view, &targets, !sunlight, habitat, || {
-                                (id, Uuid::new_v4())
-                            })?
-                    {
+                    let habitat = |x, z| husbandry::habitat(&world, &data, x, z);
+                    if let Some(change) = live.engine.try_natural_spawn_in(
+                        &view,
+                        &targets,
+                        !sunlight,
+                        habitat,
+                        || (id, Uuid::new_v4()),
+                    )? {
                         changes.push(change);
                         spawned = true;
                     }
@@ -574,12 +725,18 @@ impl Mobs {
                 let explosions: Vec<_> = changes
                     .iter()
                     .filter_map(|change| match change {
-                        EntityChange::Exploded { position, .. } => Some(*position),
+                        EntityChange::Exploded { position, mob, .. } => {
+                            Some((*position, plugin_entity(mob)))
+                        }
                         _ => None,
                     })
                     .collect();
                 live.dirty = true;
-                let save_error = if spawned || arrow_damage || !explosions.is_empty() || tick.is_multiple_of(100) {
+                let save_error = if spawned
+                    || arrow_damage
+                    || !explosions.is_empty()
+                    || tick.is_multiple_of(100)
+                {
                     match mob_store::save(&path, &live.engine.snapshot()) {
                         Ok(()) => {
                             live.dirty = false;
@@ -593,10 +750,21 @@ impl Mobs {
                 let mut batches = live.batches(&observers, &changes, &data, radius)?;
                 batches.extend(arrow_packets);
                 let grazing = husbandry::grass_edits(&view, &live.engine, &changes);
-                Ok((batches, save_error, explosions, grazing))
+                let landings: Vec<_> = changes
+                    .iter()
+                    .filter_map(|change| match change {
+                        EntityChange::Landed { at, height } => Some((*at, *height)),
+                        _ => None,
+                    })
+                    .collect();
+                Ok((batches, save_error, explosions, grazing, landings))
             })
             .await?;
         self.players.dispatch_batches(batches)?;
+        if !landings.is_empty() {
+            let mut known = self.landings.lock().map_err(|_| "mob lock poisoned")?;
+            known.extend(landings);
+        }
         if !explosions.is_empty() {
             self.explosions
                 .lock()
@@ -660,7 +828,12 @@ impl Mobs {
         }
         let _serial = self.serial.lock().await;
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
-        let habitat = husbandry::habitat(&self.world, &self.data, position[0].floor() as i32, position[2].floor() as i32);
+        let habitat = husbandry::habitat(
+            &self.world,
+            &self.data,
+            position[0].floor() as i32,
+            position[2].floor() as i32,
+        );
         let cx = (position[0].floor() as i32).div_euclid(16);
         let cz = (position[2].floor() as i32).div_euclid(16);
         let mut chunks = self.world.cached_chunks()?;
@@ -689,9 +862,11 @@ impl Mobs {
                 let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
                 let before = live.engine.snapshot();
                 let change = if chick {
-                    live.engine.hatch_chicken(id, Uuid::new_v4(), position, &view)?
+                    live.engine
+                        .hatch_chicken(id, Uuid::new_v4(), position, &view)?
                 } else {
-                    live.engine.spawn_in(id, Uuid::new_v4(), kind, position, &view, habitat)?
+                    live.engine
+                        .spawn_in(id, Uuid::new_v4(), kind, position, &view, habitat)?
                 };
                 persist_mutation(&mut live, &path, before, capacity)?;
                 live.batches(&observers, &[change], &data, radius)
@@ -701,7 +876,72 @@ impl Mobs {
         Ok(id)
     }
 
-    pub async fn remove_all(&self, kind: Option<MobKind>) -> Result<usize> {
+    /// The living mobs whose feet are where `there` says.
+    pub(crate) fn standing(&self, there: impl Fn([f64; 3]) -> bool) -> Result<Vec<i32>> {
+        let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
+        Ok(live
+            .engine
+            .entities()
+            .filter(|mob| mob.alive() && there(mob.position))
+            .map(|mob| mob.id)
+            .collect())
+    }
+
+    pub(crate) fn contains(&self, id: i32) -> bool {
+        self.live
+            .lock()
+            .is_ok_and(|live| live.engine.get(id).is_some())
+    }
+
+    /// The kind of a living mob and what its loot table would be told now.
+    pub(crate) fn death_of(&self, id: i32) -> Result<Option<(MobKind, zerqon_entities::Death)>> {
+        let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
+        Ok(live
+            .engine
+            .get(id)
+            .filter(|mob| mob.health > 0.0)
+            .map(|mob| {
+                let death = zerqon_entities::Death {
+                    burning: mob.fire_ticks > 0,
+                    sheared: mob.sheared,
+                    coat: mob.coat,
+                    ..Default::default()
+                };
+                (mob.kind, death)
+            }))
+    }
+
+    pub(crate) fn place_of(&self, id: i32) -> Result<Option<crate::players::Position>> {
+        let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
+        Ok(live
+            .engine
+            .get(id)
+            .filter(|mob| mob.health > 0.0)
+            .map(|mob| crate::players::Position {
+                xyz: mob.position,
+                yaw: mob.yaw,
+                pitch: mob.pitch,
+                on_ground: mob.on_ground,
+            }))
+    }
+
+    /// Applies a plugin's change to one mob and shows it to the players.
+    pub(crate) async fn plugin_edit(&self, id: i32, edit: zerqon_entities::MobEdit) -> Result<()> {
+        if self.edit_all(vec![id], edit).await? == 0 {
+            return Err(zerqon_entities::EntityError::Missing.into());
+        }
+        Ok(())
+    }
+
+    /// Applies one change to several mobs. The answer is how many still exist.
+    pub(crate) async fn edit_all(
+        &self,
+        ids: Vec<i32>,
+        edit: zerqon_entities::MobEdit,
+    ) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
         let _serial = self.serial.lock().await;
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
         let observers = self.players.snapshots()?;
@@ -715,25 +955,17 @@ impl Mobs {
             .execute(move || {
                 let _gameplay = gameplay;
                 let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
-                let ids: Vec<_> = live
-                    .engine
-                    .entities()
-                    .filter(|mob| kind.is_none_or(|kind| mob.kind == kind))
-                    .map(|mob| mob.id)
-                    .collect();
-                if ids.is_empty() {
-                    return Ok((0, Vec::new()));
-                }
                 let before = live.engine.snapshot();
-                let mut changes = Vec::with_capacity(ids.len());
-                for id in &ids {
-                    changes.push(live.engine.remove(*id)?);
+                let mut changes = Vec::new();
+                let mut count = 0;
+                for id in ids {
+                    if live.engine.get(id).is_some() {
+                        changes.extend(live.engine.edit(id, &edit)?);
+                        count += 1;
+                    }
                 }
                 persist_mutation(&mut live, &path, before, capacity)?;
-                Ok((
-                    ids.len(),
-                    live.batches(&observers, &changes, &data, radius)?,
-                ))
+                Ok((count, live.batches(&observers, &changes, &data, radius)?))
             })
             .await?;
         self.players.dispatch_batches(batches)?;
@@ -745,7 +977,6 @@ impl Mobs {
         uuid: Uuid,
         player_id: i32,
         target: i32,
-        held: Option<String>,
         view: ChunkView,
     ) -> Result<bool> {
         let _serial = self.serial.lock().await;
@@ -757,10 +988,9 @@ impl Mobs {
             .ok_or("attacker is no longer connected")?
             .position;
         let attacker = attacker_position.xyz;
-        let Some((mode, eye)) = self.players.combat_pose(uuid, player_id)? else {
+        let Some((_, eye, reach)) = self.players.combat_pose(uuid, player_id)? else {
             return Ok(false);
         };
-        let (base, speed) = weapon(held.as_deref());
         let players = self.players.clone();
         let live = Arc::clone(&self.live);
         let data = Arc::clone(&self.data);
@@ -782,7 +1012,7 @@ impl Mobs {
                         !mob.alive()
                             || !crate::combat::can_reach(
                                 &view,
-                                mode,
+                                reach,
                                 eye,
                                 mob.position,
                                 width,
@@ -792,28 +1022,62 @@ impl Mobs {
                 {
                     return Ok((false, Vec::new()));
                 }
+                let kind = live.engine.get(target).map(|mob| mob.kind);
                 let crate::combat::Strike {
                     strength,
                     critical,
                     amount,
-                } = players.begin_mob_attack(uuid, player_id, (base, speed), &view)?;
+                    weapon,
+                    push,
+                    yaw,
+                    sweep,
+                } = players.begin_mob_attack(uuid, player_id, kind, &view)?;
                 if amount <= 0.0 {
                     return Ok((false, Vec::new()));
                 }
                 let before = live.engine.snapshot();
-                let changes = live.engine.attacked(
-                    target,
-                    amount,
-                    attacker,
-                    DamageCause::Player(player_id),
-                )?;
+                let cause = DamageCause::Player(player_id);
+                let hands = zerqon_entities::Weapon {
+                    by_player: true,
+                    looting: weapon.looting,
+                    ..Default::default()
+                };
+                live.engine.set_weapon(zerqon_entities::Weapon {
+                    fire: weapon.fire_aspect,
+                    push,
+                    yaw,
+                    ..hands
+                });
+                let mut changes = live.engine.attacked(target, amount, attacker, cause)?;
+                let sweep = sweep.filter(|_| !changes.is_empty());
+                if let Some(amount) = sweep {
+                    for id in live.engine.around(target, attacker) {
+                        live.engine.set_weapon(hands);
+                        changes.extend(live.engine.attacked(id, amount, attacker, cause)?);
+                    }
+                }
+                for old in &before.entities {
+                    tell_hit(
+                        &live.engine,
+                        old,
+                        "minecraft:player_attack",
+                        attacker,
+                        |deed| {
+                            players.tell(uuid, deed);
+                        },
+                    );
+                }
                 persist_mutation(&mut live, &path, before, capacity)?;
                 if changes.is_empty() {
                     return Ok((false, live.batches(&observers, &changes, &data, radius)?));
                 }
                 players.exhaust(uuid, player_id, 0.1)?;
-                let sound = if critical {
+                let sound = if sweep.is_some() {
+                    "minecraft:entity.player.attack.sweep"
+                } else if critical {
                     "minecraft:entity.player.attack.crit"
+                } else if push > 0.0 && strength > 0.9 {
+                    "minecraft:entity.player.attack.knockback"
                 } else if strength > 0.9 {
                     "minecraft:entity.player.attack.strong"
                 } else {
@@ -829,6 +1093,9 @@ impl Mobs {
                     Uuid::new_v4().as_u128() as i64,
                 ) {
                     extra.push(packet.into());
+                }
+                if sweep.is_some() {
+                    extra.extend(crate::combat::sweep_particle(&data, attacker, yaw));
                 }
                 if critical {
                     let mut packet = vec![2];
@@ -868,7 +1135,7 @@ impl Mobs {
         };
         let item = inventory.item_key(&stack)?;
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
-        let Some((mode, eye)) = self.players.combat_pose(uuid, player_id)? else {
+        let Some((_, eye, reach)) = self.players.combat_pose(uuid, player_id)? else {
             return Ok(false);
         };
         let view = ChunkView::new(
@@ -880,7 +1147,7 @@ impl Mobs {
             "minecraft:fire_charge" => Some(Igniter::FireCharge),
             _ => None,
         };
-        let (mob_id, capture, animal_action) = {
+        let (mob_id, capture, animal_action, with) = {
             let live = self.live.lock().map_err(|_| "mob lock poisoned")?;
             let Some(mob) = live.engine.get(target) else {
                 return Ok(false);
@@ -889,7 +1156,8 @@ impl Mobs {
                 (item == "minecraft:bucket" && mob.kind == MobKind::SulfurCube && mob.alive())
                     .then_some((mob.health, mob.age));
             let animal_action = mob.animal_action(&item);
-            let allowed = animal_action.is_some() || (igniter.is_some() && mob.can_ignite())
+            let allowed = animal_action.is_some()
+                || (igniter.is_some() && mob.can_ignite())
                 || capture.is_some()
                 || (mob.kind.eats(&item) && mob.can_feed());
             let [width, height] = mob.dimensions();
@@ -898,17 +1166,18 @@ impl Mobs {
                     .visible
                     .get(&(uuid, player_id))
                     .is_some_and(|visible| visible.ids.binary_search(&target).is_ok())
-                || !crate::combat::can_reach(&view, mode, eye, mob.position, width, height)
+                || !crate::combat::can_reach(&view, reach, eye, mob.position, width, height)
             {
                 return Ok(false);
             }
-            (mob.uuid, capture, animal_action)
+            (mob.uuid, capture, animal_action, Being::mob(mob))
         };
+        let held = stack.clone();
         drop(gameplay);
         let trade = if animal_action == Some(zerqon_entities::AnimalAction::Milk) {
-            inventory.milk_cow(hand,stack).await?
+            inventory.milk_cow(hand, stack).await?
         } else if animal_action == Some(zerqon_entities::AnimalAction::Shear) {
-            inventory.use_shears(hand,stack).await?
+            inventory.use_shears(hand, stack).await?
         } else if capture.is_some() {
             inventory.exchange_mob_bucket(hand, stack, capture).await?
         } else if igniter.is_some() {
@@ -927,7 +1196,11 @@ impl Mobs {
                 return Ok(vec![engine.capture_sulfur_cube(target)?]);
             }
             if let Some(action) = animal_action {
-                return Ok(vec![engine.animal_interaction(target,action,Uuid::new_v4())?]);
+                return Ok(vec![engine.animal_interaction(
+                    target,
+                    action,
+                    Uuid::new_v4(),
+                )?]);
             }
             Ok(match igniter {
                 Some(tool) => vec![engine.ignite(target, tool)?],
@@ -935,7 +1208,42 @@ impl Mobs {
             })
         })
         .await?;
+        let bucket = match capture {
+            Some(_) => Some(inventory.plain_item("minecraft:sulfur_cube_bucket")?),
+            None => None,
+        };
+        self.players
+            .tell(uuid, Deed::Count("minecraft:used", item, 1));
+        if let Some(bucket) = bucket {
+            self.players.tell(uuid, Deed::Filled(bucket));
+        }
+        self.tell_interaction(uuid, target, held, with)?;
         Ok(true)
+    }
+
+    fn tell_interaction(
+        &self,
+        uuid: Uuid,
+        target: i32,
+        item: zerqon_inventory::ItemStack,
+        with: Being,
+    ) -> Result<()> {
+        let mut live = self.live.lock().map_err(|_| "mob lock poisoned")?;
+        if live
+            .engine
+            .get(target)
+            .is_some_and(|mob| mob.love_ticks > 0)
+        {
+            let LiveMobs {
+                feeders, engine, ..
+            } = &mut *live;
+            feeders.retain(|id, _| engine.get(*id).is_some());
+            feeders.insert(target, uuid);
+        }
+        drop(live);
+        let item = Some(item);
+        self.players.tell(uuid, Deed::Interacted { item, with });
+        Ok(())
     }
 
     pub(crate) async fn release_bucket(
@@ -952,7 +1260,7 @@ impl Mobs {
         };
         let (health, age) = inventory.sulfur_cube_data(&stack)?;
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
-        let Some((mode, eye)) = self.players.combat_pose(uuid, player_id)? else {
+        let Some((mode, eye, _)) = self.players.combat_pose(uuid, player_id)? else {
             return Ok(false);
         };
         let world = Arc::clone(&self.world);
@@ -1206,13 +1514,17 @@ impl LiveMobs {
                 }
                 EntityChange::Effect { id, effect } => {
                     emit(*id, effects::update(*id, *effect));
-                    if matches!(effect.id, 13 | 23) && let Some(mob) = self.engine.get(*id) {
+                    if matches!(effect.id, 13 | 23)
+                        && let Some(mob) = self.engine.get(*id)
+                    {
                         emit(*id, effects::flags(mob));
                     }
                 }
                 EntityChange::EffectRemoved { id, effect } => {
                     emit(*id, effects::remove(*id, *effect));
-                    if matches!(*effect, 13 | 23) && let Some(mob) = self.engine.get(*id) {
+                    if matches!(*effect, 13 | 23)
+                        && let Some(mob) = self.engine.get(*id)
+                    {
                         emit(*id, effects::flags(mob));
                     }
                 }
@@ -1223,9 +1535,10 @@ impl LiveMobs {
                             emit(*id, packet);
                         }
                         if let EntityChange::AnimalAction { action, .. } = change
-                            && let Some(packet) = mob_sound(mob,husbandry::sound(*action),1.0,1.0)
+                            && let Some(packet) =
+                                mob_sound(mob, husbandry::sound(*action), 1.0, 1.0)
                         {
-                            emit(*id,packet);
+                            emit(*id, packet);
                         }
                     }
                 }
@@ -1634,6 +1947,7 @@ impl ChunkView {
             eye,
             block_range: 5.0,
             creative: mode == crate::game_mode::GameMode::Creative,
+            operator: false,
             bounds: Bounds {
                 min: Position::new(-30_000_000, dimension.min_y(), -30_000_000),
                 max: Position::new(
@@ -1663,34 +1977,39 @@ impl ChunkView {
     }
 }
 impl WorldQuery for ChunkView {
-    fn grass_at(&self,position:[i32;3])->bool {
+    fn grass_at(&self, position: [i32; 3]) -> bool {
         self.grass_edit(position).is_some()
     }
     fn rabbit_ground(&self, x: i32, y: i32, z: i32) -> bool {
-        self.chunks.get(&(x.div_euclid(16),z.div_euclid(16)))
-            .and_then(|chunk| chunk.get_block(x.rem_euclid(16) as u8,y,z.rem_euclid(16) as u8))
+        self.chunks
+            .get(&(x.div_euclid(16), z.div_euclid(16)))
+            .and_then(|chunk| chunk.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8))
             .and_then(|id| self.blocks.state(zerqon_blocks::StateId(id)).ok())
-            .is_some_and(|state| matches!(state.key(), "minecraft:grass_block" | "minecraft:snow" | "minecraft:snow_block" | "minecraft:sand"))
+            .is_some_and(|state| {
+                matches!(
+                    state.key(),
+                    "minecraft:grass_block"
+                        | "minecraft:snow"
+                        | "minecraft:snow_block"
+                        | "minecraft:sand"
+                )
+            })
+    }
+    fn landing(&self, x: i32, y: i32, z: i32) -> Option<[f64; 3]> {
+        let id = self
+            .chunks
+            .get(&(x.div_euclid(16), z.div_euclid(16)))?
+            .get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)?;
+        let block = self.blocks.state(zerqon_blocks::StateId(id)).ok()?;
+        let landing = crate::landing::Landing::on(block, false);
+        (!block.is_air()).then_some([landing.height, landing.extra, landing.harm])
     }
     fn climbable_at(&self, x: i32, y: i32, z: i32) -> bool {
         self.chunks
             .get(&(x.div_euclid(16), z.div_euclid(16)))
             .and_then(|c| c.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8))
             .and_then(|id| self.blocks.state(zerqon_blocks::StateId(id)).ok())
-            .is_some_and(|s| {
-                matches!(
-                    s.key(),
-                    "minecraft:ladder"
-                        | "minecraft:vine"
-                        | "minecraft:scaffolding"
-                        | "minecraft:weeping_vines"
-                        | "minecraft:weeping_vines_plant"
-                        | "minecraft:twisting_vines"
-                        | "minecraft:twisting_vines_plant"
-                        | "minecraft:cave_vines"
-                        | "minecraft:cave_vines_plant"
-                )
-            })
+            .is_some_and(|s| crate::landing::climbable(s.key()))
     }
     fn hazardous_ground(&self, x: i32, feet_y: i32, z: i32) -> bool {
         let Some(chunk) = self.chunks.get(&(x.div_euclid(16), z.div_euclid(16))) else {
@@ -1951,6 +2270,7 @@ mod tests {
                 last_head: BTreeMap::new(),
                 arrows: Vec::new(),
                 dirty: false,
+                feeders: HashMap::new(),
             },
             data,
         )
@@ -1966,6 +2286,7 @@ mod tests {
                 ..Default::default()
             },
             dimension: Dimension::Overworld,
+            spectator: false,
         }
     }
 
@@ -2007,7 +2328,11 @@ mod tests {
                 assert_eq!(batches.len(), 2);
                 let key = format!(
                     "minecraft:entity.{}.{}",
-                    if kind == MobKind::CaveSpider { "spider" } else { &kind.identifier()["minecraft:".len()..] },
+                    if kind == MobKind::CaveSpider {
+                        "spider"
+                    } else {
+                        &kind.identifier()["minecraft:".len()..]
+                    },
                     suffix
                 );
                 let expected = sounds[&key]["protocol_id"].as_i64().unwrap() as i32;
@@ -2516,7 +2841,7 @@ mod tests {
         assert!(
             replies
                 .iter()
-                .any(|reply| reply.contains("Summoned minecraft:pig")),
+                .any(|reply| reply.contains("Summoned new Pig")),
             "{replies:?}"
         );
         let live = state.mobs.as_ref().unwrap().live.lock().unwrap();
@@ -2524,9 +2849,9 @@ mod tests {
         assert_eq!(
             pig.position,
             [
-                f64::from(spawn.position[0]) + 0.5,
+                f64::from(spawn.position[0]),
                 -60.0,
-                f64::from(spawn.position[2]) + 0.5
+                f64::from(spawn.position[2])
             ]
         );
     }

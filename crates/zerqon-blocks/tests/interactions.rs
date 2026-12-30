@@ -8,6 +8,7 @@ fn actor() -> Interaction<'static> {
         eye: [0.5, 65.62, 3.5],
         block_range: 5.0,
         creative: false,
+        operator: false,
         bounds: Bounds::default(),
         blockers: &[],
     }
@@ -102,7 +103,7 @@ fn igniters_relight_dry_candles_and_campfires_in_place() {
 }
 
 #[test]
-fn standing_and_wall_torches_do_not_displace_sources_or_flowing_water() {
+fn standing_and_wall_torches_displace_water_as_in_the_original() {
     let data = Catalog::embedded().unwrap();
     let stone = data.resolve("minecraft:stone", &BTreeMap::new()).unwrap();
     let base = Position::new(0, 64, 0);
@@ -118,7 +119,7 @@ fn standing_and_wall_torches_do_not_displace_sources_or_flowing_water() {
                 clicked: base,
                 face,
                 local_hit: [0.5, 1.0, 0.5],
-                facing: Direction::North,
+                look: [Direction::North.yaw(), 0.0],
                 item: data.item_id(key).unwrap(),
                 secondary_use: false,
                 properties: &BTreeMap::new(),
@@ -131,8 +132,9 @@ fn standing_and_wall_torches_do_not_displace_sources_or_flowing_water() {
                     )
                     .unwrap();
                 let view = |p| Some(if p == target { water } else { stone });
-                assert!(matches!(data.plan_placement(&view, &actor(), &request),
-                    Err(BuildError::Occupied(pos)) if pos == target));
+                let plan = data.plan_placement(&view, &actor(), &request).unwrap();
+                assert_eq!(plan.changes()[0].position, target);
+                assert_eq!(plan.changes()[0].expected, water);
             }
             let dry = |p| Some(if p == target { data.air() } else { stone });
             let plan = data.plan_placement(&dry, &actor(), &request).unwrap();
@@ -194,6 +196,7 @@ fn normal_building_neighbors_doors_torches_and_waterlogged_shapes() {
         eye: [0.5, 65.62, 3.5],
         block_range: 5.0,
         creative: false,
+        operator: false,
         bounds: Bounds::default(),
         blockers: &[],
     };
@@ -202,7 +205,7 @@ fn normal_building_neighbors_doors_torches_and_waterlogged_shapes() {
         clicked: Position::new(0, 63, 0),
         face: Direction::Up,
         local_hit: [0.5, 1.0, 0.5],
-        facing: Direction::North,
+        look: [Direction::North.yaw(), 0.0],
         item: data.item_id("minecraft:stone").unwrap(),
         secondary_use: false,
         properties: &properties,
@@ -316,6 +319,7 @@ fn flint_and_steel_lights_an_obsidian_frame_and_breaking_it_collapses_the_portal
         eye: [1.5, 64.62, 2.5],
         block_range: 5.0,
         creative: true,
+        operator: false,
         bounds: Bounds::default(),
         blockers: &[],
     };

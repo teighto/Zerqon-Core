@@ -3,6 +3,7 @@
 //! view distance as ZERQON_SPREAD_VIEW (1 by default).
 #[path = "../src/mob_store.rs"]
 mod mob_store;
+#[allow(dead_code)]
 #[path = "../src/player_store.rs"]
 mod player_store;
 

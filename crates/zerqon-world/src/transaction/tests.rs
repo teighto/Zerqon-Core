@@ -165,6 +165,7 @@ fn store(db: Database) -> Transactions {
         policy: GenerationPolicy::NativeFlat,
         failed: Arc::new(AtomicBool::new(false)),
         deferred: Arc::new(AtomicBool::new(false)),
+        autosave: Arc::new(AtomicBool::new(true)),
         dirty: Arc::new(AtomicBool::new(false)),
         sync_lock: Arc::new(Mutex::new(())),
         tables: Tables::of(crate::Dimension::Overworld),
@@ -761,4 +762,21 @@ fn save_all_waits_for_the_other_dimensions_physical_sync() {
 #[test]
 fn save_all_reports_an_inflight_sync_failure_even_with_a_cleared_dirty_bit() {
     concurrent_dimension_sync(true);
+}
+
+#[test]
+fn autosave_off_keeps_the_disk_unchanged_until_a_sync() {
+    let disk = restore(&baseline());
+    let current = store(database(Arc::clone(&disk)));
+    assert!(current.set_autosave(false));
+    let before = disk.durable.lock().unwrap().clone();
+    update(&current, Uuid::new_v4()).unwrap();
+    assert_eq!(values(&store(database(restore(&before)))), (0, 0));
+    let copied = disk.durable.lock().unwrap().clone();
+    assert_eq!(values(&store(database(restore(&copied)))), (0, 0));
+    assert!(current.sync().unwrap());
+    let saved = disk.durable.lock().unwrap().clone();
+    assert_eq!(values(&store(database(restore(&saved)))), values(&current));
+    assert_ne!(values(&current), (0, 0));
+    assert!(!current.set_autosave(true));
 }

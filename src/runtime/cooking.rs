@@ -16,12 +16,24 @@ pub(super) struct SimulationArea {
     centers: Vec<(i32, i32)>,
     radius: i32,
     swapped: bool,
+    forced: Arc<std::collections::BTreeSet<(i32, i32)>>,
 }
 
 impl SimulationArea {
     pub(super) fn for_world(world: &World) -> Result<Option<Self>> {
         let centers = world.players.simulation_centers()?;
-        Ok(Self::new(centers, world.players.view_distance()))
+        let forced = world.forced();
+        let area = Self::new(centers, world.players.view_distance());
+        Ok(match area {
+            None if forced.is_empty() => None,
+            Some(area) => Some(Self { forced, ..area }),
+            None => Some(Self {
+                centers: Vec::new(),
+                radius: 0,
+                swapped: false,
+                forced,
+            }),
+        })
     }
 
     fn new(mut centers: Vec<(i32, i32)>, radius: i32) -> Option<Self> {
@@ -43,10 +55,14 @@ impl SimulationArea {
             centers,
             radius,
             swapped,
+            forced: Arc::default(),
         })
     }
 
     pub(super) fn contains(&self, x: i32, z: i32) -> bool {
+        if self.forced.contains(&(x, z)) {
+            return true;
+        }
         let (a, b) = if self.swapped { (z, x) } else { (x, z) };
         let start = self
             .centers
@@ -222,6 +238,10 @@ async fn tick_in(state: &State, dimension: zerqon_world::Dimension, tick: u64) -
                         block,
                         &menu.contents,
                         menu.cooking.as_ref(),
+                        source
+                            .block_entity(x, position[1], z)
+                            .map(menus::Kept::of)
+                            .unwrap_or_default(),
                         &items,
                     )?;
                     let chunk = changed.entry(key).or_insert_with(|| (**source).clone());

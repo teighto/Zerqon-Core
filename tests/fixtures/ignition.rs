@@ -18,7 +18,7 @@ fn state(blocks: &Catalog, key: &str) -> i32 {
 
 #[tokio::test]
 #[ignore = "requires prepared official Minecraft 26.3 data"]
-async fn underwater_torches_correct_the_client_quietly_and_slabs_stay_waterlogged() {
+async fn torches_replace_water_like_the_original_and_slabs_keep_it() {
     let blocks = Catalog::embedded().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut server = Server::start_in_mode(dir.path(), "survival");
@@ -34,9 +34,10 @@ async fn underwater_torches_correct_the_client_quietly_and_slabs_stay_waterlogge
         state(&blocks, "minecraft:stone"),
     )
     .await;
-    set(&mut server, &mut client, target, water).await;
+    // A torch that washes away must not come back into the empty slot.
+    server.command("gamerule block_drops false");
     let mut seq = 500;
-    for (index, item) in [
+    for item in [
         "torch",
         "soul_torch",
         "redstone_torch",
@@ -44,13 +45,13 @@ async fn underwater_torches_correct_the_client_quietly_and_slabs_stay_waterlogge
         "oak_slab",
     ]
     .iter()
-    .enumerate()
     {
-        server.command(&format!("give TorchProbe {item}"));
+        server.command(&format!("give TorchProbe {item} 2"));
         client.sync().await;
-        client.send(54, &(index as i16).to_be_bytes()).await;
+        client.send(54, &0_i16.to_be_bytes()).await;
         client.ordered_snapshot().await;
         if *item == "oak_slab" {
+            set(&mut server, &mut client, target, water).await;
             client.use_block(ground, seq + 1).await;
             let slab = blocks
                 .state(zerqon_blocks::StateId(client.block_updates[&target] as u32))
@@ -59,8 +60,8 @@ async fn underwater_torches_correct_the_client_quietly_and_slabs_stay_waterlogge
             assert_eq!(slab.property("waterlogged"), Some("true"));
             break;
         }
-        let held = client.snapshot.slots[36 + index].clone().unwrap();
         for clicked in [ground, wall] {
+            set(&mut server, &mut client, target, water).await;
             seq += 1;
             let mut body = place_body(clicked, seq);
             if clicked == wall {
@@ -91,9 +92,17 @@ async fn underwater_torches_correct_the_client_quietly_and_slabs_stay_waterlogge
                 }
             }
             assert!(ack);
-            assert_eq!(client.block_updates.get(&target), Some(&water), "{item}");
-            assert_eq!(client.snapshot.slots[36 + index].as_ref(), Some(&held));
+            let placed = blocks
+                .state(zerqon_blocks::StateId(client.block_updates[&target] as u32))
+                .unwrap();
+            let expected = match clicked == wall {
+                false => format!("minecraft:{item}"),
+                true => format!("minecraft:{}", item.replace("torch", "wall_torch")),
+            };
+            assert_eq!(placed.key(), expected);
         }
+        client.ordered_snapshot().await;
+        assert_eq!(client.snapshot.slots[36], None, "{item}");
     }
     drop(client);
     server.stop().await;

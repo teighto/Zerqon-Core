@@ -35,6 +35,7 @@ pub fn login(
     game_mode: GameMode,
     previous: Option<GameMode>,
     online_mode: bool,
+    [reduced_debug, respawn_screen, limited_crafting]: [bool; 3],
 ) -> Vec<u8> {
     let mut out = vec![50];
     out.extend_from_slice(&entity_id.to_be_bytes());
@@ -49,7 +50,7 @@ pub fn login(
     for value in [max_players, view_distance, view_distance] {
         put_varint(value, &mut out);
     }
-    out.extend_from_slice(&[0, 1, 0]);
+    out.extend([reduced_debug, respawn_screen, limited_crafting].map(u8::from));
     put_varint(dimension_type, &mut out);
     put_string(dimension, &mut out);
     out.extend_from_slice(&0_i64.to_be_bytes());
@@ -77,10 +78,11 @@ pub fn position_rotated(teleport: i32, xyz: [f64; 3], rotation: [f32; 2]) -> Vec
 }
 
 pub fn abilities(game_mode: GameMode, flying: bool) -> Vec<u8> {
-    let flags = if game_mode == GameMode::Creative {
-        0x0d | (u8::from(flying) << 1)
-    } else {
-        0
+    let flags = match game_mode {
+        GameMode::Creative => 0x0d | (u8::from(flying) << 1),
+        // Never lands, cannot be hurt, but has no endless items.
+        GameMode::Spectator => 0x07,
+        GameMode::Survival | GameMode::Adventure => 0,
     };
     let mut out = vec![65, flags];
     out.extend_from_slice(&0.05_f32.to_be_bytes());
@@ -220,6 +222,7 @@ pub fn chunk_in(
     let mut heights = [0_u32; 256];
     let first = dimension.first_section();
     let count = dimension.section_count();
+    let mut entities = Vec::new();
     for (section_index, section) in chunk.sections()[first..first + count].iter().enumerate() {
         let mut non_air = 0_u16;
         let mut fluids = 0_u16;
@@ -234,6 +237,9 @@ pub fn chunk_in(
             if data.has_fluid(state) {
                 fluids = SECTION_VOLUME as u16;
             }
+            if data.has_block_entity(state) {
+                entities.extend((0..SECTION_VOLUME).map(|index| (section_index, index, state)));
+            }
         } else {
             for (index, state) in section.iter().enumerate() {
                 if !data.is_valid_state(state) {
@@ -244,6 +250,9 @@ pub fn chunk_in(
                     heights[index % 256] = (section_index * 16 + index / 256 + 1) as u32;
                 }
                 fluids += u16::from(data.has_fluid(state));
+                if data.has_block_entity(state) {
+                    entities.push((section_index, index, state));
+                }
             }
         }
         section_data.extend_from_slice(&non_air.to_be_bytes());
@@ -262,21 +271,18 @@ pub fn chunk_in(
     }
     put_varint(section_data.len() as i32, &mut out);
     out.extend_from_slice(&section_data);
-    let entities: Vec<_> = chunk
-        .block_entities()
-        .filter_map(|(x, y, z, _)| {
-            chunk
-                .get_block(x, y, z)
-                .and_then(|state| data.block_entity_type(state))
-                .map(|kind| (x, y, z, kind))
-        })
-        .collect();
+    // Without an entry a client leaves out signs, banners, heads and chests.
     put_varint(entities.len() as i32, &mut out);
-    for (x, y, z, kind) in entities {
+    for (section, index, state) in entities {
+        let (x, z) = ((index & 15) as u8, (index >> 4 & 15) as u8);
+        let y = dimension.min_y() + (section * 16 + index / 256) as i32;
+        let kind = data
+            .block_entity_type(state)
+            .ok_or(PacketError::UnknownState)?;
         out.push((x << 4) | z);
         out.extend_from_slice(&(y as i16).to_be_bytes());
         put_varint(kind, &mut out);
-        out.extend_from_slice(&[10, 0]);
+        crate::decor::compound(chunk.block_entity(x, y, z), &mut out);
     }
     match light {
         Some(light) => encode_light(&light, count, &mut out),

@@ -19,9 +19,11 @@ pub struct BulkEditConflict;
 type Edit = ([i32; 3], Option<u32>, u32);
 
 /// Acquired before the gameplay guard, in the same order as player mining.
-pub(super) struct BulkDrops {
+pub(crate) struct BulkDrops {
     pub lease: crate::item_drops::DropLease,
     pub writes: Vec<zerqon_world::DropWrite>,
+    /// Containers that this edit takes away leave what they hold.
+    pub spill: Option<Arc<zerqon_inventory::ItemCatalog>>,
 }
 
 impl World {
@@ -44,7 +46,7 @@ impl World {
         self.edit_blocks_with_drops_if(edits, None).await
     }
 
-    pub(super) async fn edit_blocks_with_drops_if(
+    pub(crate) async fn edit_blocks_with_drops_if(
         &self,
         edits: Vec<([i32; 3], u32, u32)>,
         drops: Option<BulkDrops>,
@@ -113,6 +115,7 @@ impl World {
         let fluids = Arc::clone(&self.fluids);
         let redstone = Arc::clone(&self.redstone);
         let gravity = Arc::clone(&self.gravity);
+        let rules = self.redstone.rules.get().cloned();
         let dimension = self.dimension;
         let failed = Arc::clone(&self.failed);
         let shutdown = self.shutdown.clone();
@@ -132,6 +135,80 @@ impl World {
                     .iter()
                     .map(|index| stripes[*index].lock().map_err(|_| "chunk lock poisoned"))
                     .collect::<std::result::Result<_, _>>()?;
+                let beacon = rules
+                    .as_ref()
+                    .and_then(|rules| rules.resolve(crate::decor::BEACON, &BTreeMap::new()).ok())
+                    .map(|state| state.0);
+                let mut spilling = false;
+                if let Some(batch) = &mut drops
+                    && let Some(items) = batch.spill.clone()
+                {
+                    spilling = true;
+                    for snapshot in store.snapshot_domain(&keys, &[], &[])?.chunks {
+                        let Some(chunk) = snapshot.chunk() else {
+                            continue;
+                        };
+                        for &([x, y, z], _, replacement) in &grouped[&snapshot.key()] {
+                            let (local_x, local_z) =
+                                (x.rem_euclid(16) as u8, z.rem_euclid(16) as u8);
+                            let kind = chunk
+                                .get_block(local_x, y, local_z)
+                                .and_then(|state| data.container_key(state));
+                            let old = chunk.get_block(local_x, y, local_z);
+                            let record = chunk.block_entity(local_x, y, local_z);
+                            if kind.is_none()
+                                && let (Some(old), Some(record)) = (old, record)
+                                && data.block_entity_type(old)
+                                    != data.block_entity_type(replacement)
+                            {
+                                for stack in crate::holder::contents(record, &items) {
+                                    let key = zerqon_world::DropKey::new(uuid::Uuid::new_v4());
+                                    let item =
+                                        crate::item_drops::mined_record(key, stack, [x, y, z]);
+                                    batch.writes.push(batch.lease.stage(key, item)?);
+                                }
+                            }
+                            if data.container_key(replacement) == kind {
+                                continue;
+                            }
+                            let (Some(kind), Some(payload)) =
+                                (kind, chunk.block_entity(local_x, y, local_z))
+                            else {
+                                continue;
+                            };
+                            if kind == crate::menus::SHULKER_BOX {
+                                let block = rules.as_ref().zip(old).and_then(|(rules, old)| {
+                                    rules.state(zerqon_blocks::StateId(old)).ok()
+                                });
+                                let key = block.map_or(kind, |block| block.key());
+                                let item = items.item_id(key).ok_or("unknown shulker box")?;
+                                let stack = crate::carried::taken(
+                                    zerqon_inventory::ItemStack::new(item, 1, Default::default())?,
+                                    kind,
+                                    payload,
+                                    (store.uuid()?, [x, y, z]),
+                                    &items,
+                                )?;
+                                let key = zerqon_world::DropKey::new(uuid::Uuid::new_v4());
+                                let item = crate::item_drops::mined_record(key, stack, [x, y, z]);
+                                batch.writes.push(batch.lease.stage(key, item)?);
+                                continue;
+                            }
+                            let (stacks, _) = crate::menus::decode_container_state(
+                                payload,
+                                store.uuid()?,
+                                [x, y, z],
+                                kind,
+                                &items,
+                            )?;
+                            for stack in stacks.into_iter().flatten() {
+                                let key = zerqon_world::DropKey::new(uuid::Uuid::new_v4());
+                                let item = crate::item_drops::mined_record(key, stack, [x, y, z]);
+                                batch.writes.push(batch.lease.stage(key, item)?);
+                            }
+                        }
+                    }
+                }
                 let drop_writes = drops
                     .as_ref()
                     .map_or(&[][..], |batch| batch.writes.as_slice());
@@ -157,6 +234,18 @@ impl World {
                     };
                     validate_chunk(&chunk, &data)?;
                     let before = changed.len();
+                    let same_block = |old, new| {
+                        let key = |id| {
+                            Some(
+                                rules
+                                    .as_ref()?
+                                    .state(zerqon_blocks::StateId(id))
+                                    .ok()?
+                                    .key(),
+                            )
+                        };
+                        key(old).is_some_and(|old| key(new) == Some(old))
+                    };
                     for &([x, y, z], expected, replacement) in &grouped[&key] {
                         let old = chunk
                             .get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)
@@ -168,15 +257,35 @@ impl World {
                             let stored = chunk
                                 .block_entity(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)
                                 .is_some();
-                            // Redstone only changes the hopper's enabled bit.
-                            // Keep its existing five slots in the same chunk image.
+                            // The same block only turns or flips a property
+                            // and keeps its slots in the same chunk image.
+                            let kind = data.container_key(old);
                             let retain = stored
-                                && data.container_key(old) == Some("minecraft:hopper")
-                                && data.container_key(replacement) == Some("minecraft:hopper");
+                                && kind.is_some()
+                                && (expected.is_some() || same_block(old, replacement))
+                                && data.container_key(replacement) == kind
+                                || stored
+                                    && kind.is_none()
+                                    && data.block_entity_type(replacement)
+                                        == data.block_entity_type(old);
                             if stored && !retain {
-                                return Err(
-                                    "Break containers by hand before editing this area".into()
-                                );
+                                // The game itself must not lose items. Commands
+                                // and plugins replace a chest with its contents.
+                                if expected.is_some()
+                                    && kind.is_some()
+                                    && kind != Some(crate::menus::SHULKER_BOX)
+                                    && !spilling
+                                {
+                                    return Err(
+                                        "This edit would destroy the items of a container".into()
+                                    );
+                                }
+                                chunk.set_block_entity(
+                                    x.rem_euclid(16) as u8,
+                                    y,
+                                    z.rem_euclid(16) as u8,
+                                    None,
+                                )?;
                             }
                             if !retain && let Some(kind) = data.container_key(replacement) {
                                 chunk.set_block_entity(
@@ -188,6 +297,14 @@ impl World {
                                         [x, y, z],
                                         kind,
                                     )?),
+                                )?;
+                            }
+                            if !retain && Some(replacement) == beacon {
+                                chunk.set_block_entity(
+                                    x.rem_euclid(16) as u8,
+                                    y,
+                                    z.rem_euclid(16) as u8,
+                                    Some(crate::decor::idle_beacon()?),
                                 )?;
                             }
                             chunk.set_block(

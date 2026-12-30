@@ -67,6 +67,7 @@ impl ChunkView {
                     eye,
                     block_range: reach,
                     creative,
+                    operator: false,
                     blockers: &[],
                     bounds: Bounds {
                         min: Position::new(-30_000_000, dimension.min_y(), -30_000_000),
@@ -123,7 +124,7 @@ impl Mobs {
         let world = Arc::clone(&self.world);
         let blocks = Arc::clone(&self.blocks);
         let aim = move || -> Result<_> {
-            let Some((mode, eye)) = world.players.combat_pose(uuid, player)? else {
+            let Some((mode, eye, _)) = world.players.combat_pose(uuid, player)? else {
                 return Ok(None);
             };
             if world.players.dimension_of(uuid)? != Some(world.dimension) {

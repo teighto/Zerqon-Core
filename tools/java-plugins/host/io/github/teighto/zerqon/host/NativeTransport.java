@@ -27,6 +27,8 @@ final class NativeTransport {
     private static final int MAX_CALL_BYTES = 65_536;
     private static final int MAX_RESULT_BYTES = 262_144;
     private static final int MAX_RESULT_TOTAL_BYTES = 1_048_576;
+    private static final int MAX_PAPER_CALLS = 1_000_000;
+    private static final int MAX_PAPER_RESULT_BYTES = 16 * 1024 * 1024;
     private final Thread owner = Thread.currentThread();
     private final PrintStream output;
     private final InputStream input;
@@ -36,6 +38,7 @@ final class NativeTransport {
     private boolean active;
     private long parent;
     private long calls;
+    private long paperCalls;
     private int resultBytes;
     private NativeQueries.PlayerSnapshot eventPlayer;
     private List<NativeQueries.PlayerSnapshot> onlinePlayers;
@@ -73,7 +76,8 @@ final class NativeTransport {
         players.clear();
         calls = 0;
         resultBytes = 0;
-        active = operation.equals("load") || operation.equals("event") || operation.equals("shutdown");
+        paperCalls = 0;
+        active = operation.equals("load") || operation.equals("event") || operation.equals("paper") || operation.equals("shutdown");
     }
 
     void end() { active = false; eventPlayer = null; onlinePlayers = null; worlds = null; players.clear(); }
@@ -88,12 +92,20 @@ final class NativeTransport {
         NativeQueries.PlayerSnapshot player = player(Wire.object(context, "player"));
         boolean matches = switch (event) {
             case Event.Command command -> command.senderKind() == Event.SenderKind.PLAYER && command.sender().equals(player.name()) && command.operator() == player.operator();
-            case Event.PlayerJoin join -> join.uuid().equals(player.uuid().toString()) && join.name().equals(player.name());
-            case Event.PlayerQuit quit -> quit.uuid().equals(player.uuid().toString()) && quit.name().equals(player.name());
+            case Event.PlayerJoin join -> matches(player, join.uuid(), join.name());
+            case Event.PlayerQuit quit -> matches(player, quit.uuid(), quit.name());
+            case Event.PlayerChat chat -> matches(player, chat.uuid(), chat.name());
+            case Event.BlockBreak block -> matches(player, block.uuid(), block.name());
+            case Event.BlockInteract block -> matches(player, block.uuid(), block.name());
+            case Event.PlayerDeath death -> matches(player, death.uuid(), death.name());
             default -> false;
         };
         if (!matches || !player.online()) throw new IllegalArgumentException("Native context does not match event");
         eventPlayer = player;
+    }
+
+    private static boolean matches(NativeQueries.PlayerSnapshot player, String uuid, String name) {
+        return uuid.equals(player.uuid().toString()) && name.equals(player.name());
     }
 
     NativeQueryBinding.Scope bind(String plugin) {
@@ -132,11 +144,58 @@ final class NativeTransport {
                 if (worlds == null) worlds = query(plugin, operation("worlds"), NativeTransport::worldList);
                 return worlds;
             }
+            @Override public String block(String dimension, int x, int y, int z) {
+                JsonObject request = operation("block");
+                request.addProperty("dimension", dimension);
+                request.addProperty("x", x);
+                request.addProperty("y", y);
+                request.addProperty("z", z);
+                return query(plugin, request, value -> {
+                    Wire.fields(value, "block");
+                    return Wire.string(value, "block", 1024);
+                });
+            }
         });
     }
 
     void checkHealthy() throws IOException {
         if (poisoned) throw new IOException("Native query protocol is no longer synchronized");
+    }
+
+    /** A question from the Bukkit bridge. It may ask far more than one Zerqon plugin, because it speaks for all of its plugins. */
+    JsonObject ask(JsonObject query) {
+        if (Thread.currentThread() != owner || !active) throw new IllegalStateException("The server can be asked only from the main thread during a callback");
+        if (!negotiated) throw new UnsupportedOperationException("Server queries require host protocol 2");
+        if (poisoned) throw failure("Native query protocol is no longer synchronized", null);
+        if (paperCalls == MAX_PAPER_CALLS) throw new IllegalStateException("Plugins asked the server too many questions in one callback");
+        long call = ++paperCalls;
+        JsonObject request = new JsonObject();
+        request.addProperty("kind", "paper_call");
+        request.addProperty("parent_id", parent);
+        request.addProperty("call_id", call);
+        request.add("query", query);
+        output.println(request);
+        output.flush();
+        if (output.checkError()) throw failure("Native query output closed", null);
+        JsonObject response;
+        try {
+            byte[] line = Wire.readLine(input, MAX_PAPER_RESULT_BYTES);
+            if (line == null) throw new IOException("Native query input closed");
+            response = com.google.gson.JsonParser.parseString(new String(line, StandardCharsets.UTF_8)).getAsJsonObject();
+            if (!response.get("kind").getAsString().equals("paper_result") || response.get("parent_id").getAsLong() != parent || response.get("call_id").getAsLong() != call) throw new IOException("Native query response identity mismatch");
+        } catch (IOException | RuntimeException exception) { throw failure("Invalid server answer", exception); }
+        if (response.has("error")) throw new UnsupportedOperationException(response.get("error").getAsString());
+        return response.getAsJsonObject("value");
+    }
+
+    /** Sends part of a large answer ahead of the answer itself. */
+    void effects(JsonArray part) {
+        JsonObject frame = new JsonObject();
+        frame.addProperty("kind", "paper_effects");
+        frame.addProperty("parent_id", parent);
+        frame.add("effects", part);
+        output.println(frame);
+        output.flush();
     }
 
     private <T> T query(String plugin, JsonObject operation, Function<JsonObject, T> decode) {
@@ -225,7 +284,7 @@ final class NativeTransport {
         return new NativeQueries.Position(decimal(value, "x"), decimal(value, "y"), decimal(value, "z"), (float) decimal(value, "yaw"), (float) decimal(value, "pitch"));
     }
 
-    private static NativeQueries.PlayerSnapshot player(JsonObject value) {
+    static NativeQueries.PlayerSnapshot player(JsonObject value) {
         Wire.fields(value, "uuid", "session_id", "entity_id", "name", "world_uuid", "position", "operator", "online");
         return new NativeQueries.PlayerSnapshot(uuid(value, "uuid"), (int) Wire.integer(value, "session_id", 1, Integer.MAX_VALUE),
                 (int) Wire.integer(value, "entity_id", 1, Integer.MAX_VALUE), Wire.string(value, "name", 16), uuid(value, "world_uuid"),
@@ -247,6 +306,13 @@ final class NativeTransport {
         return List.copyOf(result);
     }
 
+    static NativeQueries.WorldSnapshot world(JsonObject world) {
+        Wire.fields(world, "uuid", "name", "key", "dimension", "environment", "min_height", "max_height", "spawn");
+        return new NativeQueries.WorldSnapshot(uuid(world, "uuid"), Wire.string(world, "name", 128),
+                Wire.string(world, "key", 256), Wire.string(world, "dimension", 256), Wire.string(world, "environment", 16),
+                Wire.signedInteger(world, "min_height", -20_000_000, 20_000_000), Wire.signedInteger(world, "max_height", -20_000_000, 20_000_000), position(Wire.object(world, "spawn")));
+    }
+
     private static List<NativeQueries.WorldSnapshot> worldList(JsonObject value) {
         Wire.fields(value, "worlds");
         JsonArray array = Wire.array(value, "worlds", 16);
@@ -254,11 +320,7 @@ final class NativeTransport {
         HashSet<UUID> identities = new HashSet<>();
         HashSet<String> keys = new HashSet<>();
         for (JsonElement element : array) {
-            JsonObject world = element.getAsJsonObject();
-            Wire.fields(world, "uuid", "name", "key", "dimension", "environment", "min_height", "max_height", "spawn");
-            NativeQueries.WorldSnapshot snapshot = new NativeQueries.WorldSnapshot(uuid(world, "uuid"), Wire.string(world, "name", 128),
-                    Wire.string(world, "key", 256), Wire.string(world, "dimension", 256), Wire.string(world, "environment", 16),
-                    Wire.signedInteger(world, "min_height", -20_000_000, 20_000_000), Wire.signedInteger(world, "max_height", -20_000_000, 20_000_000), position(Wire.object(world, "spawn")));
+            NativeQueries.WorldSnapshot snapshot = world(element.getAsJsonObject());
             if (!identities.add(snapshot.uuid()) || !keys.add(snapshot.key())) throw new IllegalArgumentException("Duplicate native world");
             result.add(snapshot);
         }

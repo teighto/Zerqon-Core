@@ -33,6 +33,16 @@ public final class NativeQueryPlugin implements Plugin {
             try { NativeQueries.serverSnapshot(); }
             catch (IllegalStateException ignored) { return List.of(new Action.Reply("caught protocol failure")); }
         }
+        if (command.command().equals("read")) {
+            java.util.UUID wanted = java.util.UUID.fromString(command.args().getFirst());
+            double before = NativeQueries.player(wanted).map(player -> player.position().x()).orElse(-1.0);
+            int online = NativeQueries.onlinePlayers().size();
+            double after = NativeQueries.player(wanted).map(player -> player.position().x()).orElse(-1.0);
+            NativeQueries.WorldSnapshot world = NativeQueries.worlds().getFirst();
+            NativeQueries.worlds();
+            NativeQueries.onlinePlayers();
+            return List.of(new Action.Reply(online + ":" + before + ":" + after + ":" + world.name() + ":" + world.minHeight() + ":" + world.maxHeight()));
+        }
         int calls = command.command().equals("limit") ? 129 : command.command().equals("twice") ? 2 : command.command().equals("aggregate") ? 5 : 1;
         String result = "";
         for (int index = 0; index < calls; index++) {

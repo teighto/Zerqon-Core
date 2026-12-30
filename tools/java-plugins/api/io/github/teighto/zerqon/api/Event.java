@@ -41,4 +41,43 @@ public sealed interface Event {
             Objects.requireNonNull(name, "name");
         }
     }
+
+    /** A task created with {@link Action.Schedule} is due. */
+    record Timer(String id) implements Event {
+        public Timer { Objects.requireNonNull(id, "id"); }
+    }
+
+    /** A valid chat line, before anybody sees it. Can be cancelled. */
+    record PlayerChat(String uuid, String name, String message) implements Event {
+        public PlayerChat {
+            Objects.requireNonNull(uuid, "uuid");
+            Objects.requireNonNull(name, "name");
+            Objects.requireNonNull(message, "message");
+        }
+    }
+
+    /** A player finished breaking a block. Can be cancelled. */
+    record BlockBreak(String uuid, String name, String dimension, int x, int y, int z) implements Event {
+        public BlockBreak {
+            Objects.requireNonNull(uuid, "uuid");
+            Objects.requireNonNull(name, "name");
+            Objects.requireNonNull(dimension, "dimension");
+        }
+    }
+
+    /** A player used a block or placed something on it. The item is null for an empty hand. Can be cancelled. */
+    record BlockInteract(String uuid, String name, String dimension, int x, int y, int z, String item) implements Event {
+        public BlockInteract {
+            Objects.requireNonNull(uuid, "uuid");
+            Objects.requireNonNull(name, "name");
+            Objects.requireNonNull(dimension, "dimension");
+        }
+    }
+
+    record PlayerDeath(String uuid, String name) implements Event {
+        public PlayerDeath {
+            Objects.requireNonNull(uuid, "uuid");
+            Objects.requireNonNull(name, "name");
+        }
+    }
 }

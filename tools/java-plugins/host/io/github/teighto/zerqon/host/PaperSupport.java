@@ -1,188 +1,150 @@
 package io.github.teighto.zerqon.host;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import io.github.teighto.zerqon.api.Action;
-import io.github.teighto.zerqon.api.Event;
 import io.github.teighto.zerqon.api.NativeQueries;
 import io.github.teighto.zerqon.paper.PaperBridge;
-import io.github.teighto.zerqon.paper.ReadOnlyServerView;
+import io.github.teighto.zerqon.paper.ServerView;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
-import org.bukkit.event.player.PlayerJoinEvent;
-import org.bukkit.event.player.PlayerQuitEvent;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.logging.Level;
 import org.bukkit.plugin.PluginDescriptionFile;
 import org.bukkit.plugin.java.JavaPlugin;
 
+/** Runs Bukkit plugins. The server sends events as plain JSON, and gets back everything the plugins changed. */
 final class PaperSupport implements AutoCloseable {
     private final PaperBridge bridge;
-    private final NativeTransport transport;
     private final Map<String, Entry> entries = new LinkedHashMap<>();
-    private final Map<String, String> metadataNames = new LinkedHashMap<>();
+    private final List<JsonObject> effects = new ArrayList<>();
+    private ServerView.PlayerData actor;
     private boolean closed;
-    private boolean started;
 
-    PaperSupport(Path directory, NativeTransport transport) {
-        this.transport = transport;
-        Path serverDirectory = directory;
-        if (directory.getFileName().toString().equals("java-plugins") && directory.getParent() != null && directory.getParent().getFileName().toString().equals("plugins")) {
-            serverDirectory = directory.getParent().getParent();
-        }
-        bridge = new PaperBridge(serverDirectory, plugin -> {
-            String identity = metadataNames.get(plugin.getName().toLowerCase(Locale.ROOT));
-            if (identity == null) throw new IllegalStateException("Paper callback has no host identity");
-            var scope = transport.bind(identity);
-            return scope::close;
-        }, new ReadOnlyServerView() {
-            @Override public List<PlayerData> onlinePlayers() { return NativeQueries.onlinePlayers().stream().map(PaperSupport::playerData).toList(); }
-            @Override public java.util.Optional<PlayerData> player(java.util.UUID uuid, Integer session) {
-                return (session == null ? NativeQueries.player(uuid) : NativeQueries.player(uuid, session)).map(PaperSupport::playerData);
+    /** {@code root} is the server directory, which plugins see as the current one. */
+    PaperSupport(Path root, NativeTransport transport) {
+        bridge = new PaperBridge(root, plugin -> () -> {}, new ServerView() {
+            @Override public JsonObject ask(JsonObject query) { return transport.ask(query); }
+            @Override public PlayerData eventPlayer() { return actor; }
+            @Override public List<PlayerData> onlinePlayers() {
+                List<PlayerData> players = new ArrayList<>();
+                for (JsonElement player : ask(query("online_players")).getAsJsonArray("players")) players.add(playerData(player.getAsJsonObject()));
+                return players;
+            }
+            @Override public Optional<PlayerData> player(UUID uuid, Integer session) {
+                return onlinePlayers().stream().filter(player -> player.uuid().equals(uuid) && (session == null || session == player.sessionId())).findFirst();
             }
             @Override public List<WorldData> worlds() {
-                return NativeQueries.worlds().stream().map(world -> new WorldData(world.uuid(), world.name(), world.key(), world.dimension(), world.environment(), world.minHeight(), world.maxHeight(), position(world.spawn()))).toList();
+                List<WorldData> worlds = new ArrayList<>();
+                for (JsonElement entry : ask(query("worlds")).getAsJsonArray("worlds")) {
+                    NativeQueries.WorldSnapshot world = NativeTransport.world(entry.getAsJsonObject());
+                    worlds.add(new WorldData(world.uuid(), world.name(), world.key(), world.dimension(), world.environment(), world.minHeight(), world.maxHeight(), position(world.spawn())));
+                }
+                return worlds;
             }
-            @Override public PlayerData eventPlayer() { return transport.eventPlayer() == null ? null : playerData(transport.eventPlayer()); }
         });
     }
 
-    private static ReadOnlyServerView.Position position(NativeQueries.Position position) {
-        return new ReadOnlyServerView.Position(position.x(), position.y(), position.z(), position.yaw(), position.pitch());
-    }
-    private static ReadOnlyServerView.PlayerData playerData(NativeQueries.PlayerSnapshot player) {
-        return new ReadOnlyServerView.PlayerData(player.uuid(), player.sessionId(), player.entityId(), player.name(), player.worldUuid(), position(player.position()), player.operator(), player.online());
+    private static JsonObject query(String name) { JsonObject query = new JsonObject(); query.addProperty("query", name); return query; }
+    private static ServerView.Position position(NativeQueries.Position at) { return new ServerView.Position(at.x(), at.y(), at.z(), at.yaw(), at.pitch()); }
+    private static ServerView.PlayerData playerData(JsonObject value) {
+        NativeQueries.PlayerSnapshot player = NativeTransport.player(value);
+        return new ServerView.PlayerData(player.uuid(), player.sessionId(), player.entityId(), player.name(), player.worldUuid(), position(player.position()), player.operator(), player.online());
     }
 
-    JsonArray load(List<Path> paths, String version) {
+    JsonArray load(List<Path> files) {
         JsonArray results = new JsonArray();
-        Map<String, Candidate> pending = new LinkedHashMap<>();
-        for (Path path : paths) {
-            String filename = identity(path);
-            if (entries.containsKey(filename)) { Entry existing = entries.get(filename); results.add(result(filename, existing.enabled(), new JsonArray(), "plugin already loaded")); continue; }
+        Map<Path, PluginDescriptionFile> found = new LinkedHashMap<>();
+        for (Path file : files) {
             try {
-                PluginDescriptionFile metadata = PaperBridge.description(path);
-                String key = metadata.getName().toLowerCase(Locale.ROOT);
-                if (pending.containsKey(key) || metadataNames.containsKey(key)) { throw new IllegalArgumentException("Duplicate Paper plugin metadata name: " + metadata.getName()); }
-                pending.put(key, new Candidate(path, filename, metadata));
-            } catch (Exception | LinkageError failure) { results.add(result(filename, false, new JsonArray(), Wire.error(failure))); }
+                PluginDescriptionFile meta = PaperBridge.description(file);
+                if (found.values().stream().anyMatch(other -> other.getName().equalsIgnoreCase(meta.getName()))) throw new IllegalArgumentException("Another file already holds the plugin " + meta.getName());
+                found.put(file, meta);
+            } catch (Exception | LinkageError failure) { results.add(PluginHost.result(PluginHost.identity(file), false, new JsonArray(), Wire.error(failure))); }
         }
-        while (!pending.isEmpty()) {
-            boolean progress = false;
-            for (var candidate : new ArrayList<>(pending.entrySet())) {
-                Candidate value = candidate.getValue();
-                boolean waiting = value.metadata.getDepend().stream().map(name -> name.toLowerCase(Locale.ROOT)).anyMatch(pending::containsKey);
-                if (waiting) { continue; }
-                pending.remove(candidate.getKey()); progress = true;
-                JavaPlugin plugin = null;
-                try {
-                    metadataNames.put(candidate.getKey(), value.identity);
-                    plugin = bridge.load(value.path);
-                    bridge.enable(plugin);
-                    List<Action> actions = new ArrayList<>();
-                    for (PaperBridge.CommandInfo command : bridge.commands(plugin)) {
-                        String permission = command.permission();
-                        actions.add(new Action.RegisterCommand(command.name(), command.description(), permission == null || permission.isEmpty() ? null : permission));
-                    }
-                    JsonArray output = Wire.actions(actions, new Event.Enable(version));
-                    entries.put(value.identity, new Entry(plugin));
-                    metadataNames.put(candidate.getKey(), value.identity);
-                    results.add(result(value.identity, true, output, null));
-                } catch (Exception | LinkageError | AssertionError failure) {
-                    if (plugin != null && plugin.isEnabled()) { try { bridge.disable(plugin); } catch (RuntimeException cleanup) { failure.addSuppressed(cleanup); } }
-                    metadataNames.remove(candidate.getKey());
-                    results.add(result(value.identity, false, new JsonArray(), Wire.error(failure)));
-                }
-            }
-            if (!progress) {
-                for (Candidate candidate : pending.values()) { results.add(result(candidate.identity, false, new JsonArray(), "Circular Paper plugin dependency")); }
-                break;
-            }
+        bridge.begin();
+        for (PaperBridge.Started started : bridge.start(found)) {
+            String identity = PluginHost.identity(started.file());
+            if (started.plugin() != null) entries.put(identity, new Entry(started.plugin()));
+            results.add(result(identity, started.name(), started.plugin() != null, started.failure() == null ? null : Wire.error(started.failure())));
         }
-        if (!started && !entries.isEmpty()) {
-            started = true;
-            bridge.fire(new org.bukkit.event.server.ServerLoadEvent(org.bukkit.event.server.ServerLoadEvent.LoadType.STARTUP));
-        }
+        effects.addAll(bridge.drain());
         return results;
     }
 
-    boolean contains(String name) { return entries.containsKey(name); }
+    boolean contains(String identity) { return entries.containsKey(identity); }
     int size() { return entries.size(); }
-    JsonObject existing(String name) { Entry entry = entries.get(name); return result(name, entry.enabled(), new JsonArray(), "plugin already loaded"); }
 
     JsonArray list() {
         JsonArray result = new JsonArray();
-        entries.forEach((name, entry) -> result.add(result(name, entry.enabled(), new JsonArray(), entry.error)));
+        entries.forEach((identity, entry) -> result.add(result(identity, entry.plugin.getName(), entry.plugin.isEnabled(), null)));
         return result;
     }
 
-    JsonArray dispatch(String target, Event event) {
-        JsonArray results = new JsonArray();
-        if (event instanceof Event.Tick tick) {
-            if (target != null) { throw new IllegalArgumentException("Paper ticks must target the whole host"); }
-            bridge.tick(tick.tick());
-        }
-        if (transport.eventPlayer() != null && (event instanceof Event.PlayerJoin || event instanceof Event.PlayerQuit)) {
-            if (target != null) throw new IllegalArgumentException("Native player lifecycle events must target the whole host");
-            if (event instanceof Event.PlayerJoin) bridge.playerJoined(playerData(transport.eventPlayer()));
-            else bridge.playerQuit(playerData(transport.eventPlayer()));
-        }
-        for (var entry : entries.entrySet()) {
-            if (target != null && !target.equals(entry.getKey())) { continue; }
-            Entry loaded = entry.getValue();
-            if (!loaded.enabled()) {
-                if (target != null) { results.add(result(entry.getKey(), false, new JsonArray(), loaded.error)); }
-                continue;
+    /** One callback. A failure in it is logged, and what plugins changed before it still counts. */
+    void event(JsonObject event) {
+        String kind = Wire.string(event, "event", 64);
+        actor = event.has("player") ? playerData(event.getAsJsonObject("player")) : null;
+        bridge.begin();
+        try {
+            switch (kind) {
+                case "tick" -> bridge.tick(event.get("tick").getAsLong());
+                case "player_join" -> bridge.events().joined(actor);
+                case "player_quit" -> bridge.events().left(actor);
+                case "command" -> {
+                    for (String line : bridge.events().run(actor, event.get("line").getAsString())) effects.add(effect("reply", "text", line));
+                }
+                case "complete" -> {
+                    JsonArray values = new JsonArray();
+                    bridge.events().complete(actor, event.get("line").getAsString()).stream().limit(1000).forEach(values::add);
+                    JsonObject answer = new JsonObject();
+                    answer.addProperty("action", "suggestions");
+                    answer.add("values", values);
+                    effects.add(answer);
+                }
+                default -> bridge.events().handle(event, actor);
             }
-            try {
-                List<Action> actions = new ArrayList<>();
-                if (event instanceof Event.Command command) {
-                    if (target == null) { continue; }
-                    for (String reply : bridge.executeFor(loaded.plugin, command.sender(), command.operator(), command.senderKind() == Event.SenderKind.CONSOLE, command.command(), command.args())) { actions.add(new Action.Reply(reply)); }
-                } else if (event instanceof Event.PlayerJoin && transport.eventPlayer() == null && bridge.hasListeners(loaded.plugin, PlayerJoinEvent.class)) {
-                    throw new UnsupportedOperationException("Native Paper PlayerJoinEvent adapter is not implemented");
-                } else if (event instanceof Event.PlayerQuit && transport.eventPlayer() == null && bridge.hasListeners(loaded.plugin, PlayerQuitEvent.class)) {
-                    throw new UnsupportedOperationException("Native Paper PlayerQuitEvent adapter is not implemented");
-                } else if (event instanceof Event.Disable) { bridge.disable(loaded.plugin); }
-                results.add(result(entry.getKey(), loaded.enabled(), Wire.actions(actions, event), null));
-            } catch (Exception | LinkageError | AssertionError failure) {
-                loaded.error = Wire.error(failure);
-                try { if (loaded.plugin.isEnabled()) { bridge.disable(loaded.plugin); } }
-                catch (RuntimeException cleanup) { failure.addSuppressed(cleanup); }
-                results.add(result(entry.getKey(), false, new JsonArray(), loaded.error));
-            }
+        } catch (RuntimeException | LinkageError | AssertionError | StackOverflowError failure) {
+            PaperBridge.log().log(Level.SEVERE, "Could not handle the server event " + kind, failure);
+        } finally {
+            effects.addAll(bridge.drain());
+            actor = null;
         }
-        return results;
     }
+    private static JsonObject effect(String action, String field, String value) {
+        JsonObject effect = new JsonObject();
+        effect.addProperty("action", action);
+        effect.addProperty(field, value);
+        return effect;
+    }
+
+    /** What plugins changed since the last answer. */
+    List<JsonObject> takeEffects() { List<JsonObject> taken = List.copyOf(effects); effects.clear(); return taken; }
 
     JsonArray shutdown() {
         JsonArray results = new JsonArray();
-        if (closed) { return results; }
-        for (var entry : new ArrayList<>(entries.entrySet()).reversed()) {
-            Entry plugin = entry.getValue();
-            try { if (plugin.enabled()) { bridge.disable(plugin.plugin); } }
-            catch (RuntimeException | LinkageError | AssertionError failure) { plugin.error = Wire.error(failure); }
-            results.add(result(entry.getKey(), false, new JsonArray(), plugin.error));
-        }
+        if (closed) return results;
+        closed = true;
+        bridge.begin();
+        String error = null;
+        try { bridge.stop(); bridge.disableAll(); }
+        catch (RuntimeException | LinkageError | AssertionError failure) { error = Wire.error(failure); PaperBridge.log().log(Level.SEVERE, "Plugins did not stop cleanly", failure); }
+        effects.addAll(bridge.drain());
+        bridge.close();
+        for (var entry : entries.entrySet()) results.add(result(entry.getKey(), entry.getValue().plugin.getName(), false, error));
         entries.clear();
-        try { bridge.close(); } finally { metadataNames.clear(); closed = true; }
         return results;
     }
 
     @Override public void close() { shutdown(); }
-    private static String identity(Path path) { String file = path.getFileName().toString(); return file.substring(0, file.length() - 4); }
-    private static JsonObject result(String name, boolean enabled, JsonArray actions, String error) {
-        JsonObject value = new JsonObject(); value.addProperty("name", name); value.addProperty("enabled", enabled); value.add("actions", actions);
-        if (error != null) { value.addProperty("error", error); }
+    private static JsonObject result(String identity, String title, boolean enabled, String error) {
+        JsonObject value = PluginHost.result(identity, enabled, new JsonArray(), error);
+        value.addProperty("title", title);
         return value;
     }
-    private record Candidate(Path path, String identity, PluginDescriptionFile metadata) {}
-    private static final class Entry {
-        private final JavaPlugin plugin;
-        private String error;
-        Entry(JavaPlugin plugin) { this.plugin = plugin; }
-        boolean enabled() { return plugin.isEnabled() && error == null; }
-    }
+    private record Entry(JavaPlugin plugin) {}
 }

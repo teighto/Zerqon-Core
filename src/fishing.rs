@@ -35,6 +35,8 @@ struct Hook {
     revision: u64,
     dimension: Dimension,
     rod: Rod,
+    /// The level of the lure enchantment.
+    lure: u8,
     id: i32,
     uuid: Uuid,
     kind: i32,
@@ -54,16 +56,6 @@ enum Phase {
 
 fn random(limit: u16) -> u16 {
     (Uuid::new_v4().as_u128() % u128::from(limit)) as u16
-}
-
-// 26.3 data/minecraft/loot_table/gameplay/fishing/fish.json
-fn fish(roll: u16) -> &'static str {
-    match roll {
-        0..60 => "minecraft:cod",
-        60..85 => "minecraft:salmon",
-        85..87 => "minecraft:tropical_fish",
-        _ => "minecraft:pufferfish",
-    }
 }
 
 fn cast([x, y, z]: [f64; 3], [yaw, pitch]: [f32; 2]) -> ([f64; 3], [f64; 3]) {
@@ -101,14 +93,53 @@ impl<'a> Terrain<'a> {
         })
     }
 
-    fn contact(&self, pos: [f64; 3]) -> Option<Contact> {
-        let [x, y, z] = pos.map(|v| v.floor() as i32);
+    /// Five blocks of still water or free air on each side, from below the
+    /// hook up to two blocks above. Only there does treasure bite.
+    fn open_water(&self, hook: [f64; 3]) -> bool {
+        let [x, y, z] = hook.map(|v| v.floor() as i32);
+        // Whether everything on a level is water, or everything is air.
+        let level = |y: i32| -> Option<bool> {
+            let mut all = None;
+            for at in (-2..=2).flat_map(|dx| (-2..=2).map(move |dz| [x + dx, y, z + dz])) {
+                let state = self.state(at)?;
+                let water = if state.is_air() || state.key() == "minecraft:lily_pad" {
+                    false
+                } else if state.key() == "minecraft:water" && state.property("level") == Some("0") {
+                    true
+                } else {
+                    return None;
+                };
+                if *all.get_or_insert(water) != water {
+                    return None;
+                }
+            }
+            all
+        };
+        let mut below = None;
+        for dy in -1..=2 {
+            let Some(water) = level(y + dy) else {
+                return false;
+            };
+            if (water && below == Some(false)) || (!water && below.is_none()) {
+                return false;
+            }
+            below = Some(water);
+        }
+        true
+    }
+
+    fn state(&self, [x, y, z]: [i32; 3]) -> Option<zerqon_blocks::State<'a>> {
         let chunk = self
             .chunks
             .iter()
             .find(|c| c.x == x.div_euclid(16) && c.z == z.div_euclid(16))?;
         let id = chunk.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)?;
-        let state = self.blocks.state(StateId(id)).ok()?;
+        self.blocks.state(StateId(id)).ok()
+    }
+
+    fn contact(&self, pos: [f64; 3]) -> Option<Contact> {
+        let [_, y, _] = pos.map(|v| v.floor() as i32);
+        let state = self.state(pos.map(|v| v.floor() as i32))?;
         if state.is_air() {
             return Some(Contact::Air);
         }
@@ -184,7 +215,13 @@ impl Hook {
                         Phase::Waiting(1) => Phase::Biting(20 + random(21)),
                         Phase::Waiting(left) => Phase::Waiting(left - 1),
                         Phase::Biting(left) if left > 1 => Phase::Biting(left - 1),
-                        _ => Phase::Waiting(100 + random(501)),
+                        _ => {
+                            // Lure takes five seconds off the wait for a fish,
+                            // which then needs one to four to reach the hook.
+                            let lure = 100 * u16::from(self.lure.min(5));
+                            let wait = (100 + random(501)).saturating_sub(lure).max(1);
+                            Phase::Waiting(wait + 20 + random(61))
+                        }
                     };
                     let dip = if self.biting() { 0.35 } else { 0.04 };
                     self.position[1] = (surface - dip).max(self.position[1].floor() + 0.02);
@@ -363,9 +400,10 @@ impl Fishing {
         rod: Rod,
         angles: [f32; 2],
     ) -> Result<()> {
+        let items = state.items.as_deref().ok_or("item catalog unavailable")?;
         // Consume a hook before awaiting any I/O. A second use cannot collect
         // the same bite, even during a disconnect or a slow player save.
-        let hook = {
+        let (hook, owner) = {
             let mut hooks = self.hooks.lock().map_err(|_| "fishing lock poisoned")?;
             let Some(owner) = state
                 .players
@@ -379,15 +417,17 @@ impl Fishing {
                 if !retrieve {
                     return Ok(());
                 }
-                previous
+                (previous, owner)
             } else {
                 let (position, velocity) = cast(owner.xyz, angles);
+                let spell = |rod: &Rod, name| crate::loot::level(items, rod.stack(), name);
                 let mut hook = Hook {
                     owner: id,
                     dimension: owner.dimension,
                     revision: owner.revision,
                     id: self.ids.next()?,
                     uuid: Uuid::new_v4(),
+                    lure: spell(&rod, "minecraft:lure")? as u8,
                     rod,
                     kind: state
                         .data
@@ -404,15 +444,56 @@ impl Fishing {
                 return Ok(());
             }
         };
-        let contact = Terrain::near(state, &hook)?.contact(hook.position);
-        let (catch, wear) = match (hook.phase, contact) {
-            (Phase::Biting(_), Some(Contact::Water(_))) => (Some(fish(random(100))), 1),
-            (Phase::Grounded(_), Some(Contact::Solid)) => (None, 2),
+        let place = Terrain::near(state, &hook)?;
+        let open_water = place.open_water(hook.position);
+        let contact = place.contact(hook.position);
+        let (bites, wear) = match (hook.phase, contact) {
+            (Phase::Biting(_), Some(Contact::Water(_))) => (true, 1),
+            (Phase::Grounded(_), Some(Contact::Solid)) => (false, 2),
             _ => return Ok(()),
         };
+        let mut dice = crate::loot::Dice::random();
+        let catch = if bites {
+            let world = state
+                .world_in(hook.dimension)
+                .ok_or("fishing world unavailable")?;
+            let [x, _, z] = hook.position.map(|v| v.floor() as i32);
+            let luck = crate::loot::level(items, hook.rod.stack(), "minecraft:luck_of_the_sea")?;
+            let cause = crate::loot::Cause {
+                items,
+                block: None,
+                beside: &|_| None,
+                tool: &None,
+                explosion: None,
+                by_entity: true,
+                scene: crate::loot::Scene {
+                    biome: state
+                        .data
+                        .as_deref()
+                        .and_then(|data| data.biome_name(world.biome_at(x, z))),
+                    open_water,
+                    luck: f64::from(luck),
+                    ..Default::default()
+                },
+            };
+            crate::loot::roll("gameplay/fishing", &cause, &mut dice)?.pop()
+        } else {
+            None
+        };
+        let ([x, y, z], dimension) = (owner.xyz, hook.dimension);
+        let (rod, caught) = (hook.rod.stack().clone(), catch.clone());
         inventory
             .reel_in(hook.rod, hook.revision, catch, wear)
             .await?;
+        if bites {
+            let caught = caught.into_iter().collect();
+            let deed = crate::deeds::Deed::Fished { rod, caught };
+            state.players.deeds.tell(uuid, deed);
+            let amount = 1 + dice.below(6);
+            state
+                .throwables
+                .drop_experience(dimension, [x, y + 0.5, z + 0.5], amount)?;
+        }
         Ok(())
     }
 }

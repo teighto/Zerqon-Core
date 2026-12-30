@@ -12,6 +12,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use tokio::{sync::watch, time::Instant};
+use zerqon_world::Dimension;
 
 #[cfg(test)]
 mod native_runtime_tests;
@@ -23,21 +24,55 @@ pub struct ServerQueries {
     pub shutdown: watch::Receiver<bool>,
     pub operators: Arc<Mutex<OperatorStore>>,
     pub worlds: Arc<[NativeWorld]>,
+    pub access: ServerAccess,
+}
+
+/// What queries need beyond the player registry.
+#[derive(Default)]
+pub struct ServerAccess {
+    pub levels: Vec<Arc<crate::runtime::World>>,
+    pub blocks: Option<Arc<zerqon_blocks::Catalog>>,
+    pub storage: Arc<crate::plugin_storage::PluginStorage>,
 }
 
 impl ServerQueries {
-    fn player_world(&self) -> Result<uuid::Uuid, NativeQueryError> {
-        match self.worlds.as_ref() {
-            [world] if world.valid() => Ok(world.uuid),
-            [] => Err(NativeQueryError::new(
-                NativeErrorCode::Unavailable,
-                "World is unavailable",
-            )),
-            _ => Err(NativeQueryError::new(
-                NativeErrorCode::Unsupported,
-                "Player world mapping requires one active world",
-            )),
+    fn player_world(&self, dimension: Dimension) -> Result<uuid::Uuid, NativeQueryError> {
+        self.worlds
+            .iter()
+            .find(|world| world.dimension == dimension.key() && world.valid())
+            .map(|world| world.uuid)
+            .ok_or_else(|| {
+                NativeQueryError::new(NativeErrorCode::Unavailable, "World is unavailable")
+            })
+    }
+
+    async fn block(&self, dimension: &str, position: [i32; 3]) -> Result<String, NativeQueryError> {
+        let level = Dimension::from_key(dimension)
+            .and_then(|dimension| {
+                self.access
+                    .levels
+                    .iter()
+                    .find(|level| level.dimension == dimension)
+            })
+            .ok_or_else(|| NativeQueryError::new(NativeErrorCode::NotFound, "Unknown dimension"))?;
+        if !level.dimension.contains_y(position[1]) {
+            return Err(NativeQueryError::new(
+                NativeErrorCode::InvalidArgument,
+                "Block is outside the world height",
+            ));
         }
+        let unavailable =
+            || NativeQueryError::new(NativeErrorCode::Unavailable, "Block cannot be read");
+        let states = level.read_blocks(vec![position]).await.map_err(|error| {
+            tracing::debug!(%error, "Native block read failed");
+            unavailable()
+        })?;
+        let state = states
+            .first()
+            .zip(self.access.blocks.as_ref())
+            .and_then(|(state, blocks)| blocks.state(zerqon_blocks::StateId(*state)).ok())
+            .ok_or_else(unavailable)?;
+        Ok(block_text(state))
     }
 
     pub fn player_context(
@@ -56,7 +91,7 @@ impl ServerQueries {
                     "Player session is no longer active",
                 )
             })?;
-        let world_uuid = self.player_world()?;
+        let world_uuid = self.player_world(snapshot.dimension)?;
         let operators = self.operators.try_lock().map_err(|_| {
             NativeQueryError::new(
                 NativeErrorCode::Unavailable,
@@ -66,6 +101,19 @@ impl ServerQueries {
         Ok(NativeEventContext {
             player: native_player(snapshot, world_uuid, &operators),
         })
+    }
+}
+
+/// A block as commands and plugins write it, such as `minecraft:lever[face=wall]`.
+pub(crate) fn block_text(state: zerqon_blocks::State<'_>) -> String {
+    let properties: Vec<_> = state
+        .properties()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    if properties.is_empty() {
+        state.key().to_owned()
+    } else {
+        format!("{}[{}]", state.key(), properties.join(","))
     }
 }
 
@@ -136,7 +184,26 @@ impl NativeQueryService for ServerQueries {
                 query,
                 NativeQuery::OnlinePlayers | NativeQuery::Player { .. }
             ) {
-                self.player_world()?;
+                // Without worlds no retry can succeed.
+                self.player_world(Dimension::Overworld)?;
+            }
+            match &query {
+                NativeQuery::Block { dimension, x, y, z } => {
+                    return Ok(NativeQueryValue::Block {
+                        block: self.block(dimension, [*x, *y, *z]).await?,
+                    });
+                }
+                NativeQuery::Storage { key } => {
+                    return self
+                        .access
+                        .storage
+                        .get(&context.plugin, key)
+                        .map(|stored| NativeQueryValue::Storage { stored })
+                        .map_err(|error| {
+                            NativeQueryError::new(NativeErrorCode::Internal, error.to_string())
+                        });
+                }
+                _ => {}
             }
             loop {
                 if Instant::now() >= context.deadline {
@@ -197,8 +264,11 @@ impl ServerQueries {
                     tick: self.tick.load(Ordering::Acquire),
                 }))
             }
+            NativeQuery::Block { .. } | NativeQuery::Storage { .. } => Err(NativeQueryError::new(
+                NativeErrorCode::Internal,
+                "Query is handled elsewhere",
+            )),
             NativeQuery::OnlinePlayers => {
-                let world_uuid = self.player_world()?;
                 let snapshots = self
                     .players
                     .snapshots_bounded(MAX_QUERY_PLAYERS)
@@ -212,12 +282,14 @@ impl ServerQueries {
                 Ok(NativeQueryValue::OnlinePlayers {
                     players: snapshots
                         .into_iter()
-                        .map(|snapshot| native_player(snapshot, world_uuid, &operators))
-                        .collect(),
+                        .map(|snapshot| {
+                            let world = self.player_world(snapshot.dimension)?;
+                            Ok(native_player(snapshot, world, &operators))
+                        })
+                        .collect::<Result<_, NativeQueryError>>()?,
                 })
             }
             NativeQuery::Player { uuid, session_id } => {
-                let world_uuid = self.player_world()?;
                 let snapshot = self
                     .players
                     .query_snapshot(uuid)
@@ -231,7 +303,11 @@ impl ServerQueries {
                 })?;
                 Ok(NativeQueryValue::Player {
                     player: snapshot
-                        .map(|snapshot| native_player(snapshot, world_uuid, &operators)),
+                        .map(|snapshot| {
+                            let world = self.player_world(snapshot.dimension)?;
+                            Ok::<_, NativeQueryError>(native_player(snapshot, world, &operators))
+                        })
+                        .transpose()?,
                 })
             }
             NativeQuery::Worlds => {
@@ -241,9 +317,19 @@ impl ServerQueries {
                         "World query exceeds its capacity",
                     ));
                 }
-                Ok(NativeQueryValue::Worlds {
-                    worlds: self.worlds.to_vec(),
-                })
+                let mut worlds = self.worlds.to_vec();
+                // The spawn can be moved by a command after startup.
+                for world in &mut worlds {
+                    if let Some(level) = self
+                        .access
+                        .levels
+                        .iter()
+                        .find(|level| level.dimension.key() == world.dimension)
+                    {
+                        world.spawn = level.native_spawn();
+                    }
+                }
+                Ok(NativeQueryValue::Worlds { worlds })
             }
         }
     }
@@ -310,6 +396,7 @@ mod tests {
                 OperatorStore::load(&directory.path().join("ops.json")).unwrap(),
             )),
             worlds: Arc::from([world.clone()]),
+            access: ServerAccess::default(),
         };
         let (sender, _outbound) = mpsc::channel(32);
         let (disconnect, _disconnected) = watch::channel(false);
@@ -451,6 +538,7 @@ mod tests {
             shutdown: receiver,
             operators: operators(),
             worlds: Arc::from([]),
+            access: ServerAccess::default(),
         };
         let (sender, _outbound) = mpsc::channel(8);
         let (disconnect, _disconnected) = watch::channel(false);
@@ -519,6 +607,7 @@ mod tests {
             shutdown: receiver,
             operators: operators(),
             worlds: Arc::from([]),
+            access: ServerAccess::default(),
         };
         let mut context = context();
         context.deadline = Instant::now();
@@ -561,6 +650,7 @@ mod tests {
                     pitch: 0.0,
                 },
             }]),
+            access: ServerAccess::default(),
         };
         let (started, running) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
@@ -583,27 +673,19 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires built Java25 host and original Paper read-model fixture"]
-    async fn paper_command_survives_transient_operator_contention_in_native_query() {
+    #[ignore = "requires built Java25 host and its test plugins"]
+    async fn java_command_survives_transient_operator_contention_in_native_query() {
         use crate::java_plugins::{JavaPluginConfig, JavaPlugins};
         use crate::plugin_services::NativeEnvironment;
-        use std::io::Write;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let directory = tempfile::tempdir().unwrap();
         let plugin_dir = directory.path().join("plugins/java-plugins");
         std::fs::create_dir_all(&plugin_dir).unwrap();
-        let mut jar =
-            zip::ZipWriter::new(std::fs::File::create(plugin_dir.join("busy.jar")).unwrap());
-        let options = zip::write::SimpleFileOptions::default();
-        jar.start_file("plugin.yml", options).unwrap();
-        jar.write_all(b"name: BusyProbe\nversion: 1\nmain: io.github.teighto.zerqon.fixtures.ReadOnlyPaperProbe\napi-version: '26.3'\ncommands:\n  read: {}\npermissions:\n  native.public:\n    default: true\n  native.operator:\n    default: op\n").unwrap();
-        let class = "io/github/teighto/zerqon/fixtures/ReadOnlyPaperProbe.class";
-        jar.start_file(class, options).unwrap();
-        jar.write_all(
-            &std::fs::read(root.join("target/paper-bridge/fixtures").join(class)).unwrap(),
+        std::fs::copy(
+            root.join("target/java-plugins/native-query-plugin.jar"),
+            plugin_dir.join("busy.jar"),
         )
         .unwrap();
-        jar.finish().unwrap();
         let players = Players::new(4, 64.0, 159, Arc::new(EntityIds::default()));
         let (outbound, _packets) = mpsc::channel(32);
         let (disconnect, _disconnected) = watch::channel(false);
@@ -646,6 +728,7 @@ mod tests {
                     pitch: 0.0,
                 },
             }]),
+            access: ServerAccess::default(),
         });
         let context = service.player_context(uuid, player.id()).unwrap();
         struct Observed {
@@ -665,26 +748,21 @@ mod tests {
             }
         }
         let called = Arc::new(tokio::sync::Notify::new());
-        let mut extra: Vec<_> = std::fs::read_dir(root.join("libraries/paper"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|extension| extension == "jar"))
-            .collect();
-        extra.sort();
         let plugins = Arc::new(
             JavaPlugins::spawn_with_services(
                 JavaPluginConfig {
                     java: "java".into(),
                     host_jar: root.join("libraries/zerqon-java-host-0.0.1.jar"),
                     gson_jar: root.join("libraries/gson-2.13.2.jar"),
-                    extra_classpath: extra,
+                    extra_classpath: Vec::new(),
                     directory: plugin_dir,
                     server_version: "0.0.1".into(),
                     request_timeout: Duration::from_secs(3),
                     startup_timeout: Duration::from_secs(15),
                     queue_capacity: 4,
                     heap_mib: 128,
-                    paper_1_21_11_preview: false,
+                    paper_directory: None,
+                    game_data: None,
                 },
                 Arc::new(Observed {
                     service,
@@ -711,7 +789,7 @@ mod tests {
                         sender_kind: zerqon_plugin_api::SenderKind::Player,
                         operator: false,
                         command: "read".into(),
-                        args: Vec::new(),
+                        args: vec![uuid.to_string()],
                     },
                     Some("busy".into()),
                     context,
@@ -726,13 +804,15 @@ mod tests {
         holder.join().unwrap();
         assert!(
             early.is_err(),
-            "transient busy failed the Paper command immediately: {early:?}"
+            "transient busy failed the command immediately: {early:?}"
         );
         let response = request.await.unwrap().unwrap();
         assert!(response[0].enabled, "{response:?}");
         assert!(response[0].error.is_none(), "{response:?}");
         assert!(
-            matches!(&response[0].actions[0], zerqon_plugin_api::Action::Reply {message} if message.contains("BusyPlayer:true:false:true:false"))
+            matches!(&response[0].actions[0], zerqon_plugin_api::Action::Reply {message} if message == "1:0.5:0.5:world:-64:320"),
+            "{:?}",
+            response[0].actions
         );
         assert!(plugins.list().await.unwrap()[0].enabled);
         plugins.shutdown().await.unwrap();

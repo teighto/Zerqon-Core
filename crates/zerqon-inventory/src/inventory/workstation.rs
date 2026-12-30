@@ -98,6 +98,7 @@ impl PlayerInventory {
         let input_count = kind.inputs();
         let mut drops = Vec::new();
         let mut reward = 0_u32;
+        let mut made: Option<Made> = None;
         if kind.has_result() && request.slot == input_count as i16 {
             if next.drag.is_some() {
                 return Err(InventoryError::InvalidDragSequence);
@@ -113,6 +114,20 @@ impl PlayerInventory {
                     }
                     break;
                 };
+                let recipe = recipes.smithing_recipe(&next.slots[..input_count]);
+                let proof = recipe
+                    .filter(|_| kind == Workstation::Smithing)
+                    .map(|name| Made {
+                        recipe: name.to_owned(),
+                        special: false,
+                        output: output.clone(),
+                        times: 1,
+                        used: next.slots[..input_count]
+                            .iter()
+                            .flatten()
+                            .cloned()
+                            .collect(),
+                    });
                 match request.mode {
                     ClickMode::Pickup => {
                         let count = if let Some(cursor) = &next.cursor {
@@ -169,6 +184,10 @@ impl PlayerInventory {
                         *slot = quantity(&item, item.count() - 1)?;
                     }
                 }
+                match (&mut made, proof) {
+                    (Some(made), Some(_)) => made.times += 1,
+                    (_, proof) => made = proof,
+                }
                 reward = reward.saturating_add(xp);
                 if request.mode != ClickMode::QuickMove {
                     break;
@@ -181,7 +200,10 @@ impl PlayerInventory {
                 if source < input_count {
                     destinations.extend((next.access.main()..next.access.end()).rev());
                 } else {
-                    for index in 0..input_count {
+                    // Only a single item goes to the beacon by itself.
+                    let stays = kind == Workstation::Beacon
+                        && (stack.count() != 1 || next.slots[0].is_some());
+                    for index in (0..input_count).filter(|_| !stays) {
                         if recipes.accepts(catalog, kind, index, &stack)? {
                             destinations.push(index);
                         }
@@ -232,6 +254,7 @@ impl PlayerInventory {
         }
         let mut candidate = self.clone();
         candidate.accept_menu(&next);
+        candidate.made.extend(made);
         menu.contents.clone_from_slice(&next.slots[..input_count]);
         menu.view.drag = next.drag;
         Ok((self.commit(candidate, drops), reward))

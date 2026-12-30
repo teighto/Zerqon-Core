@@ -25,18 +25,20 @@ def main():
         classpath = os.pathsep.join(map(str, paths))
         subprocess.run([args.javac, "--release", "25", "-cp", classpath, "-d", directory, source],
                        cwd=stage, check=True)
-        subprocess.run([args.java, "-cp", classpath, "FireFacts", "fire.bin"],
+        subprocess.run([args.java, "-cp", classpath, "FireFacts", "fire.bin", "odds.bin"],
                        cwd=stage, check=True)
         result = (stage / "fire.bin").read_bytes()
-    if len(result) != (35723 + 3) // 4:
+        odds = (stage / "odds.bin").read_bytes()
+    if len(result) != (35723 + 3) // 4 or len(odds) != 1 + 3 * odds[0] + 35723:
         raise ValueError("Unexpected block state count")
-    target = ROOT / "crates/zerqon-blocks/assets/fire-26.3.bin"
-    if args.check:
-        if target.read_bytes() != result:
-            raise ValueError("Fire support data differs from the official server")
-    else:
-        target.write_bytes(result)
-    print(f"Checked {len(result)} bytes of Minecraft 26.3 fire support data")
+    for name, value in (("fire", result), ("fire-odds", odds)):
+        target = ROOT / f"crates/zerqon-blocks/assets/{name}-26.3.bin"
+        if args.check:
+            if target.read_bytes() != value:
+                raise ValueError(f"{name} data differs from the official server")
+        else:
+            target.write_bytes(value)
+    print(f"Checked {len(result) + len(odds)} bytes of Minecraft 26.3 fire data")
 
 
 if __name__ == "__main__":

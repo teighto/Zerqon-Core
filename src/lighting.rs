@@ -12,6 +12,23 @@ pub struct ChunkLight {
     pub block: Vec<[u8; LAYER]>,
 }
 
+impl ChunkLight {
+    /// Sky and block light of one block inside the dimension.
+    pub(crate) fn at(&self, dimension: Dimension, [x, y, z]: [i32; 3]) -> [u8; 2] {
+        let height = y - dimension.min_y();
+        // The first layer lies below the world.
+        let section = (height >> 4) + 1;
+        let index = ((height & 15) << 8 | (z & 15) << 4 | (x & 15)) as usize;
+        let nibble = |layers: &[[u8; LAYER]]| {
+            usize::try_from(section)
+                .ok()
+                .and_then(|section| layers.get(section))
+                .map_or(0, |layer| layer[index / 2] >> (index % 2 * 4) & 15)
+        };
+        [self.sky.as_deref().map_or(0, nibble), nibble(&self.block)]
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct LightMask {
     pub sky: u64,

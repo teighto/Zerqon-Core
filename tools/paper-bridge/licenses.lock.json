@@ -207,6 +207,26 @@
           "extract": "copyright_comment"
         }
       ]
+    },
+    "json-simple": {
+      "license": "Apache-2.0",
+      "source": "https://github.com/fangyidong/json-simple/tree/5c4fc7ef8beb45a3a7006e6e8fee2127e8153dd1",
+      "documents": [
+        {
+          "url": "https://raw.githubusercontent.com/fangyidong/json-simple/5c4fc7ef8beb45a3a7006e6e8fee2127e8153dd1/LICENSE.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        }
+      ]
+    },
+    "mysql": {
+      "license": "GPL-2.0-only WITH Universal-FOSS-exception-1.0",
+      "source": "https://github.com/mysql/mysql-connector-j/tree/d680767849154c8e136dfc3d8a0ae4d9fefd1fb7",
+      "documents": [
+        {
+          "url": "https://raw.githubusercontent.com/mysql/mysql-connector-j/d680767849154c8e136dfc3d8a0ae4d9fefd1fb7/LICENSE",
+          "sha256": "9e4fc787862832cab79b69256d67691eec923d9a23e8adf134bc0e559cefd563"
+        }
+      ]
     }
   },
   "artifacts": {
@@ -296,6 +316,10 @@
       "license": "See bundled LICENSE and NOTICE documents",
       "sources": []
     },
+    "commons-lang-2.6.jar": {
+      "license": "See bundled LICENSE and NOTICE documents",
+      "sources": []
+    },
     "commons-lang3-3.12.0.jar": {
       "license": "See bundled LICENSE and NOTICE documents",
       "sources": []
@@ -358,6 +382,12 @@
         "joml"
       ]
     },
+    "json-simple-1.1.1.jar": {
+      "license": "Apache-2.0",
+      "sources": [
+        "json-simple"
+      ]
+    },
     "jspecify-1.0.0.jar": {
       "license": "Apache-2.0",
       "sources": [
@@ -371,6 +401,10 @@
       ]
     },
     "log4j-api-2.26.0.jar": {
+      "license": "See bundled LICENSE and NOTICE documents",
+      "sources": []
+    },
+    "log4j-to-jul-2.26.0.jar": {
       "license": "See bundled LICENSE and NOTICE documents",
       "sources": []
     },
@@ -426,6 +460,12 @@
       "license": "See bundled LICENSE and NOTICE documents",
       "sources": []
     },
+    "mysql-connector-j-9.4.0.jar": {
+      "license": "GPL-2.0-only WITH Universal-FOSS-exception-1.0",
+      "sources": [
+        "mysql"
+      ]
+    },
     "option-1.1.0.jar": {
       "license": "MIT",
       "sources": [
@@ -466,11 +506,19 @@
       "license": "See bundled LICENSE and NOTICE documents",
       "sources": []
     },
+    "slf4j-jdk14-2.0.17.jar": {
+      "license": "See bundled LICENSE and NOTICE documents",
+      "sources": []
+    },
     "snakeyaml-2.2.jar": {
       "license": "Apache-2.0",
       "sources": [
         "snakeyaml"
       ]
+    },
+    "sqlite-jdbc-3.50.3.0.jar": {
+      "license": "See bundled LICENSE and NOTICE documents",
+      "sources": []
     }
   }
 }

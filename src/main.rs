@@ -1,15 +1,24 @@
 mod access;
+mod advancements;
+mod answers;
+mod attributes;
 mod auth;
+mod blast_blocks;
 mod blast_damage;
 mod blast_packets;
 mod bootstrap;
+mod boss_bars;
 mod cache_lock;
+mod carried;
 mod chat;
 mod client_policy;
+mod climate;
 mod combat;
 mod config;
 mod connection;
 mod crafting_data;
+mod decor;
+mod deeds;
 mod drop_record;
 mod edit_packets;
 mod entity_packets;
@@ -17,16 +26,21 @@ mod environment;
 mod fishing;
 mod game_data;
 mod game_mode;
+mod holder;
 mod hunger;
 mod ignition_item;
 mod item_drops;
 mod item_physics;
+mod item_text;
 mod java_launch;
 mod java_plugins;
 mod java_runtime;
+mod journal;
+mod landing;
 mod lifecycle;
 mod lighting;
 mod log_archive;
+mod loot;
 mod managed_tasks;
 mod menus;
 mod mining;
@@ -34,6 +48,8 @@ mod mob_store;
 mod mobs;
 mod movement;
 mod native_query_runtime;
+mod nbt;
+mod nbt_path;
 mod operator_store;
 mod packets;
 mod paper_libraries;
@@ -46,15 +62,22 @@ mod player_storage;
 mod player_store;
 mod players;
 mod plugin_services;
+mod plugin_storage;
 mod portals;
 mod potion_data;
 mod profiling;
+mod rich_text;
 mod runtime;
 mod rust_plugins;
+mod scoreboard;
 mod server;
 mod server_queries;
 mod setup;
 mod shutdown_signals;
+mod snbt;
+mod spark;
+#[cfg(test)]
+mod test_support;
 mod tnt;
 mod tnt_packets;
 mod tnt_physics;
@@ -249,16 +272,10 @@ async fn run_program(
     stop.check()?;
     if !args.status_only || args.import_blocks.is_some() {
         let data_directory = args.directory.join(&settings.data_directory);
-        let plugins_directory = args.directory.join("plugins/java-plugins");
+        let server_directory = args.directory.clone();
         let java_plugins_present =
-            managed_tasks::blocking(lifecycle, &stop, "inspect Java plugins", move |stop| {
-                for entry in std::fs::read_dir(plugins_directory)? {
-                    stop.check()?;
-                    if entry?.path().extension().is_some_and(|ext| ext == "jar") {
-                        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(true);
-                    }
-                }
-                Ok(false)
+            managed_tasks::blocking(lifecycle, &stop, "inspect Java plugins", move |_| {
+                java_plugins::plugins_present(&server_directory)
             })
             .await??;
         if bootstrap::Bootstrap::needs_java_with_lifecycle(&data_directory, lifecycle, &stop)

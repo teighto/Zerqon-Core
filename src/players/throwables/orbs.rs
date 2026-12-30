@@ -11,6 +11,15 @@ struct Orb {
     viewers: HashSet<Session>,
 }
 
+/// Player.aiStep: the half-block orb touches the player's box, grown by one
+/// block to the sides and by half a block up and down.
+fn touches(orb: Point, feet: Point) -> bool {
+    (orb[0] - feet[0]).abs() < 1.55
+        && (orb[2] - feet[2]).abs() < 1.55
+        && orb[1] + 0.5 > feet[1] - 0.5
+        && orb[1] < feet[1] + 2.3
+}
+
 #[derive(Default)]
 pub(super) struct Orbs(Mutex<Vec<Orb>>);
 
@@ -150,7 +159,8 @@ impl Orbs {
             }
             orb.velocity[1] -= 0.03;
             if let Some((key, target)) = nearest {
-                if best < 1.6 && orb.age >= 3 {
+                let feet = [target[0], target[1] - 0.85, target[2]];
+                if orb.age >= 3 && touches(orb.position, feet) {
                     credits.entry((dim, key)).or_default().push(index);
                     continue;
                 }
@@ -160,6 +170,13 @@ impl Orbs {
                     orb.velocity[i] += (*c - orb.position[i]) * pull;
                 }
             }
+            // Friction of ordinary ground. Without it orbs slide for many blocks.
+            let [x, y, z] = orb.position;
+            let grounded = !view.clear(Aabb {
+                min: [x - 0.01, y - 0.06, z - 0.01],
+                max: [x + 0.01, y + 0.01, z + 0.01],
+            });
+            let drag = if grounded { 0.6 * 0.98 } else { 0.98 };
             for axis in [1, 0, 2] {
                 let mut to = orb.position;
                 to[axis] += orb.velocity[axis].clamp(-0.6, 0.6);
@@ -168,7 +185,7 @@ impl Orbs {
                     max: to.map(|x| x + 0.01),
                 }) {
                     orb.position = to;
-                    orb.velocity[axis] *= 0.98;
+                    orb.velocity[axis] *= if axis == 1 { 0.98 } else { drag };
                 } else {
                     orb.velocity[axis] *= if axis == 1 { -0.45 } else { 0. };
                 }
@@ -244,5 +261,21 @@ impl Orbs {
             state.players.dispatch_batches_in(Some(dim), batch)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::touches;
+
+    #[test]
+    fn orbs_are_taken_within_the_reach_of_the_original_game() {
+        let feet = [0.5, 64.0, 0.5];
+        assert!(touches([2.0, 64.0, 2.0], feet));
+        assert!(!touches([2.1, 64.0, 0.5], feet));
+        assert!(touches([0.5, 63.1, 0.5], feet));
+        assert!(!touches([0.5, 63.0, 0.5], feet));
+        assert!(touches([0.5, 66.2, 0.5], feet));
+        assert!(!touches([0.5, 66.3, 0.5], feet));
     }
 }

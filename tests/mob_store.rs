@@ -66,8 +66,9 @@ fn animal_drops_survive_restart_until_claimed() {
     let id = Uuid::from_u128(7);
     let loot = restored.pending_loot()[&id];
     assert_eq!(loot.kind, MobKind::Pig);
-    assert!((1..=3).contains(&loot.meat));
-    assert_eq!(loot.leather, 0);
+    let death = loot.death.unwrap();
+    assert!(!death.by_player && !death.burning);
+    assert_eq!((loot.meat, loot.leather, loot.wool), (0, 0, None));
     restored.confirm_loot(id);
     mob_store::save(&file, &restored.snapshot()).unwrap();
     assert!(

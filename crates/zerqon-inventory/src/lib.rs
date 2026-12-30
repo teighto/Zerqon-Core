@@ -1,13 +1,16 @@
 mod anvil;
+mod attributes;
 mod brewing;
 mod catalog;
 mod cooking;
 mod crafting;
-mod enchantments;
 mod enchanting;
+mod enchantments;
 mod food;
 mod inventory;
+mod packed;
 mod potions;
+mod rich;
 mod stonecutting;
 mod types;
 mod variants;
@@ -15,18 +18,26 @@ mod wire;
 mod workstations;
 
 pub use anvil::*;
+pub use attributes::*;
 pub use brewing::BrewingBook;
 pub use catalog::{ArmorDef, ComponentDef, EquipSlot, ItemCatalog, ItemDef};
 pub use cooking::*;
 pub use crafting::*;
-pub use enchantments::*;
 pub use enchanting::TableOffer;
+pub use enchantments::*;
 pub use food::Food;
 pub use inventory::*;
-pub use potions::{EffectDetails, PotionContents, PotionEffect};
+pub use packed::{MAX_PACKED, PackedItem, PotDecorations, pack_slots};
+pub use potions::{EFFECT_NAMES, EffectDetails, PotionContents, PotionEffect};
+pub use rich::{
+    Bits, HeadProfile, HeadProperty, ModelData, WritableBook, WrittenBook, as_object, decode_text,
+    encode_text,
+};
 pub use stonecutting::StonecuttingBook;
 pub use types::*;
-pub use variants::{ArmorTrim, BannerLayer, FireworkExplosion, Fireworks, StewEffect, TooltipDisplay};
+pub use variants::{
+    ArmorTrim, BannerLayer, DYE_NAMES, FireworkExplosion, Fireworks, StewEffect, TooltipDisplay,
+};
 pub use wire::*;
 pub use workstations::{Workstation, WorkstationBook};
 

@@ -95,7 +95,12 @@ async fn execute(
     // The second command completes after the first command has enqueued all
     // its notices. Direct command replies can precede earlier queue delivery.
     client.command("version").await;
-    collect_until(client, "Zerqon ", &mut messages[actor]).await;
+    collect_until(
+        client,
+        "This server is running Zerqon",
+        &mut messages[actor],
+    )
+    .await;
     drain_broadcast(server, clients, messages).await
 }
 
@@ -147,13 +152,22 @@ async fn scenario() {
     assert!(helper.is_empty() && guest.is_empty());
     assert_eq!(
         lines,
-        ["creative", "survival", "0", "1"]
-            .map(|mode| json!(format!("/gamemode {mode} [<player>]")))
+        [
+            "survival",
+            "creative",
+            "adventure",
+            "spectator",
+            "0",
+            "1",
+            "2",
+            "3"
+        ]
+        .map(|mode| json!(format!("/gamemode {mode} [<targets>]")))
     );
 
     let [admin_lines, helper, guest] = execute(&mut server, &mut clients, 2, "help").await;
     assert!(admin_lines.is_empty() && helper.is_empty());
-    assert!(guest.contains(&json!("/version")) && guest.contains(&json!("/list")));
+    assert!(guest.contains(&json!("/version")) && guest.contains(&json!("/list [uuids]")));
     assert!(guest.iter().all(|line| {
         !["/op", "/deop", "/gamemode", "/save-all"]
             .contains(&line.as_str().unwrap().split_whitespace().next().unwrap())
@@ -195,7 +209,13 @@ async fn scenario() {
     );
     assert_eq!(
         execute(&mut server, &mut clients, 1, "op Guest").await,
-        [vec![], vec![json!("Permission denied")], vec![]]
+        [
+            vec![],
+            vec![json!(
+                "§cI'm sorry, but you do not have permission to perform this command. Please contact the server administrators if you believe that this is in error."
+            )],
+            vec![]
+        ]
     );
     drop(clients);
     server.stop().await;

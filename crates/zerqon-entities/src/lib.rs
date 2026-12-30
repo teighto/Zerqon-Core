@@ -6,7 +6,7 @@ use std::{
 use uuid::Uuid;
 mod effects;
 mod husbandry;
-pub use husbandry::AnimalAction;
+pub use husbandry::{AnimalAction, WOOL};
 mod navigation;
 pub use effects::MobEffect;
 pub use navigation::Brain as NavigationState;
@@ -82,6 +82,16 @@ pub enum DamageCause {
     Drown,
     Magic,
     Wither,
+}
+
+impl DamageCause {
+    /// Armor does not help against falls, fire, water and magic.
+    fn meets_armor(self) -> bool {
+        matches!(
+            self,
+            Self::Player(_) | Self::Mob | Self::Explosion | Self::Arrow
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +233,18 @@ impl MobKind {
     pub fn hostile(self) -> bool {
         // Bucket cubes are passive, but do not belong in the meadow spawn pool.
         !matches!(self, Self::SulfurCube | Self::Rabbit) && !Self::PASSIVE.contains(&self)
+    }
+    /// Bane of arthropods hurts these more.
+    pub fn arthropod(self) -> bool {
+        matches!(self, Self::Spider | Self::CaveSpider)
+    }
+    /// What is left of a hit after the armor that a kind is born with.
+    fn absorb(self, amount: f32) -> f32 {
+        let armor = match self {
+            Self::Zombie | Self::Husk | Self::ZombifiedPiglin => 2.0_f32,
+            _ => return amount,
+        };
+        amount * (1.0 - (armor - amount / 2.0).clamp(armor * 0.2, 20.0) / 25.0)
     }
     pub fn neutral(self) -> bool {
         matches!(self, Self::ZombifiedPiglin | Self::Enderman)
@@ -395,6 +417,9 @@ pub struct Mob {
     pub head_yaw: f32,
     #[serde(default, skip_serializing_if = "zero_fire")]
     pub hurt_ticks: u8,
+    /// While this lasts, a death counts for the player who struck last.
+    #[serde(default, skip_serializing_if = "zero_fire")]
+    pub credit: u8,
     #[serde(default, rename = "last_damage_bits", with = "float_bits")]
     pub last_damage: f32,
     #[serde(default, skip_serializing_if = "zero_fire")]
@@ -463,6 +488,7 @@ impl Mob {
             fire_ticks: 0,
             head_yaw: yaw,
             hurt_ticks: 0,
+            credit: 0,
             last_damage: 0.0,
             death_ticks: 0,
             fall_distance: 0.0,
@@ -497,6 +523,35 @@ pub struct AnimalDrop {
     pub leather: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wool: Option<u8>,
+    /// A dead mob leaves what its loot table says. Without this the counts
+    /// above are meant, as for the wool of a shorn sheep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub death: Option<Death>,
+}
+
+/// What a loot table asks about a death.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Death {
+    pub by_player: bool,
+    pub burning: bool,
+    pub smelts: bool,
+    pub by_skeleton: bool,
+    pub looting: u8,
+    pub sheared: bool,
+    pub coat: u8,
+}
+
+/// What the next hit is made with, beyond its damage.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Weapon {
+    pub by_player: bool,
+    pub skeleton: bool,
+    pub looting: u8,
+    /// The level of fire aspect.
+    pub fire: u8,
+    /// A push along the look of the attacker, on top of the usual one.
+    pub push: f64,
+    pub yaw: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -521,6 +576,11 @@ pub trait WorldQuery {
 
     fn water_at(&self, _x: i32, _y: i32, _z: i32) -> bool {
         false
+    }
+    /// The part of the height of a fall that counts on this block, what the
+    /// block adds to it and how much harm it does.
+    fn landing(&self, _x: i32, _y: i32, _z: i32) -> Option<[f64; 3]> {
+        None
     }
     fn climbable_at(&self, _x: i32, _y: i32, _z: i32) -> bool {
         false
@@ -571,6 +631,23 @@ pub enum RemovalReason {
     Despawned,
 }
 
+/// Changes to one mob that come from outside the simulation. Empty fields keep
+/// their value.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MobEdit {
+    pub remove: bool,
+    pub position: Option<[f64; 3]>,
+    /// Yaw and pitch.
+    pub rotation: Option<[f32; 2]>,
+    pub velocity: Option<[f64; 3]>,
+    pub health: Option<f32>,
+    pub damage: Option<f32>,
+    pub age: Option<i32>,
+    pub fire: Option<i32>,
+    pub coat: Option<u8>,
+    pub sheared: Option<bool>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum EntityChange {
     AnimalAction {
@@ -582,6 +659,11 @@ pub enum EntityChange {
     },
     AteGrass {
         id: i32,
+    },
+    /// Something heavy came down on this block from that high.
+    Landed {
+        at: [i32; 3],
+        height: f64,
     },
     Coat {
         id: i32,
@@ -632,6 +714,8 @@ pub enum EntityChange {
     Exploded {
         id: i32,
         position: [f64; 3],
+        /// The mob as it was before.
+        mob: Box<Mob>,
     },
     AttackPlayer {
         attacker: i32,
@@ -709,16 +793,34 @@ pub struct EntityWorld {
     pending_loot: BTreeMap<Uuid, AnimalDrop>,
     spawn_rules: SpawnRules,
     peaceful: bool,
+    monsters: bool,
     hard: bool,
     gazes: Vec<(i32, [f64; 3], [f64; 3])>,
     teleports: BTreeMap<i32, Option<[f64; 3]>>,
+    weapon: Weapon,
+    rewards: Vec<([f64; 3], u32)>,
 }
 impl EntityWorld {
+    /// Describes the hit that comes next.
+    pub fn set_weapon(&mut self, weapon: Weapon) {
+        self.weapon = weapon;
+    }
+    /// Experience for deaths and births since the last call.
+    pub fn take_rewards(&mut self) -> Vec<([f64; 3], u32)> {
+        std::mem::take(&mut self.rewards)
+    }
+    pub fn has_rewards(&self) -> bool {
+        !self.rewards.is_empty()
+    }
     pub fn set_spawn_rules(&mut self, rules: SpawnRules) {
         self.spawn_rules = rules;
     }
     pub fn set_peaceful(&mut self, peaceful: bool) {
         self.peaceful = peaceful;
+    }
+    /// Whether hostile mobs appear by themselves.
+    pub fn set_monsters(&mut self, monsters: bool) {
+        self.monsters = monsters;
     }
     pub fn set_hard(&mut self, hard: bool) {
         self.hard = hard;
@@ -750,9 +852,12 @@ impl EntityWorld {
             pending_loot: BTreeMap::new(),
             spawn_rules: SpawnRules::Overworld,
             peaceful: false,
+            monsters: true,
             hard: false,
             gazes: Vec::new(),
             teleports: BTreeMap::new(),
+            weapon: Weapon::default(),
+            rewards: Vec::new(),
         })
     }
     pub fn spawn(
@@ -939,6 +1044,7 @@ impl EntityWorld {
                 mob.on_ground,
             );
             mob.hurt_ticks = mob.hurt_ticks.saturating_sub(1);
+            mob.credit = mob.credit.saturating_sub(1);
             let dying = mob.death_ticks > 0;
             if dying {
                 mob.death_ticks += 1;
@@ -1605,8 +1711,23 @@ impl EntityWorld {
                         mob.fall_distance = 0.0;
                     }
                     if mob.on_ground {
-                        if mob.fall_distance > 3.0 && mob.kind != MobKind::Chicken && !in_water {
-                            falls.push((mob.id, (mob.fall_distance - 3.0).ceil()));
+                        if mob.fall_distance > 0.5 && mob.kind != MobKind::Chicken && !in_water {
+                            let [x, y, z] = mob.position;
+                            let cell = [x, y - 0.2, z].map(|axis| axis.floor() as i32);
+                            let [width, tall] = mob.dimensions();
+                            if width * width * tall > 0.512 {
+                                changes.push(EntityChange::Landed {
+                                    at: cell,
+                                    height: f64::from(mob.fall_distance),
+                                });
+                            }
+                            let landing = world.landing(cell[0], cell[1], cell[2]);
+                            let [height, extra, harm] = landing.unwrap_or([1.0, 0.0, 1.0]);
+                            let height = f64::from(mob.fall_distance) * height + extra + 1e-6;
+                            let amount = ((height - 3.0) * harm).floor() as f32;
+                            if amount > 0.0 {
+                                falls.push((mob.id, amount));
+                            }
                         }
                         mob.fall_distance = 0.0;
                     } else if movement.displacement[1] < 0.0 && !in_water {
@@ -1773,12 +1894,16 @@ impl EntityWorld {
             }
         }
         for id in exploded {
-            let Some(position) = self.entities.get(&id).map(|mob| mob.position) else {
+            let Some(mob) = self.entities.get(&id).cloned().map(Box::new) else {
                 continue;
             };
             if let Ok(change) = self.remove_with_reason(id, RemovalReason::Exploded) {
                 changes.push(change);
-                changes.push(EntityChange::Exploded { id, position });
+                changes.push(EntityChange::Exploded {
+                    id,
+                    position: mob.position,
+                    mob,
+                });
             }
         }
         changes
@@ -1796,6 +1921,7 @@ impl EntityWorld {
         if !amount.is_finite() || amount <= 0.0 {
             return Err(EntityError::Invalid("damage must be finite and positive"));
         }
+        let weapon = std::mem::take(&mut self.weapon);
         let mob = self.entities.get_mut(&id).ok_or(EntityError::Missing)?;
         if !mob.alive() || (cause == DamageCause::Fire && mob.fire_immune()) {
             return Ok((Vec::new(), false));
@@ -1818,6 +1944,14 @@ impl EntityWorld {
                 }
             }
         }
+        let amount = if cause.meets_armor() {
+            mob.kind.absorb(amount)
+        } else {
+            amount
+        };
+        if weapon.by_player || matches!(cause, DamageCause::Player(_)) {
+            mob.credit = 100;
+        }
         let fresh = mob.hurt_ticks <= 10;
         let applied = if fresh {
             amount
@@ -1834,39 +1968,33 @@ impl EntityWorld {
             if self.pending_loot.len() >= MAX_ENTITIES {
                 return Err(EntityError::Capacity);
             }
-            let mut roll = |range: u64| (random(&mut self.random_state) % range) as u8;
-            let (meat, leather) = match mob.kind {
-                MobKind::Pig => (1 + roll(3), 0),
-                MobKind::Cow => (1 + roll(3), roll(3)),
-                MobKind::Sheep => (1 + roll(2), u8::from(!mob.sheared)),
-                MobKind::Chicken => (1, roll(3)),
-                MobKind::Skeleton | MobKind::Stray | MobKind::Bogged | MobKind::Parched => {
-                    (roll(3), roll(3))
-                }
-                MobKind::WitherSkeleton => (roll(3), u8::from(roll(3) == 0)),
-                MobKind::CaveSpider => (
-                    roll(3),
-                    u8::from(matches!(cause, DamageCause::Player(_)) && roll(3) == 0),
-                ),
-                MobKind::Rabbit => (roll(2), roll(2)),
-                MobKind::ZombifiedPiglin => (roll(2), roll(2)),
-                MobKind::Enderman => (roll(2), 0),
-                MobKind::SulfurCube => (0, 0),
-                MobKind::Zombie | MobKind::Husk | MobKind::Spider | MobKind::Creeper => {
-                    (roll(3), 0)
-                }
+            let death = Death {
+                by_player: mob.credit > 0,
+                burning: mob.fire_ticks > 0 || cause == DamageCause::Fire,
+                smelts: weapon.fire > 0,
+                by_skeleton: weapon.skeleton,
+                looting: weapon.looting,
+                sheared: mob.sheared,
+                coat: mob.coat,
             };
-            if meat > 0 || leather > 0 {
-                self.pending_loot.insert(
-                    mob.uuid,
-                    AnimalDrop {
-                        kind: mob.kind,
-                        position: mob.position,
-                        meat,
-                        leather,
-                        wool: (mob.kind == MobKind::Sheep && !mob.sheared).then_some(mob.coat),
-                    },
-                );
+            self.pending_loot.insert(
+                mob.uuid,
+                AnimalDrop {
+                    kind: mob.kind,
+                    position: mob.position,
+                    meat: 0,
+                    leather: 0,
+                    wool: None,
+                    death: Some(death),
+                },
+            );
+            if death.by_player {
+                let amount = match mob.kind {
+                    MobKind::SulfurCube => 1 + random(&mut self.random_state) % 2,
+                    kind if kind.hostile() => 5,
+                    _ => 1 + random(&mut self.random_state) % 3,
+                };
+                self.rewards.push((mob.position, amount as u32));
             }
         }
         mob.health = (mob.health - applied).max(0.0);
@@ -2060,6 +2188,8 @@ impl EntityWorld {
             }
         }
         self.insert(child.clone());
+        let amount = 1 + random(&mut self.random_state) % 7;
+        self.rewards.push((position, amount as u32));
         Ok(Some(EntityChange::Spawned(child)))
     }
 
@@ -2082,9 +2212,20 @@ impl EntityWorld {
         if !valid_position(attacker) {
             return Err(EntityError::Invalid("invalid attacker position"));
         }
-        let (changes, fresh) = self.hurt(id, amount, cause)?;
+        let weapon = self.weapon;
+        let (mut changes, fresh) = self.hurt(id, amount, cause)?;
         if changes.is_empty() {
             return Ok(changes);
+        }
+        if weapon.fire > 0
+            && let Some(mob) = self.entities.get_mut(&id)
+            && mob.alive()
+            && !mob.fire_immune()
+        {
+            if mob.fire_ticks == 0 {
+                changes.push(EntityChange::Burning { id, active: true });
+            }
+            mob.fire_ticks = mob.fire_ticks.max(weapon.fire.min(2) * 80);
         }
         if let DamageCause::Player(player) = cause
             && let Some(mob) = self.entities.get(&id)
@@ -2138,7 +2279,41 @@ impl EntityWorld {
                 mob.velocity[1] = (mob.velocity[1] * 0.5 + 0.4).min(0.4);
             }
         }
+        if weapon.push > 0.0
+            && let Some(mob) = self.entities.get_mut(&id)
+        {
+            let push = weapon.push.min(3.0);
+            let (sin, cos) = f64::from(weapon.yaw).to_radians().sin_cos();
+            mob.velocity[0] = mob.velocity[0] * 0.5 - sin * push;
+            mob.velocity[2] = mob.velocity[2] * 0.5 + cos * push;
+            if mob.on_ground {
+                mob.velocity[1] = (mob.velocity[1] * 0.5 + push).min(0.4);
+            }
+        }
         Ok(changes)
+    }
+    /// The other mobs that a sweeping blade reaches: close to the target and
+    /// within three blocks of the attacker.
+    pub fn around(&self, target: i32, attacker: [f64; 3]) -> Vec<i32> {
+        let Some(center) = self.entities.get(&target) else {
+            return Vec::new();
+        };
+        let [width, height] = center.dimensions();
+        self.entities
+            .values()
+            .filter(|mob| {
+                let [other, tall] = mob.dimensions();
+                let side = (width + other) / 2.0 + 1.0;
+                mob.id != target
+                    && mob.alive()
+                    && (mob.position[0] - center.position[0]).abs() < side
+                    && (mob.position[2] - center.position[2]).abs() < side
+                    && mob.position[1] < center.position[1] + height + 0.25
+                    && mob.position[1] + tall > center.position[1] - 0.25
+                    && distance_squared(mob.position, attacker) < 9.0
+            })
+            .map(|mob| mob.id)
+            .collect()
     }
     pub fn damage_with_impulse(
         &mut self,
@@ -2261,6 +2436,107 @@ impl EntityWorld {
     pub fn remove(&mut self, id: i32) -> Result<EntityChange, EntityError> {
         self.remove_with_reason(id, RemovalReason::Explicit)
     }
+    /// Applies an edit in full or not at all.
+    pub fn edit(&mut self, id: i32, edit: &MobEdit) -> Result<Vec<EntityChange>, EntityError> {
+        if edit.remove {
+            return Ok(vec![self.remove(id)?]);
+        }
+        let mob = self.entities.get_mut(&id).ok_or(EntityError::Missing)?;
+        let finite = |values: &[f64]| values.iter().all(|value| value.is_finite());
+        let rotation = edit.rotation.unwrap_or([mob.yaw, mob.pitch]);
+        if edit
+            .position
+            .is_some_and(|position| !valid_position(position))
+            || edit.velocity.is_some_and(|velocity| {
+                !finite(&velocity) || velocity.iter().any(|axis| axis.abs() > 100.0)
+            })
+            || !finite(&rotation.map(f64::from))
+            || edit.health.is_some_and(|health| !health.is_finite())
+        {
+            return Err(EntityError::Invalid("invalid mob edit"));
+        }
+        let mut changes = Vec::new();
+        let before = mob.position;
+        if edit.position.is_some() || edit.rotation.is_some() {
+            mob.position = edit.position.unwrap_or(before);
+            [mob.yaw, mob.pitch] = rotation;
+            mob.head_yaw = mob.yaw;
+            mob.fall_distance = 0.0;
+            if edit.position.is_some() {
+                mob.velocity = [0.0; 3];
+                mob.on_ground = false;
+            }
+            changes.push(EntityChange::Moved {
+                id,
+                position: mob.position,
+                yaw: mob.yaw,
+                pitch: mob.pitch,
+                on_ground: mob.on_ground,
+            });
+        }
+        if let Some(velocity) = edit.velocity {
+            mob.velocity = velocity;
+            mob.on_ground &= velocity[1] <= 0.0;
+        }
+        if let Some(coat) = edit.coat {
+            mob.coat = coat & 15;
+        }
+        if let Some(sheared) = edit.sheared {
+            mob.sheared = sheared;
+        }
+        if edit.coat.is_some() || edit.sheared.is_some() {
+            changes.push(EntityChange::Coat { id });
+        }
+        if let Some(age) = edit.age {
+            let baby = mob.is_baby();
+            mob.age = age;
+            if mob.is_baby() != baby {
+                changes.push(EntityChange::AgeChanged {
+                    id,
+                    baby: mob.is_baby(),
+                });
+            }
+        }
+        if let Some(ticks) = edit.fire {
+            let burning = mob.fire_ticks > 0;
+            mob.fire_ticks = ticks.clamp(0, 255) as u8;
+            if burning != (mob.fire_ticks > 0) {
+                changes.push(EntityChange::Burning {
+                    id,
+                    active: mob.fire_ticks > 0,
+                });
+            }
+        }
+        let after = mob.position;
+        let mut deadly = edit.damage;
+        match edit.health {
+            // Dying has consequences that only damage has.
+            Some(health) if health <= 0.0 => deadly = Some(f32::MAX),
+            Some(health) => {
+                mob.health = health.min(mob.kind.maximum_health());
+                changes.push(EntityChange::Health {
+                    id,
+                    health: mob.health,
+                });
+            }
+            None => {}
+        }
+        if bucket(before) != bucket(after) {
+            self.unindex(id, bucket(before));
+            self.buckets.entry(bucket(after)).or_default().insert(id);
+        }
+        if edit.position.is_some()
+            && let Some(brain) = self.brains.get_mut(&id)
+        {
+            brain.path.clear();
+            brain.next_path = 0;
+        }
+        if let Some(amount) = deadly.filter(|amount| *amount > 0.0) {
+            changes.extend(self.damage(id, amount)?);
+        }
+        Ok(changes)
+    }
+
     pub fn capture_sulfur_cube(&mut self, id: i32) -> Result<EntityChange, EntityError> {
         let mob = self.get(id).ok_or(EntityError::Missing)?;
         if mob.kind != MobKind::SulfurCube || !mob.alive() {
@@ -2329,29 +2605,34 @@ impl EntityWorld {
             || snapshot.pending_loot.iter().any(|(id, drop)| {
                 id.is_nil()
                     || !valid_position(drop.position)
+                    || (drop.death.is_some()
+                        && (drop.meat, drop.leather, drop.wool) != (0, 0, None))
                     || drop.meat > 3
                     || (drop.kind != MobKind::Sheep && (drop.leather > 2 || drop.wool.is_some()))
-                    || (drop.meat == 0 && drop.leather == 0)
-                    || match drop.kind {
-                        MobKind::Pig => drop.meat == 0 || drop.leather != 0,
-                        MobKind::Cow => drop.meat == 0,
-                        MobKind::Sheep => !drop.valid_wool(),
-                        MobKind::Chicken => drop.meat != 1,
-                        MobKind::Skeleton | MobKind::Stray | MobKind::Bogged | MobKind::Parched => {
-                            drop.meat > 2 || drop.leather > 2
-                        }
-                        MobKind::WitherSkeleton | MobKind::CaveSpider => {
-                            drop.meat > 2 || drop.leather > 1
-                        }
-                        MobKind::ZombifiedPiglin | MobKind::Rabbit => {
-                            drop.meat > 1 || drop.leather > 1
-                        }
-                        MobKind::Enderman => drop.meat > 1 || drop.leather != 0,
-                        MobKind::SulfurCube => true,
-                        MobKind::Zombie | MobKind::Husk | MobKind::Spider | MobKind::Creeper => {
-                            drop.meat > 2 || drop.leather != 0
-                        }
-                    }
+                    || drop.death.is_none()
+                        && (drop.meat == 0 && drop.leather == 0
+                            || match drop.kind {
+                                MobKind::Pig => drop.meat == 0 || drop.leather != 0,
+                                MobKind::Cow => drop.meat == 0,
+                                MobKind::Sheep => !drop.valid_wool(),
+                                MobKind::Chicken => drop.meat != 1,
+                                MobKind::Skeleton
+                                | MobKind::Stray
+                                | MobKind::Bogged
+                                | MobKind::Parched => drop.meat > 2 || drop.leather > 2,
+                                MobKind::WitherSkeleton | MobKind::CaveSpider => {
+                                    drop.meat > 2 || drop.leather > 1
+                                }
+                                MobKind::ZombifiedPiglin | MobKind::Rabbit => {
+                                    drop.meat > 1 || drop.leather > 1
+                                }
+                                MobKind::Enderman => drop.meat > 1 || drop.leather != 0,
+                                MobKind::SulfurCube => true,
+                                MobKind::Zombie
+                                | MobKind::Husk
+                                | MobKind::Spider
+                                | MobKind::Creeper => drop.meat > 2 || drop.leather != 0,
+                            })
             })
         {
             return Err(EntityError::Invalid("invalid pending animal drops"));
@@ -2382,6 +2663,7 @@ impl EntityWorld {
                 || mob.last_damage < 0.0
                 || !(0.0..=4096.0).contains(&mob.fall_distance)
                 || mob.hurt_ticks > 20
+                || mob.credit > 100
                 || mob.draw_ticks > 20
                 || mob.fuse >= CREEPER_FUSE
                 || (mob.from_bucket && mob.kind != MobKind::SulfurCube)
@@ -2495,7 +2777,7 @@ impl EntityWorld {
             .filter(|mob| mob.kind.hostile())
             .count();
         let passive = self.entities.len() - hostile;
-        let hostile_room = !self.peaceful && hostile < 30 * players.len();
+        let hostile_room = self.monsters && !self.peaceful && hostile < 30 * players.len();
         let passive_room = self.spawn_rules == SpawnRules::Overworld
             && passive < 12 * players.len()
             && (self.tick / 20).is_multiple_of(20);

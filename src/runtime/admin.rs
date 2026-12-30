@@ -1,9 +1,5 @@
 use super::{CommandSource, State};
-use crate::{
-    Result, packets,
-    players::{PlayerSnapshot, Position},
-    world_view,
-};
+use crate::{Result, packets, players::PlayerSnapshot};
 use std::{net::IpAddr, sync::Arc};
 use uuid::Uuid;
 
@@ -16,18 +12,6 @@ fn source_label(source: CommandSource<'_>) -> String {
         CommandSource::Console => "Server".into(),
         CommandSource::Player { name, .. } => name.into(),
     }
-}
-
-fn coordinate(text: &str, base: f64) -> Result<f64> {
-    let value = match text.strip_prefix('~') {
-        Some("") => base,
-        Some(offset) => base + offset.parse::<f64>()?,
-        None => text.parse::<f64>()?,
-    };
-    if !value.is_finite() {
-        return Err("Invalid coordinate".into());
-    }
-    Ok(value)
 }
 
 impl State {
@@ -82,13 +66,13 @@ impl State {
             .send_to(uuid, packets::command_tree(&names, level).into());
     }
 
-    fn broadcast_chat(&self, line: &str) -> Result<()> {
+    pub(super) fn broadcast_chat(&self, line: &str) -> Result<()> {
         tracing::info!("[Chat] {line}");
         self.players.broadcast(packets::system_chat(line).into())?;
         Ok(())
     }
 
-    pub(super) fn message_command(
+    pub(super) async fn message_command(
         &self,
         source: CommandSource<'_>,
         args: &[String],
@@ -101,17 +85,16 @@ impl State {
         }
         let message = joined(rest);
         let message = crate::chat::validate(&message).map_err(|error| error.to_string())?;
-        let player = self.online_player(target)?;
-        let sender = source_label(source);
-        self.players.send_to(
-            player.uuid,
-            packets::system_chat(&format!("§7§o{sender} whispers to you: {message}")).into(),
-        )?;
-        tracing::info!("[Msg] {sender} -> {}: {message}", player.name);
-        Ok(vec![format!(
-            "§7§oYou whisper to {}: {message}",
-            player.name
-        )])
+        let sender = self.source_label(source);
+        let mut lines = Vec::new();
+        for player in self.select_players(source, target).await? {
+            let line = format!("§7§o{sender} whispers to you: {message}");
+            self.players
+                .send_to(player.uuid, packets::system_chat(&line).into())?;
+            tracing::info!("[Msg] {sender} -> {}: {message}", player.name);
+            lines.push(format!("§7§oYou whisper to {}: {message}", player.name));
+        }
+        Ok(lines)
     }
 
     pub(super) fn say_command(
@@ -132,7 +115,7 @@ impl State {
         }
         let message = joined(args);
         let message = crate::chat::validate(&message).map_err(|error| error.to_string())?;
-        let name = source_label(source);
+        let name = self.source_label(source);
         let line = if action {
             format!("* {name} {message}")
         } else {
@@ -142,19 +125,27 @@ impl State {
         Ok(vec![])
     }
 
-    pub(super) fn kick_command(&self, args: &[String]) -> Result<Vec<String>> {
+    pub(super) async fn kick_command(
+        &self,
+        source: CommandSource<'_>,
+        args: &[String],
+    ) -> Result<Vec<String>> {
         let [target, rest @ ..] = args else {
             return Ok(vec!["Usage: /kick <player> [reason]".into()]);
         };
-        let player = self.online_player(target)?;
+        let players = self.select_players(source, target).await?;
         let reason = if rest.is_empty() {
             "Kicked by an operator".to_owned()
         } else {
             joined(rest)
         };
-        self.players.kick(player.uuid, &reason)?;
-        tracing::info!(player = %player.name, %reason, "Player kicked");
-        Ok(vec![format!("Kicked {}: {reason}", player.name)])
+        let mut lines = Vec::new();
+        for player in players {
+            self.players.kick(player.uuid, &reason)?;
+            tracing::info!(player = %player.name, %reason, "Player kicked");
+            lines.push(format!("Kicked {}: {reason}", player.name));
+        }
+        Ok(lines)
     }
 
     pub(super) async fn ban_command(
@@ -285,7 +276,10 @@ impl State {
                 let path = access.directory().join("server.properties");
                 crate::config::set_property(&path, "white-list", &enabled.to_string())?;
                 access.set_whitelist_enabled(enabled);
-                format!("Whitelist is now {}", if enabled { "on" } else { "off" })
+                format!(
+                    "Whitelist is now turned {}",
+                    if enabled { "on" } else { "off" }
+                )
             }
             ("list", None) => {
                 let access = self.access.lock().map_err(|_| "access lists poisoned")?;
@@ -429,123 +423,29 @@ impl State {
         }])
     }
 
-    pub(super) fn teleport_command(
-        &self,
-        source: CommandSource<'_>,
-        args: &[String],
-    ) -> Result<Vec<String>> {
-        let usage = || {
-            Ok(vec!["Usage: /tp <x> <y> <z> | /tp <target> | /tp <player> <target> | /tp <player> <x> <y> <z>".into()])
-        };
-        let (subject, destination) = match args {
-            [target] => (self.source_player(source)?, Err(target.as_str())),
-            [player, target] => (self.online_player(player)?, Err(target.as_str())),
-            [x, y, z] => (self.source_player(source)?, Ok([x, y, z])),
-            [player, x, y, z] => (self.online_player(player)?, Ok([x, y, z])),
-            _ => return usage(),
-        };
-        let current = subject.position;
-        let (dimension, position) = match destination {
-            Ok([x, y, z]) => (
-                subject.dimension,
-                Position {
-                    xyz: [
-                        coordinate(x, current.xyz[0])?,
-                        coordinate(y, current.xyz[1])?,
-                        coordinate(z, current.xyz[2])?,
-                    ],
-                    ..current
-                },
-            ),
-            Err(target) => {
-                let target = self.online_player(target)?;
-                (target.dimension, target.position)
-            }
-        };
-        if !world_view::valid_position(position) || !(-2048.0..=2048.0).contains(&position.xyz[1]) {
-            return Ok(vec!["Destination is outside the world".into()]);
+    /// `/save-off` leaves the world files alone until `/save-all`, `/save-on` or a
+    /// stop, so they can be copied. A crash then loses what was not saved.
+    pub(super) async fn autosave_command(&self, on: bool) -> Result<Vec<String>> {
+        let world = self.world.as_ref().ok_or("World unavailable")?;
+        if world.store.set_autosave(on) == on {
+            let state = if on { "on" } else { "off" };
+            return Err(format!("Saving is already turned {state}").into());
         }
-        if self.world_in(dimension).is_none()
-            || !self
-                .players
-                .teleport_in(subject.uuid, Some(dimension), position)?
-        {
-            return Ok(vec![format!(
-                "{} cannot be teleported right now",
-                subject.name
-            )]);
+        if on {
+            let store = Arc::clone(&world.store);
+            tokio::task::spawn_blocking(move || store.sync()).await??;
         }
-        let [x, y, z] = position.xyz;
-        Ok(vec![format!(
-            "Teleported {} to {x:.1}, {y:.1}, {z:.1}",
-            subject.name
-        )])
-    }
-
-    pub(super) async fn kill_command(
-        &self,
-        source: CommandSource<'_>,
-        args: &[String],
-    ) -> Result<Vec<String>> {
-        if let [selector] = args
-            && let Some(filter) = selector.strip_prefix("@e")
-        {
-            return self.kill_entities(filter).await;
-        }
-        let player = match args {
-            [] => self.source_player(source)?,
-            [name] => self.online_player(name)?,
-            _ => return Ok(vec!["Usage: /kill [player]".into()]),
-        };
-        let message = format!("{} was killed", player.name);
-        if self
-            .players
-            .damage(player.uuid, 1.0e9, &message, "minecraft:generic_kill", true)?
-        {
-            self.broadcast_chat(&message)?;
-            Ok(vec![format!("Killed {}", player.name)])
+        Ok(vec![if on {
+            "Automatic saving is now enabled".into()
         } else {
-            Ok(vec![format!("{} is already dead", player.name)])
-        }
-    }
-
-    async fn kill_entities(&self, filter: &str) -> Result<Vec<String>> {
-        let kind = match filter {
-            "" => None,
-            filter => {
-                let inner = filter
-                    .strip_prefix('[')
-                    .and_then(|rest| rest.strip_suffix(']'))
-                    .and_then(|rest| rest.strip_prefix("type="))
-                    .ok_or("Supported entity selectors: @e and @e[type=<entity>]")?;
-                Some(inner.strip_prefix("minecraft:").unwrap_or(inner).to_owned())
-            }
-        };
-        let mut count = 0;
-        if kind.as_deref().is_none_or(|kind| kind == "tnt") {
-            for tnt in self
-                .tnt
-                .iter()
-                .chain(self.realms.iter().filter_map(|realm| realm.tnt.as_ref()))
-            {
-                count += tnt.remove_all().await?;
-            }
-        }
-        let mob = match kind.as_deref() {
-            None => None,
-            Some("tnt") => return Ok(vec![format!("Killed {count} entities")]),
-            Some(name) => Some(
-                zerqon_entities::MobKind::from_name(name)
-                    .ok_or_else(|| format!("Unknown entity type: {name}"))?,
-            ),
-        };
-        for mobs in self.all_mobs() {
-            count += mobs.remove_all(mob).await?;
-        }
-        Ok(vec![format!("Killed {count} entities")])
+            "Automatic saving is now disabled".into()
+        }])
     }
 
     pub(super) async fn save_command(&self) -> Result<Vec<String>> {
+        self.save_board().await?;
+        self.save_ledger(true).await?;
+        self.save_journals(None).await?;
         if let Some(inventories) = &self.inventories {
             inventories.checkpoint_all().await?;
         }
@@ -568,7 +468,7 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandSource, State, coordinate};
+    use super::{CommandSource, State};
 
     #[tokio::test]
     async fn failed_whitelist_toggle_preserves_login_policy_and_success_survives_reload() {
@@ -628,14 +528,5 @@ mod tests {
             assert_eq!(access.check(user, None, false).is_ok(), !enabled);
             assert!(access.check(user, None, true).is_ok());
         }
-    }
-
-    #[test]
-    fn relative_coordinates_follow_vanilla_tilde_syntax() {
-        assert_eq!(coordinate("~", 10.0).unwrap(), 10.0);
-        assert_eq!(coordinate("~-2.5", 10.0).unwrap(), 7.5);
-        assert_eq!(coordinate("4", 10.0).unwrap(), 4.0);
-        assert!(coordinate("~x", 0.0).is_err());
-        assert!(coordinate("NaN", 0.0).is_err());
     }
 }

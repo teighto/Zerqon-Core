@@ -1176,16 +1176,18 @@ async fn install_java_join_probe(fixture: &mut Fixture, provider: &Arc<ControlPr
             startup_timeout: Duration::from_secs(15),
             queue_capacity: 4,
             heap_mib: 128,
-            paper_1_21_11_preview: false,
+            paper_directory: None,
+            game_data: None,
         },
         runtime,
+        None,
         &fixture.state.lifecycle,
         &fixture.state.lifecycle.token(),
     )
     .await
     .unwrap();
     Arc::get_mut(&mut fixture.state).unwrap().java =
-        crate::runtime::java_host::JavaHost::new(Some(java), None);
+        crate::runtime::java_host::JavaHost::running(java);
     provider.join_worlds.store(true, Ordering::Release);
     provider.armed.store(true, Ordering::Release);
 }

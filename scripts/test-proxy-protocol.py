@@ -83,7 +83,7 @@ async def verify_address(port, expect, lines, root, index, header, address):
         await client.join()
         check(client.joined and client.chunks == 9 and client.threshold == 256,
               f'Play join failed: {client.failure}, chunks={client.chunks}')
-        await expect(f'Players (1): {client.name}', 'list')
+        await expect(f'players online: {client.name}', 'list')
         await expect(f'Banned IP {address}; disconnected 1 player(s)', f'ban-ip {client.name} proxy-fixture')
         bans = json.loads((root / 'banned-ips.json').read_text(encoding='utf-8'))
         check([entry['ip'] for entry in bans] == [address], f'wrong IP for {client.name}')
@@ -94,7 +94,7 @@ async def verify_address(port, expect, lines, root, index, header, address):
     left = f'Player left player={client.name}'
     if not any(left in line for line in lines):
         await expect(left)
-    await expect('Players (0):', 'list')
+    await expect('There are 0 of a max of', 'list')
     await expect(f'Unbanned IP {address}', f'pardon-ip {address}')
     check(json.loads((root / 'banned-ips.json').read_text(encoding='utf-8')) == [], 'IP ban was not removed')
 
@@ -125,7 +125,7 @@ async def main():
                 else:
                     for _, header, _ in cases(port):
                         await rejected(port, header + status_request(port))
-                    await expect('Players (0):', 'list')
+                    await expect('There are 0 of a max of', 'list')
                     print('Untrusted transport rejected for every header')
     print('PASS: strict PROXY v1/v2, timeout, address propagation, untrusted peer and clean shutdown')
 

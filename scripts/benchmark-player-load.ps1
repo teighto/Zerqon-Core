@@ -141,7 +141,7 @@ $extraSettings
                 if (-not $next.Wait(15000) -or $null -eq $next.Result -or $next.Result.Contains('Command failed')) {
                     throw "Failed to confirm seeded mob $i."
                 }
-                $confirmed = $next.Result.Contains("Summoned minecraft:$kind")
+                $confirmed = $next.Result.Contains("Summoned new ")
             }
         }
         if ($InitialMobs) { Write-Output "Seeded $InitialMobs mobs with natural spawning enabled" }

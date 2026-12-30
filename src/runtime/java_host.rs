@@ -1,6 +1,6 @@
 use super::State;
 use crate::java_plugins::{JavaPluginConfig, JavaPlugins};
-use crate::native_query_runtime::NativeQueryRuntime;
+use crate::{Result, lifecycle::StopToken, native_query_runtime::NativeQueryRuntime};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -8,19 +8,33 @@ const MIN_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const STABLE_UPTIME: Duration = Duration::from_secs(600);
 
+/// All that starting the Java host needs, also when it has to start again.
+#[derive(Clone)]
+pub struct Launch {
+    pub config: JavaPluginConfig,
+    pub queries: NativeQueryRuntime,
+    pub paper: Arc<super::paper::PaperLink>,
+}
+
 pub struct JavaHost {
     current: RwLock<Option<Arc<JavaPlugins>>>,
-    restart: Option<(JavaPluginConfig, NativeQueryRuntime)>,
+    launch: Option<Launch>,
 }
 
 impl JavaHost {
-    pub fn new(
-        plugins: Option<JavaPlugins>,
-        restart: Option<(JavaPluginConfig, NativeQueryRuntime)>,
-    ) -> Self {
+    /// A host around plugins that a test started itself.
+    #[cfg(test)]
+    pub fn running(plugins: JavaPlugins) -> Self {
         Self {
-            current: RwLock::new(plugins.map(Arc::new)),
-            restart,
+            current: RwLock::new(Some(Arc::new(plugins))),
+            launch: None,
+        }
+    }
+
+    pub fn new(launch: Option<Launch>) -> Self {
+        Self {
+            current: RwLock::default(),
+            launch,
         }
     }
 
@@ -28,15 +42,39 @@ impl JavaHost {
         self.current.read().ok().and_then(|host| host.clone())
     }
 
-    fn replace(&self, next: Arc<JavaPlugins>) {
+    pub(super) fn replace(&self, next: Arc<JavaPlugins>) {
         if let Ok(mut current) = self.current.write() {
             *current = Some(next);
         }
     }
 }
 
+/// Starts the host, if any Java plugin is installed, and lets its plugins in.
+pub(super) async fn start(state: &Arc<State>, stop: &StopToken) -> Result<()> {
+    let Some(launch) = state.java.launch.clone() else {
+        return Ok(());
+    };
+    launch.paper.connect(state);
+    let realms = state.realms.iter().filter_map(|realm| realm.tnt.as_ref());
+    for tnt in state.tnt.iter().chain(realms) {
+        tnt.connect(Arc::clone(&launch.paper));
+    }
+    let mut plugins = JavaPlugins::spawn_with_query_runtime(
+        launch.config,
+        launch.queries,
+        Some(launch.paper),
+        &state.lifecycle,
+        stop,
+    )
+    .await?;
+    let results = plugins.take_startup_results();
+    state.forget_java_commands();
+    state.welcome_java(plugins, results).await;
+    Ok(())
+}
+
 pub(super) fn supervise(state: &Arc<State>) {
-    if state.java.restart.is_none() || state.java.current().is_none() {
+    if state.java.launch.is_none() || state.java.current().is_none() {
         return;
     }
     let weak = Arc::downgrade(state);
@@ -71,23 +109,8 @@ pub(super) fn supervise(state: &Arc<State>) {
             let Some(state) = weak.upgrade() else {
                 return;
             };
-            let Some((config, runtime)) = state.java.restart.clone() else {
-                return;
-            };
-            match JavaPlugins::spawn_with_query_runtime(config, runtime, &state.lifecycle, &stop)
-                .await
-            {
-                Ok(mut plugins) => {
-                    let results = plugins.take_startup_results();
-                    state.forget_java_commands();
-                    for result in results {
-                        if let Some(error) = &result.error {
-                            tracing::error!(plugin = result.name, %error, "Java plugin failed to load");
-                        } else {
-                            state.apply_java(result);
-                        }
-                    }
-                    state.java.replace(Arc::new(plugins));
+            match start(&state, &stop).await {
+                Ok(()) => {
                     started = Instant::now();
                     tracing::info!("Java plugin host restarted");
                 }

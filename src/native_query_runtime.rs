@@ -980,6 +980,8 @@ fn value_bytes(value: &NativeQueryValue) -> usize {
                     .saturating_add(world.dimension.capacity())
             },
         ),
+        NativeQueryValue::Block { block } => block.capacity(),
+        NativeQueryValue::Storage { stored } => stored.as_ref().map_or(0, String::capacity),
     };
     size_of::<NativeQueryValue>().saturating_add(owned)
 }

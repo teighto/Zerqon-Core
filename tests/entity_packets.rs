@@ -1,5 +1,7 @@
+#[allow(dead_code)]
 #[path = "../src/entity_packets.rs"]
 mod entity_packets;
+#[allow(dead_code)]
 #[path = "../src/game_mode.rs"]
 mod game_mode;
 
@@ -72,10 +74,11 @@ fn living_entity_feedback_matches_original_26_3_wire_fields() {
 
 #[test]
 fn player_info_can_initialize_survival_mode() {
-    let packet = entity_packets::player_info_add(
+    let packet = entity_packets::player_info_add_properties(
         Uuid::from_u128(42),
         "TestPlayer",
         true,
+        &[],
         game_mode::GameMode::Survival,
     );
     let mut body = &packet[19..];
@@ -88,8 +91,13 @@ fn player_info_can_initialize_survival_mode() {
 #[test]
 fn player_info_initializes_tab_profile_listing_and_creative_mode() {
     let uuid = Uuid::from_u128(42);
-    let packet =
-        entity_packets::player_info_add(uuid, "TestPlayer", true, game_mode::GameMode::Creative);
+    let packet = entity_packets::player_info_add_properties(
+        uuid,
+        "TestPlayer",
+        true,
+        &[],
+        game_mode::GameMode::Creative,
+    );
     let mut body = packet.as_slice();
     assert_eq!(get_varint(&mut body).unwrap(), 71);
     assert_eq!(take(&mut body, 1).unwrap(), &[0x9d]);
@@ -380,6 +388,7 @@ fn mob_feedback_packets_follow_the_original_layouts() {
         damage_types: [("minecraft:player_attack".to_string(), 34)].into(),
         sounds: [("minecraft:entity.zombie.ambient".to_string(), 1500)].into(),
         items: [("minecraft:bow".to_string(), 900)].into(),
+        entity_types: Default::default(),
     });
     assert_eq!(
         entity_packets::hurt(7, "minecraft:player_attack", Some(3)),

@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
 pub enum JavaLaunchError {
@@ -152,4 +152,15 @@ fn classpath_tempfile() -> Result<tempfile::NamedTempFile, JavaLaunchError> {
     Err(JavaLaunchError::Configuration(
         "Java classpath requires a writable temporary directory with an ASCII path",
     ))
+}
+/// The path without the prefix that Windows adds to canonical paths.
+pub fn plain_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
 }

@@ -111,7 +111,10 @@ async fn blast_damage_and_knockback_only_reach_observers_in_the_same_dimension()
         Arc::clone(state.blocks.as_ref().unwrap()),
         Arc::clone(&state.gameplay),
     );
-    let prepared = blast.prepare([7.5, 64., 0.5]).await.unwrap();
+    let prepared = blast
+        .prepare_reaching([7.5, 64., 0.5], 8.0, false)
+        .await
+        .unwrap();
     blast.apply(prepared).await.unwrap();
     assert!((0.0..20.0).contains(&victim.health().unwrap()));
     assert_hit(

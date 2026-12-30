@@ -108,7 +108,7 @@ impl InventoryHandle {
                 {
                     return Ok(false);
                 }
-                if inv.0.record.game_mode == GameMode::Survival {
+                if inv.0.record.game_mode.mortal() {
                     let remaining = if expected.count() > 1 {
                         Some(expected.with_count(expected.count() - 1)?)
                     } else {

@@ -13,6 +13,7 @@ type Cell = (Dimension, i32, i32);
 #[derive(Default)]
 pub(super) struct Frame {
     pub(super) members: BTreeMap<Uuid, ReplicatedPlayer>,
+    hidden: personal::Hidden,
     matrix: Option<Vec<u64>>,
 }
 
@@ -125,6 +126,8 @@ struct Plan<'a> {
     edges: Vec<usize>,
     cells: HashMap<Cell, Members>,
     width: f64,
+    /// Whom plugins hid from whom, in the last tick and in this one.
+    hidden: Option<(&'a personal::Hidden, &'a personal::Hidden)>,
 }
 
 #[derive(Default)]
@@ -361,7 +364,20 @@ impl<'a> Plan<'a> {
             edges,
             cells,
             width,
+            hidden: None,
         }
+    }
+
+    /// Whether a viewer could not see a player before, and cannot now.
+    fn hidden(&self, viewer: Uuid, uuid: Uuid) -> [bool; 2] {
+        let [before, now] = self.hidden_from(viewer);
+        [before, now].map(|others| others.is_some_and(|others| others.contains(&uuid)))
+    }
+
+    fn hidden_from(&self, viewer: Uuid) -> [Option<&BTreeSet<Uuid>>; 2] {
+        self.hidden.map_or([None, None], |(before, now)| {
+            [before.get(&viewer), now.get(&viewer)]
+        })
     }
 
     fn candidates<'b>(
@@ -447,6 +463,25 @@ impl<'a> Plan<'a> {
         scratch
     }
 
+    fn publish_each(&self, players: &Players, destinations: &[Destination]) {
+        let mut scratch = Vec::new();
+        for ((uuid, row, observer), (outbound, disconnect)) in self
+            .rows
+            .iter()
+            .filter_map(|(id, r)| r.after.map(|p| (*id, r, p)))
+            .zip(destinations)
+        {
+            if *disconnect.borrow() {
+                continue;
+            }
+            let old = row.before.filter(|p| p.id == observer.id);
+            let batch = self.batch(players, uuid, observer, old, &mut scratch);
+            if !batch.is_empty() {
+                send_or_disconnect(outbound, disconnect, batch);
+            }
+        }
+    }
+
     fn batch(
         &self,
         players: &Players,
@@ -455,7 +490,12 @@ impl<'a> Plan<'a> {
         old_observer: Option<&ReplicatedPlayer>,
         scratch: &mut Vec<usize>,
     ) -> Vec<Bytes> {
-        let targets = self.candidates(old_observer, observer, scratch);
+        let [hidden_before, hidden_now] = self.hidden_from(viewer);
+        let targets = if hidden_before == hidden_now {
+            self.candidates(old_observer, observer, scratch)
+        } else {
+            &self.all
+        };
         self.batch_for(players, viewer, observer, old_observer, targets)
     }
 
@@ -506,13 +546,14 @@ impl<'a> Plan<'a> {
     ) -> Vec<Bytes> {
         let mut removed_entities = Vec::new();
         let mut removed_profiles = Vec::new();
-        let initial = if old_observer.is_none() && self.rows.len() >= 128 {
+        let initial = if old_observer.is_none() && self.rows.len() >= 128 && self.hidden.is_none() {
             self.initial_profiles()
         } else {
             None
         };
         let latency = self.grouped_latency.get_or_init(|| {
             (self.rows.len() >= 512
+                && self.hidden.is_none()
                 && !self.global.is_empty()
                 && self.rows.iter().all(|(_, row)| row.same_session()))
             .then(|| self.latency_packets())
@@ -520,14 +561,14 @@ impl<'a> Plan<'a> {
         let mut batch = initial.or(latency.as_deref()).unwrap_or_default().to_vec();
         for &i in targets {
             let (uuid, row) = &self.rows[i];
-            let old = row.before.filter(|_| old_observer.is_some());
+            let [was_hidden, is_hidden] = self.hidden(viewer, *uuid);
+            let old = row.before.filter(|_| old_observer.is_some() && !was_hidden);
+            let after = row.after.filter(|_| !is_hidden);
             let prior_view = old
                 .zip(old_observer)
                 .is_some_and(|(p, viewer_state)| *uuid != viewer && players.sees(p, viewer_state));
-            let same_session = old.is_some() && row.same_session();
-            let visible = row
-                .after
-                .is_some_and(|p| *uuid != viewer && players.sees(p, observer));
+            let same_session = old.is_some() && after.is_some() && row.same_session();
+            let visible = after.is_some_and(|p| *uuid != viewer && players.sees(p, observer));
             let retained = same_session
                 && old
                     .zip(row.after)
@@ -541,7 +582,7 @@ impl<'a> Plan<'a> {
             if old.is_some() && !same_session {
                 removed_profiles.push(*uuid);
             }
-            let Some(player) = row.after else { continue };
+            let Some(player) = after else { continue };
             let baseline = old.filter(|_| same_session);
             if initial.is_none() && baseline.is_none() {
                 batch.push(player.profile.clone());
@@ -775,11 +816,19 @@ pub(super) fn publish(
     players: &Players,
     previous: &mut Frame,
     current: &BTreeMap<Uuid, ReplicatedPlayer>,
+    hidden: personal::Hidden,
     destinations: &[Destination],
 ) {
     // Drop the old matrix on every fallback, including session changes.
     let matrix = previous.matrix.take();
-    let plan = Plan::new(&previous.members, current, players.radius);
+    let hidden_before = std::mem::replace(&mut previous.hidden, hidden);
+    let mut plan = Plan::new(&previous.members, current, players.radius);
+    // Shared packet lists cannot leave out different players for each viewer.
+    if !hidden_before.is_empty() || !previous.hidden.is_empty() {
+        plan.hidden = Some((&hidden_before, &previous.hidden));
+        plan.publish_each(players, destinations);
+        return;
+    }
     if plan.isolated_cells(players) {
         plan.publish_cells(destinations);
         return;
@@ -808,20 +857,5 @@ pub(super) fn publish(
         previous.matrix = Some(sweep.into_matrix());
         return;
     }
-    let mut scratch = Vec::new();
-    for ((uuid, row, observer), (outbound, disconnect)) in plan
-        .rows
-        .iter()
-        .filter_map(|(id, r)| r.after.map(|p| (*id, r, p)))
-        .zip(destinations)
-    {
-        if *disconnect.borrow() {
-            continue;
-        }
-        let old = row.before.filter(|p| p.id == observer.id);
-        let batch = plan.batch(players, uuid, observer, old, &mut scratch);
-        if !batch.is_empty() {
-            send_or_disconnect(outbound, disconnect, batch);
-        }
-    }
+    plan.publish_each(players, destinations);
 }

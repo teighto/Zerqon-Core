@@ -1,6 +1,7 @@
 //! Re-evaluate only cells affected by committed edits. Each wave reads a
 //! stable neighborhood and publishes its results through the normal guarded
 //! block transaction, including collision changes, lighting and client updates.
+use super::rules::Rule;
 use super::{BulkEditConflict, GameData, Generator, World, validate_chunk};
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -328,7 +329,29 @@ enum Cell {
     Missing,
 }
 
-fn washable(key: &str) -> bool {
+/// What a block without its own support, or in the way of water or a piston, leaves.
+pub(super) fn broken_stacks(
+    blocks: &Catalog,
+    items: &zerqon_inventory::ItemCatalog,
+    block: zerqon_blocks::State<'_>,
+) -> Result<Vec<zerqon_inventory::ItemStack>> {
+    // A shulker box falls together with its items, see `BulkDrops::spill`.
+    if crate::menus::storage_kind(block.key()) == Some(crate::menus::SHULKER_BOX) {
+        return Ok(Vec::new());
+    }
+    let cause = crate::loot::Cause {
+        items,
+        block: Some(block),
+        beside: &|_| None,
+        tool: &None,
+        explosion: None,
+        by_entity: false,
+        scene: Default::default(),
+    };
+    crate::loot::block_drops(blocks, &cause, &mut crate::loot::Dice::random())
+}
+
+pub(super) fn washable(key: &str) -> bool {
     matches!(
         key,
         "minecraft:torch"
@@ -377,25 +400,11 @@ async fn washed_drops(
         if !washable(block.key()) || blocks.state(StateId(new))?.key() != "minecraft:water" {
             continue;
         }
+        if !state.players.rules.enabled(super::rules::Rule::BlockDrops) {
+            continue;
+        }
         let items = state.items.as_ref().ok_or("missing item catalog")?;
-        let stacks = if let Some(stacks) =
-            crate::mining::harvest(block, &None, items, Uuid::new_v4().as_u128() as u64)?
-        {
-            stacks
-        } else {
-            // Wall torches and redstone dust use the item linked to the block
-            // by the registry rather than its distinct block name.
-            let item = &blocks.item(block.item())?.key;
-            if item == "minecraft:air" {
-                continue;
-            }
-            vec![zerqon_inventory::ItemStack::new(
-                items.item_id(item).ok_or("unknown washed item")?,
-                1,
-                Default::default(),
-            )?]
-        };
-        for stack in stacks {
+        for stack in broken_stacks(blocks, items, block)? {
             if batch.is_none() {
                 batch = Some(super::bulk::BulkDrops {
                     lease: state
@@ -404,6 +413,7 @@ async fn washed_drops(
                         .reserve()
                         .await?,
                     writes: Vec::new(),
+                    spill: None,
                 });
             }
             let batch = batch.as_mut().expect("reserved item drops");
@@ -432,6 +442,8 @@ struct Wave<'a> {
     blocks: &'a Catalog,
     chunks: &'a BTreeMap<Column, Arc<Chunk>>,
     dimension: Dimension,
+    /// Whether two sources of water, or of lava, make a third.
+    renews: [bool; 2],
     edits: Edits,
 }
 
@@ -504,14 +516,14 @@ impl Wave<'_> {
         if !current.receives(kind) {
             return Ok(None);
         }
-        let sources = sides.iter().filter(|s| **s == Liquid(Water, 0)).count();
-        let next = if kind == Water
+        let sources = sides.iter().filter(|s| **s == Liquid(kind, 0)).count();
+        let renews = self.renews[usize::from(kind == Lava)];
+        let floor = self.cell(offset(pos, DOWN));
+        let next = if renews
             && sources >= 2
-            && matches!(
-                self.cell(offset(pos, DOWN)),
-                Solid | WetBlock | Liquid(Water, 0)
-            ) {
-            0 // two supported sources replenish a water source
+            && (floor == Solid || floor == Liquid(kind, 0) || kind == Water && floor == WetBlock)
+        {
+            0 // two supported sources replenish a source
         } else if matches!(above, Liquid(k, _) if k == kind) {
             8 // falling
         } else {
@@ -684,6 +696,8 @@ impl World {
                         blocks: &blocks,
                         chunks: &chunks,
                         dimension: world.dimension,
+                        renews: [Rule::WaterSource, Rule::LavaSource]
+                            .map(|rule| world.players.rules().enabled(rule)),
                         edits: Edits::new(),
                     }
                     .plan(&work, kind)

@@ -71,8 +71,8 @@ public final class ReadOnlyPaperProbe extends JavaPlugin implements Listener {
         }
         if (args.length > 1 && args[0].equals("other-message")) {
             Player other = java.util.Objects.requireNonNull(Bukkit.getPlayer(java.util.UUID.fromString(args[1])));
-            try { other.sendMessage("wrong recipient"); throw new AssertionError("message unexpectedly accepted"); }
-            catch (UnsupportedOperationException expected) { sender.sendMessage("other message rejected"); }
+            other.sendMessage("for " + other.getName());
+            sender.sendMessage("message sent");
             return true;
         }
         if (args.length > 1 && args[0].equals("lookup")) {
@@ -81,6 +81,15 @@ public final class ReadOnlyPaperProbe extends JavaPlugin implements Listener {
         }
         if (args.length > 0 && args[0].equals("previous")) {
             sender.sendMessage(previous.isOnline() + ":" + previous.isValid() + ":" + previous.equals(player) + ":" + (previous == player) + ":" + previous.getEntityId()); return true;
+        }
+        if (args.length > 0 && args[0].equals("change")) {
+            World here = player.getWorld();
+            here.getBlockAt(2, 100, 2).setType(org.bukkit.Material.GOLD_BLOCK);
+            here.setTime(6000);
+            player.teleport(new Location(here, 2.5, 101, 2.5));
+            player.getInventory().addItem(new org.bukkit.inventory.ItemStack(org.bukkit.Material.DIAMOND, 3));
+            sender.sendMessage(here.getBlockAt(2, 100, 2).getType() + ":" + here.getTime() + ":" + player.getLocation().getY() + ":" + player.getInventory().contains(org.bukkit.Material.DIAMOND, 3));
+            return true;
         }
         World world = player.getWorld();
         Location first = player.getLocation();
@@ -94,11 +103,6 @@ public final class ReadOnlyPaperProbe extends JavaPlugin implements Listener {
         Location spawn = world.getSpawnLocation();
         spawn.setY(999);
         if (world.getSpawnLocation().getY() == 999) throw new AssertionError("spawn leaked mutable state");
-        boolean teleport = false;
-        boolean write = false;
-        try { player.teleport(player.getLocation()); } catch (UnsupportedOperationException expected) { teleport = true; }
-        try { world.setTime(1); } catch (UnsupportedOperationException expected) { write = true; }
-        if (!teleport || !write) throw new AssertionError("mutation was not explicitly rejected");
         sender.sendMessage(player.getUniqueId() + ":" + player.getEntityId() + ":" + player.getName() + ":" + player.isOnline() + ":" + player.isOp()
                 + ":" + player.hasPermission("native.public") + ":" + player.hasPermission("native.operator") + ":" + world.getName()
                 + ":" + world.getMinHeight() + ":" + world.getMaxHeight() + ":" + original);

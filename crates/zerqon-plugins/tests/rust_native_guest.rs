@@ -103,6 +103,9 @@ fn read_value(query: &NativeQuery, current: &NativePlayer) -> NativeQueryRespons
         NativeQuery::OnlinePlayers => {
             panic!("rwhere must not request the complete player list")
         }
+        NativeQuery::Block { .. } | NativeQuery::Storage { .. } => {
+            panic!("rwhere must not read blocks or storage")
+        }
     };
     NativeQueryResponse::Success { value }
 }

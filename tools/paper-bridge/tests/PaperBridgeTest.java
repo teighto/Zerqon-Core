@@ -16,7 +16,12 @@ public final class PaperBridgeTest {
 
     public static void main(String[] args) throws Exception {
         Path output = Path.of(args[0]);
-        try (PaperBridge bridge = new PaperBridge(output)) {
+        FakeServer server = new FakeServer();
+        var guestData = server.join(FakeServer.player(new java.util.UUID(1, 1), 1, "CONSOLE", 0.5, false));
+        server.join(FakeServer.player(new java.util.UUID(1, 2), 2, "Operator", 0.5, true));
+        try (PaperBridge bridge = new PaperBridge(output, owner -> () -> {}, server)) {
+            bridge.begin();
+            bridge.start(java.util.Map.of());
             JavaPlugin plugin = bridge.load(Path.of(args[1]));
             check("true".equals(System.getProperty("zerqon.probe.loaded")), "onLoad invoked");
             bridge.enable(plugin);
@@ -36,9 +41,9 @@ public final class PaperBridgeTest {
             } finally { Bukkit.getLogger().removeHandler(listener); }
             check(logMessages.equals(List.of("console output", "component output")), "console messages reach the logger");
             check(Files.readString(plugin.getDataFolder().toPath().resolve("config.yml")).contains("enabled: true"), "real configuration persisted");
-            check(bridge.execute("CONSOLE", false, false, "probe").equals(List.of("Permission denied")), "player named CONSOLE is not privileged");
-            check(bridge.execute("Operator", true, false, "probe").equals(List.of("hello:0:0:Operator:probe")), "command executed with config");
-            check(!bridge.hasPermission("zerqon.inherited", false), "non-op does not inherit from op-only root");
+            same(run(bridge, "CONSOLE", false, "probe"), List.of("I'm sorry, but you do not have permission to perform this command. Please contact the server administrators if you believe that this is in error."), "player named CONSOLE is not privileged");
+            same(run(bridge, "Operator", true, "probe"), List.of("hello:0:0:Operator:probe"), "command executed with config");
+            check(!java.util.Objects.requireNonNull(Bukkit.getPlayer(guestData.uuid())).hasPermission("zerqon.inherited"), "non-op does not inherit from op-only root");
             check(console.hasPermission("zerqon.inherited") && console.isPermissionSet("ZERQON.inherited"), "nested permission granted");
             check(!console.hasPermission("zerqon.denied") && console.isPermissionSet("zerqon.denied"), "negative edge overrides default op permission");
             var global = Bukkit.getGlobalRegionScheduler();
@@ -57,13 +62,9 @@ public final class PaperBridgeTest {
                     if (Bukkit.isPrimaryThread() || Thread.currentThread().getContextClassLoader() != plugin.getClass().getClassLoader()) {
                         throw new AssertionError("incorrect async callback context");
                     }
-                    try {
-                        Bukkit.getWorlds();
-                        throw new AssertionError("async native read allowed");
-                    } catch (IllegalStateException expected) {
-                        completed.complete(Bukkit.getGlobalRegionScheduler().run(plugin,
-                                sync -> plugin.getConfig().set("async-back-on-host", Bukkit.isPrimaryThread())));
-                    }
+                    if (Bukkit.getWorlds().size() != 1) throw new AssertionError("worlds are readable from other threads");
+                    completed.complete(Bukkit.getGlobalRegionScheduler().run(plugin,
+                            sync -> plugin.getConfig().set("async-back-on-host", Bukkit.isPrimaryThread())));
                 } catch (Throwable failure) { completed.completeExceptionally(failure); }
             });
             ScheduledTask returned = completed.get(5, TimeUnit.SECONDS);
@@ -78,15 +79,15 @@ public final class PaperBridgeTest {
             check(plugin.getConfig().getBoolean("cross-scheduled"), "deferred task executes");
             bridge.tick(3);
             check(callbacks[0] == 2 && timer.isCancelled(), "repeating task cancels from callback");
-            check(bridge.execute("Operator", true, false, "p").equals(List.of("hello:2:1:Operator:p")), "scheduler and command alias work");
+            same(run(bridge, "Operator", true, "p"), List.of("hello:2:1:Operator:p"), "scheduler and command alias work");
             java.util.concurrent.Future<String> cancelled = Bukkit.getScheduler().callSyncMethod(plugin, () -> "unexpected");
             Bukkit.getScheduler().cancelTasks(plugin);
             check(cancelled.isCancelled(), "cancelTasks cancels Future returned by callSyncMethod");
             Bukkit.getScheduler().runTaskTimer(plugin, () -> plugin.getConfig().set("tick-probe", true), 1, 2);
             bridge.tick(4);
             check(plugin.getConfig().getBoolean("tick-probe"), "new tasks execute after cancellation");
-            check(bridge.execute("Operator", true, false, "probe event").equals(List.of("lowmonitor:true")), "event priority and cancellation honored");
-            check(bridge.execute("CONSOLE", false, true, "paperprobe:probe").equals(List.of("hello:2:1:CONSOLE:paperprobe:probe")), "trusted console and namespaced command supported");
+            same(run(bridge, "Operator", true, "probe event"), List.of("lowmonitor:true"), "event priority and cancellation honored");
+            same(bridge.execute(console, "paperprobe:probe"), List.of("hello:2:1:CONSOLE:paperprobe:probe"), "trusted console and namespaced command supported");
             boolean duplicate = false;
             try { bridge.load(Path.of(args[1])); } catch (IllegalArgumentException expected) { duplicate = true; }
             check(duplicate, "duplicate plugin is rejected");
@@ -94,23 +95,22 @@ public final class PaperBridgeTest {
             java.util.concurrent.atomic.AtomicReference<Throwable> threadFailure = new java.util.concurrent.atomic.AtomicReference<>();
             java.util.concurrent.atomic.AtomicBoolean correctlyReportsThread = new java.util.concurrent.atomic.AtomicBoolean();
             Thread thread = Thread.ofPlatform().start(() -> {
-                try { correctlyReportsThread.set(!Bukkit.isPrimaryThread()); Bukkit.getScheduler().runTask(plugin, () -> {}); }
+                try { correctlyReportsThread.set(!Bukkit.isPrimaryThread()); Bukkit.getScheduler().runTask(plugin, () -> plugin.getConfig().set("from-thread", Bukkit.isPrimaryThread())); }
                 catch (Throwable failure) { threadFailure.set(failure); }
             });
             thread.join();
             check(correctlyReportsThread.get(), "isPrimaryThread reports false on other threads");
-            check(threadFailure.get() instanceof IllegalStateException, "wrong-thread API access rejected");
-            boolean asyncUnsupported = false;
-            try { Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {}); }
-            catch (UnsupportedOperationException expected) { asyncUnsupported = expected.getMessage().contains("runTaskAsynchronously"); }
-            check(asyncUnsupported, "unsupported async API is named in diagnostic");
+            check(threadFailure.get() == null, "tasks can be scheduled from other threads");
+            var background = new CompletableFuture<Boolean>();
+            Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> background.complete(!Bukkit.isPrimaryThread()));
+            bridge.tick(5);
+            check(plugin.getConfig().getBoolean("from-thread"), "such tasks run on the main thread");
+            check(background.get(5, TimeUnit.SECONDS), "asynchronous tasks run beside the main thread");
             boolean lifecycleUnsupported = false;
             try { plugin.getLifecycleManager().registerEventHandler(new io.papermc.paper.plugin.lifecycle.event.handler.configuration.LifecycleEventHandlerConfiguration<org.bukkit.plugin.Plugin>() {}); }
             catch (UnsupportedOperationException expected) { lifecycleUnsupported = true; }
             check(lifecycleUnsupported, "unsupported Paper lifecycle registration fails explicitly");
-            boolean unsupported = false;
-            try { Bukkit.getWorlds(); } catch (UnsupportedOperationException expected) { unsupported = expected.getMessage().contains("getWorlds"); }
-            check(unsupported, "unimplemented world API explicitly rejected");
+            check(Bukkit.getWorlds().size() == 1 && Bukkit.getWorlds().getFirst().getName().equals("world"), "worlds are readable");
             var queued = async.runDelayed(plugin, task -> callbacks[0] += 100, 1, TimeUnit.DAYS);
             var pending = global.run(plugin, task -> callbacks[0] += 100);
             bridge.disable(plugin);
@@ -123,21 +123,21 @@ public final class PaperBridgeTest {
             check(!plugin.isEnabled() && "true".equals(System.getProperty("zerqon.probe.disabled")), "onDisable invoked");
             check(Bukkit.getScheduler().getPendingTasks().isEmpty(), "disabled plugin tasks removed");
             check(HandlerList.getRegisteredListeners(plugin).isEmpty(), "disabled plugin listeners removed");
-            check(bridge.execute("Operator", true, false, "probe").equals(List.of("Unknown command")), "disabled plugin commands removed");
+            same(run(bridge, "Operator", true, "probe"), List.of("Unknown command. Type \"/help\" for help."), "disabled plugin commands removed");
 
             System.setProperty("zerqon.probe.badConstructor", "true");
             try {
                 bridge.load(Path.of(args[2]));
                 throw new AssertionError("Expected constructor failure");
             } catch (IllegalStateException failure) {
-                check(failure.getMessage().contains("getHelpMap") && failure.getCause() instanceof java.lang.reflect.InvocationTargetException,
+                check(failure.getMessage().contains("getStructureManager") && failure.getCause() instanceof java.lang.reflect.InvocationTargetException,
                         "loader reports the unsupported API and preserves the constructor error");
             } finally { System.clearProperty("zerqon.probe.badConstructor"); }
             JavaPlugin failing = bridge.load(Path.of(args[2]));
             boolean failed = false;
             try { bridge.enable(failing); } catch (RuntimeException expected) { failed = true; }
             check(failed && !failing.isEnabled(), "enable failure rolls back enabled state");
-            bridge.tick(5);
+            bridge.tick(6);
             check(System.getProperty("zerqon.failed.task") == null, "failed enable tasks cancelled");
             check(Bukkit.getScheduler().getPendingTasks().isEmpty(), "failed plugin cleanup complete");
             boolean missingDependency = false;
@@ -152,6 +152,15 @@ public final class PaperBridgeTest {
         System.out.println("Paper bridge checks: " + checks + " passed");
     }
 
+    private static void same(List<String> found, List<String> wanted, String message) { check(found.equals(wanted), message + ": " + found); }
+    /** What a sender of this name is told. */
+    private static List<String> run(PaperBridge bridge, String name, boolean operator, String line) {
+        var told = new java.util.ArrayList<String>();
+        var sender = org.bukkit.craftbukkit.command.CraftConsoleCommandSender.listening(Bukkit.getServer(), name, operator,
+                text -> told.add(net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(text)));
+        bridge.execute(sender, line);
+        return told;
+    }
     private static void check(boolean result, String message) {
         if (!result) { throw new AssertionError(message); }
         checks++;

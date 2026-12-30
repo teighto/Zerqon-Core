@@ -172,6 +172,22 @@ pub fn encode_server_stack(
 ) -> Result<(), ItemError> {
     write_stack(stack, catalog, output, false)
 }
+/// A stack that only shows something: the item stands before the count.
+pub fn encode_template(
+    stack: &ItemStack,
+    catalog: &ItemCatalog,
+    out: &mut Vec<u8>,
+) -> Result<(), ItemError> {
+    let mut wire = Vec::new();
+    encode_server_stack(&Some(stack.clone()), catalog, &mut wire)?;
+    // The count is one byte.
+    let item = wire[1..].iter().take_while(|byte| **byte >= 0x80).count() + 1;
+    out.extend_from_slice(&wire[1..=item]);
+    out.push(wire[0]);
+    out.extend_from_slice(&wire[item + 1..]);
+    Ok(())
+}
+
 pub fn encode_client_stack(
     stack: &Slot,
     catalog: &ItemCatalog,
@@ -336,14 +352,14 @@ fn read_stack(
         let value = if delimited {
             let size = length(data, limits.max_component_bytes, "component bytes")?;
             let mut payload = take(data, size)?;
-            let value = read_component(catalog, &definition.key, &mut payload, limits)?;
+            let value = read_component(catalog, &definition.key, &mut payload, limits, 0)?;
             finished(payload)?;
             value
         } else {
             let length = data.len().min(limits.max_component_bytes);
             let limited = length < data.len();
             let mut payload = &data[..length];
-            let value = read_component(catalog, &definition.key, &mut payload, limits).map_err(
+            let value = read_component(catalog, &definition.key, &mut payload, limits, 0).map_err(
                 |error| {
                     if limited
                         && matches!(
@@ -379,11 +395,82 @@ fn read_stack(
     Ok(Some(stack))
 }
 
+/// An item inside another one: its number, its count and what differs from a
+/// plain item of its kind.
+fn read_template(
+    catalog: &ItemCatalog,
+    data: &mut &[u8],
+    limits: DecodeLimits,
+    depth: usize,
+) -> Result<crate::PackedItem, ItemError> {
+    if crate::packed::too_deep(depth) {
+        return Err(ItemError::Limit("items inside each other"));
+    }
+    let item = catalog.item(ItemId(unsigned(data)?))?.key.clone();
+    let count = u8::try_from(unsigned(data)?).map_err(|_| ItemError::Invalid("packed count"))?;
+    let most = catalog.component_count().min(limits.max_components);
+    let additions = length(data, most, "component count")?;
+    let removals = length(data, most - additions, "component count")?;
+    let mut packed = crate::PackedItem {
+        item,
+        count,
+        added: BTreeMap::new(),
+        removed: BTreeSet::new(),
+    };
+    for _ in 0..additions {
+        let key = &catalog.component(ComponentId(unsigned(data)?))?.key;
+        if !crate::catalog::supported_component(key) {
+            return Err(ItemError::UnsupportedComponent(key.clone()));
+        }
+        let value = read_component(catalog, key, data, limits, depth)?;
+        if packed.added.insert(key.clone(), value).is_some() {
+            return Err(ItemError::Invalid("duplicate added component"));
+        }
+    }
+    for _ in 0..removals {
+        let key = catalog.component(ComponentId(unsigned(data)?))?.key.clone();
+        if packed.added.contains_key(&key) || !packed.removed.insert(key) {
+            return Err(ItemError::Invalid(
+                "duplicate or conflicting removed component",
+            ));
+        }
+    }
+    Ok(packed)
+}
+
+fn write_template(
+    catalog: &ItemCatalog,
+    packed: &crate::PackedItem,
+    out: &mut Vec<u8>,
+) -> Result<(), ItemError> {
+    let component = |key: &str| {
+        catalog
+            .component_id(key)
+            .ok_or(ItemError::Invalid("unknown component of a packed item"))
+    };
+    let item = catalog
+        .item_id(&packed.item)
+        .ok_or(ItemError::Invalid("unknown packed item"))?;
+    put_varint(item.0 as i32, out);
+    put_varint(i32::from(packed.count), out);
+    put_varint(packed.added.len() as i32, out);
+    put_varint(packed.removed.len() as i32, out);
+    for (key, value) in &packed.added {
+        put_varint(component(key)?.0 as i32, out);
+        write_component(catalog, value, out)?;
+    }
+    for key in &packed.removed {
+        put_varint(component(key)?.0 as i32, out);
+    }
+    Ok(())
+}
+
 fn read_component(
     catalog: &ItemCatalog,
     key: &str,
     data: &mut &[u8],
     limits: DecodeLimits,
+    depth: usize,
 ) -> Result<ComponentValue, ItemError> {
     Ok(match key {
         "minecraft:max_stack_size" => ComponentValue::MaxStackSize(
@@ -393,12 +480,23 @@ fn read_component(
         "minecraft:damage" => ComponentValue::Damage(unsigned(data)?),
         "minecraft:repair_cost" => ComponentValue::RepairCost(unsigned(data)?),
         "minecraft:unbreakable" => ComponentValue::Unbreakable,
+        "minecraft:custom_name" if data.first() != Some(&8) => {
+            ComponentValue::RichName(crate::rich::decode_text(data)?.to_string())
+        }
         "minecraft:custom_name" => {
             ComponentValue::CustomName(read_plain_text(data, limits.max_text_bytes)?)
         }
-        "minecraft:item_name" if data.first() == Some(&10) => ComponentValue::TranslatedItemName(
-            variants::translated_name(data, limits.max_text_bytes)?,
-        ),
+        "minecraft:item_name" if data.first() != Some(&8) => {
+            let text = crate::rich::decode_text(data)?;
+            // The game names some of its own items by a bare translation.
+            match text.as_object() {
+                Some(fields) if fields.len() == 1 && fields.contains_key("translate") => {
+                    let key = text["translate"].as_str().unwrap_or_default();
+                    ComponentValue::TranslatedItemName(key.to_owned())
+                }
+                _ => ComponentValue::RichItemName(text.to_string()),
+            }
+        }
         "minecraft:item_name" => {
             ComponentValue::ItemName(read_plain_text(data, limits.max_text_bytes)?)
         }
@@ -406,9 +504,20 @@ fn read_component(
             let count = length(data, MAX_LORE_LINES, "lore line count")?;
             let mut lines = Vec::with_capacity(count);
             for _ in 0..count {
-                lines.push(read_plain_text(data, limits.max_text_bytes)?);
+                lines.push(if data.first() == Some(&8) {
+                    serde_json::Value::String(read_plain_text(data, limits.max_text_bytes)?)
+                } else {
+                    crate::rich::decode_text(data)?
+                });
             }
-            ComponentValue::Lore(lines)
+            let plain: Option<Vec<_>> = lines
+                .iter()
+                .map(|line| line.as_str().map(str::to_owned))
+                .collect();
+            match plain {
+                Some(lines) => ComponentValue::Lore(lines),
+                None => ComponentValue::RichLore(lines.iter().map(ToString::to_string).collect()),
+            }
         }
         "minecraft:item_model" => {
             let value = get_string(data, 256)?;
@@ -441,16 +550,63 @@ fn read_component(
                     ("minecraft:arrow", 0) => ArrowAmmo::Normal,
                     ("minecraft:spectral_arrow", 0) => ArrowAmmo::Spectral,
                     ("minecraft:firework_rocket", 0) => ArrowAmmo::Rocket(Fireworks {
-                        flight_duration: 1, explosions: Vec::new(),
+                        flight_duration: 1,
+                        explosions: Vec::new(),
                     }),
-                    ("minecraft:firework_rocket", 1) if catalog.component(ComponentId(unsigned(data)?))?.key == "minecraft:fireworks" =>
-                        ArrowAmmo::Rocket(variants::fireworks(data)?),
-                    ("minecraft:tipped_arrow", 1) if catalog.component(ComponentId(unsigned(data)?))?.key == "minecraft:potion_contents" =>
-                        ArrowAmmo::Tipped(PotionContents::read(data)?),
+                    ("minecraft:firework_rocket", 1)
+                        if catalog.component(ComponentId(unsigned(data)?))?.key
+                            == "minecraft:fireworks" =>
+                    {
+                        ArrowAmmo::Rocket(variants::fireworks(data)?)
+                    }
+                    ("minecraft:tipped_arrow", 1)
+                        if catalog.component(ComponentId(unsigned(data)?))?.key
+                            == "minecraft:potion_contents" =>
+                    {
+                        ArrowAmmo::Tipped(PotionContents::read(data)?)
+                    }
                     _ => return Err(ItemError::Invalid("unsupported crossbow projectile")),
                 });
             }
             ComponentValue::ChargedProjectiles(arrows)
+        }
+        "minecraft:container" => {
+            let count = length(data, crate::MAX_PACKED, "container slots")?;
+            let mut slots = Vec::new();
+            for _ in 0..count {
+                slots.push(if boolean(data)? {
+                    Some(read_template(catalog, data, limits, depth + 1)?)
+                } else {
+                    None
+                });
+            }
+            while slots.last().is_some_and(Option::is_none) {
+                slots.pop();
+            }
+            ComponentValue::Container(slots)
+        }
+        "minecraft:bundle_contents" => {
+            let count = length(data, crate::MAX_PACKED, "bundle items")?;
+            ComponentValue::Bundle(
+                (0..count)
+                    .map(|_| read_template(catalog, data, limits, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+        "minecraft:base_color" => ComponentValue::BaseColor(
+            u8::try_from(unsigned(data)?)
+                .ok()
+                .filter(|color| *color < 16)
+                .ok_or(ItemError::Invalid("base color"))?,
+        ),
+        "minecraft:pot_decorations" => {
+            let mut sides = crate::PotDecorations::default();
+            for side in &mut sides.0 {
+                if boolean(data)? {
+                    *side = Some(read_template(catalog, data, limits, depth + 1)?);
+                }
+            }
+            ComponentValue::PotDecorations(Box::new(sides))
         }
         "minecraft:fireworks" => ComponentValue::Fireworks(variants::fireworks(data)?),
         "minecraft:firework_explosion" => {
@@ -473,6 +629,14 @@ fn read_component(
         }),
         "minecraft:banner_patterns" => {
             ComponentValue::BannerPatterns(variants::banner(data, catalog)?)
+        }
+        "minecraft:attribute_modifiers" => {
+            let count = length(data, crate::MAX_MODIFIERS, "attribute modifiers")?;
+            ComponentValue::AttributeModifiers(
+                (0..count)
+                    .map(|_| crate::ItemModifier::read(data))
+                    .collect::<Result<_, _>>()?,
+            )
         }
         "minecraft:tooltip_display" => {
             ComponentValue::TooltipDisplay(variants::tooltip(data, catalog)?)
@@ -517,6 +681,19 @@ fn read_component(
                 }
             }
             ComponentValue::BlockState(properties)
+        }
+        "minecraft:dyed_color" => {
+            ComponentValue::DyedColor(i32::from_be_bytes(array(data)?) & 0xff_ffff)
+        }
+        "minecraft:custom_model_data" => {
+            ComponentValue::CustomModelData(crate::ModelData::read(data)?)
+        }
+        "minecraft:profile" => ComponentValue::Profile(crate::HeadProfile::read(data)?),
+        "minecraft:written_book_content" => {
+            ComponentValue::WrittenBook(crate::WrittenBook::read(data)?)
+        }
+        "minecraft:writable_book_content" => {
+            ComponentValue::WritableBook(crate::WritableBook::read(data)?)
         }
         _ => return Err(ItemError::UnsupportedComponent(key.into())),
     })
@@ -619,15 +796,42 @@ fn write_component(
         ComponentValue::Unbreakable => {}
         ComponentValue::EnchantmentGlint(value) => out.push(u8::from(*value)),
         ComponentValue::PotionContents(value) => value.write(out)?,
+        ComponentValue::Container(slots) => {
+            put_varint(slots.len() as i32, out);
+            for slot in slots {
+                out.push(u8::from(slot.is_some()));
+                if let Some(item) = slot {
+                    write_template(catalog, item, out)?;
+                }
+            }
+        }
+        ComponentValue::Bundle(items) => {
+            put_varint(items.len() as i32, out);
+            for item in items {
+                write_template(catalog, item, out)?;
+            }
+        }
+        ComponentValue::BaseColor(color) => put_varint(i32::from(*color), out),
+        ComponentValue::PotDecorations(sides) => {
+            for side in &sides.0 {
+                out.push(u8::from(side.is_some()));
+                if let Some(item) = side {
+                    write_template(catalog, item, out)?;
+                }
+            }
+        }
         ComponentValue::ChargedProjectiles(arrows) => {
             put_varint(arrows.len() as i32, out);
             for arrow in arrows {
-                let item = catalog.item_id(arrow.key()).ok_or(ItemError::Invalid("missing arrow"))?;
+                let item = catalog
+                    .item_id(arrow.key())
+                    .ok_or(ItemError::Invalid("missing arrow"))?;
                 put_varint(item.0 as i32, out);
                 out.push(1);
                 if let ArrowAmmo::Tipped(potion) = arrow {
                     out.extend_from_slice(&[1, 0]);
-                    let id = catalog.component_id("minecraft:potion_contents")
+                    let id = catalog
+                        .component_id("minecraft:potion_contents")
                         .ok_or(ItemError::Invalid("missing potion component"))?;
                     put_varint(id.0 as i32, out);
                     potion.write(out)?;
@@ -636,7 +840,8 @@ fn write_component(
                         out.extend_from_slice(&[0, 0]);
                     } else {
                         out.extend_from_slice(&[1, 0]);
-                        let id = catalog.component_id("minecraft:fireworks")
+                        let id = catalog
+                            .component_id("minecraft:fireworks")
                             .ok_or(ItemError::Invalid("missing fireworks component"))?;
                         put_varint(id.0 as i32, out);
                         put_varint(i32::from(rocket.flight_duration), out);
@@ -680,6 +885,12 @@ fn write_component(
                 put_varint(i32::from(entry.color), out);
             }
         }
+        ComponentValue::AttributeModifiers(values) => {
+            put_varint(values.len() as i32, out);
+            for value in values {
+                value.write(out)?;
+            }
+        }
         ComponentValue::TooltipDisplay(value) => {
             out.push(u8::from(value.hide_tooltip));
             put_varint(value.hidden_components.len() as i32, out);
@@ -718,6 +929,20 @@ fn write_component(
             write_plain_text(text, out)?
         }
         ComponentValue::ItemModel(value) => put_string(value, out),
+        ComponentValue::RichName(text) | ComponentValue::RichItemName(text) => {
+            crate::rich::write_text(text, out)?;
+        }
+        ComponentValue::RichLore(lines) => {
+            put_varint(lines.len() as i32, out);
+            for line in lines {
+                crate::rich::write_text(line, out)?;
+            }
+        }
+        ComponentValue::DyedColor(color) => out.extend_from_slice(&color.to_be_bytes()),
+        ComponentValue::CustomModelData(value) => value.write(out),
+        ComponentValue::Profile(value) => value.write(out),
+        ComponentValue::WrittenBook(value) => value.write(out)?,
+        ComponentValue::WritableBook(value) => value.write(out),
         ComponentValue::BlockState(values) => {
             put_varint(values.len() as i32, out);
             for (name, value) in values {
@@ -738,7 +963,7 @@ fn read_plain_text(data: &mut &[u8], limit: usize) -> Result<String, ItemError> 
     read_utf(data, limit)
 }
 
-fn read_utf(data: &mut &[u8], limit: usize) -> Result<String, ItemError> {
+pub(crate) fn read_utf(data: &mut &[u8], limit: usize) -> Result<String, ItemError> {
     let size = usize::from(u16::from_be_bytes(array(data)?));
     if size > limit.saturating_mul(2) {
         return Err(ItemError::Limit("text component bytes"));

@@ -293,7 +293,7 @@ impl ResumableHost {
             output_limit: self.limits.output_bytes,
             copy_limit: self.limits.event_bytes * 4 + self.limits.output_bytes,
             action_limit: self.limits.actions_per_event,
-            kind: EventKind::None,
+            phase: None,
             native: Some(NativeState::new(id, capabilities)),
             fuel: None,
         };
@@ -375,7 +375,7 @@ pub struct PreparedCallback {
     instance_id: u64,
     event: Vec<u8>,
     context: Vec<u8>,
-    kind: EventKind,
+    phase: EventPhase,
     disabling: bool,
 }
 
@@ -431,11 +431,7 @@ impl PluginInstance {
             instance_id: self.id,
             event: encoded.bytes,
             context: source.bytes,
-            kind: match event {
-                Event::Enable { .. } => EventKind::Enable,
-                Event::Command { .. } => EventKind::Command,
-                _ => EventKind::Other,
-            },
+            phase: event.phase(),
             disabling: matches!(event, Event::Disable),
         })
     }
@@ -460,7 +456,7 @@ impl PluginInstance {
                     "callback belongs to another instance",
                 ));
             }
-            if self.stopped || (prepared.kind == EventKind::Enable) == self.enabled {
+            if self.stopped || (prepared.phase == EventPhase::Enable) == self.enabled {
                 return Err(PluginError::Lifecycle);
             }
             self.token
@@ -494,7 +490,7 @@ impl PluginInstance {
         state.actions.clear();
         state.output_bytes = 0;
         state.copied_bytes = 0;
-        state.kind = prepared.kind;
+        state.phase = Some(prepared.phase);
         state.fuel = Some(FuelLedger {
             total: self.limits.fuel_per_event,
             unissued: self.limits.fuel_per_event - initial,
@@ -595,7 +591,7 @@ impl Invocation {
                 stats.segments = self.segments;
                 let actions = std::mem::take(&mut state.actions);
                 state.event = Vec::new();
-                state.kind = EventKind::None;
+                state.phase = None;
                 state.fuel = None;
                 state
                     .native
@@ -640,7 +636,7 @@ impl Invocation {
                 self.continuation = Continuation::Start;
                 Ok(InvocationStep::Read(ReadSuspension {
                     trap,
-                    pending,
+                    pending: Box::new(pending),
                     invocation: self,
                 }))
             }
@@ -650,7 +646,7 @@ impl Invocation {
 
 pub struct ReadSuspension {
     trap: TypedResumableCallHostTrap<i32>,
-    pending: PendingQuery,
+    pending: Box<PendingQuery>,
     invocation: Invocation,
 }
 impl ReadSuspension {
@@ -805,7 +801,7 @@ fn active<'a>(
         .native
         .as_ref()
         .ok_or_else(|| fault("native reads unavailable"))?;
-    if token <= 0 || token != native.token || caller.data().kind == EventKind::None {
+    if token <= 0 || token != native.token || caller.data().phase.is_none() {
         return Err(fault("invalid native callback token"));
     }
     Ok(native)
@@ -823,7 +819,7 @@ fn capabilities_import(caller: Caller<'_, HostState>, version: i32) -> i64 {
     }
 }
 fn token_import(caller: Caller<'_, HostState>) -> i64 {
-    if caller.data().kind == EventKind::None {
+    if caller.data().phase.is_none() {
         0
     } else {
         caller

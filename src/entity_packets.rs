@@ -14,10 +14,6 @@ pub enum EntityPacketError {
     Item(#[from] ItemError),
 }
 
-pub fn player_info_add(uuid: Uuid, name: &str, listed: bool, game_mode: GameMode) -> Vec<u8> {
-    player_info_add_properties(uuid, name, listed, &[], game_mode)
-}
-
 pub fn player_info_add_properties(
     uuid: Uuid,
     name: &str,
@@ -307,6 +303,7 @@ pub struct Registries {
     pub damage_types: std::collections::BTreeMap<String, i32>,
     pub sounds: std::collections::BTreeMap<String, i32>,
     pub items: std::collections::BTreeMap<String, i32>,
+    pub entity_types: std::collections::BTreeMap<String, i32>,
 }
 
 static REGISTRIES: std::sync::OnceLock<Registries> = std::sync::OnceLock::new();

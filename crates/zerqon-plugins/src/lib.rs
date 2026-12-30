@@ -7,7 +7,7 @@ use wasmi::{
     Caller, Config, EnforcedLimits, Engine, Linker, Memory, Module, Store, StoreLimits,
     StoreLimitsBuilder, TypedFunc,
 };
-use zerqon_plugin_api::{ABI_VERSION, Action, Event, MAX_EVENT_BYTES};
+use zerqon_plugin_api::{ABI_VERSION, Action, Event, EventPhase, MAX_EVENT_BYTES};
 
 pub mod resumable;
 
@@ -93,17 +93,9 @@ struct HostState {
     output_limit: usize,
     copy_limit: usize,
     action_limit: usize,
-    kind: EventKind,
+    phase: Option<EventPhase>,
     native: Option<resumable::NativeState>,
     fuel: Option<resumable::FuelLedger>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EventKind {
-    None,
-    Enable,
-    Command,
-    Other,
 }
 
 struct Runtime {
@@ -208,7 +200,7 @@ impl PluginManager {
             output_limit: self.limits.output_bytes,
             copy_limit: self.limits.event_bytes * 4 + self.limits.output_bytes,
             action_limit: self.limits.actions_per_event,
-            kind: EventKind::None,
+            phase: None,
             native: None,
             fuel: None,
         };
@@ -360,13 +352,9 @@ impl Runtime {
         state.actions.clear();
         state.output_bytes = 0;
         state.copied_bytes = 0;
-        state.kind = match event {
-            Event::Enable { .. } => EventKind::Enable,
-            Event::Command { .. } => EventKind::Command,
-            _ => EventKind::Other,
-        };
+        state.phase = Some(event.phase());
         let result = self.handler.call(&mut self.store, ());
-        self.store.data_mut().kind = EventKind::None;
+        self.store.data_mut().phase = None;
         let code = result?;
         if code != 0 {
             return Err(PluginError::Handler(code));
@@ -462,11 +450,7 @@ fn read_event(
 ) -> Result<i32, wasmi::Error> {
     resumable::check_control(&caller)?;
     let len = caller.data().event.len();
-    if pointer < 0
-        || capacity < 0
-        || capacity as usize != len
-        || caller.data().kind == EventKind::None
-    {
+    if pointer < 0 || capacity < 0 || capacity as usize != len || caller.data().phase.is_none() {
         return Err(wasmi::Error::new("invalid event buffer"));
     }
     charge_copy(&mut caller, len)?;
@@ -488,7 +472,7 @@ fn emit_action(
     len: i32,
 ) -> Result<i32, wasmi::Error> {
     resumable::check_control(&caller)?;
-    if pointer < 0 || len <= 0 || caller.data().kind == EventKind::None {
+    if pointer < 0 || len <= 0 || caller.data().phase.is_none() {
         return Err(wasmi::Error::new("invalid output buffer"));
     }
     let len = len as usize;
@@ -510,36 +494,13 @@ fn emit_action(
     let action: Action = serde_json::from_slice(bytes)
         .map_err(|error| wasmi::Error::new(format!("invalid plugin action: {error}")))?;
     let state = caller.data_mut();
-    match &action {
-        Action::RegisterCommand {
-            name,
-            description,
-            permission,
-        } => {
-            if state.kind != EventKind::Enable
-                || !valid_name(name)
-                || name != &name.to_ascii_lowercase()
-                || description.len() > 256
-                || permission
-                    .as_ref()
-                    .is_some_and(|p| p.len() > 128 || p.is_empty())
-            {
-                return Err(wasmi::Error::new("invalid command registration"));
-            }
-        }
-        Action::Reply { message } => {
-            if state.kind != EventKind::Command {
-                return Err(wasmi::Error::new("replies require a command event"));
-            }
-            if message.len() > 4096 {
-                return Err(wasmi::Error::new("reply exceeds 4096 bytes"));
-            }
-        }
-        Action::Log { message, .. } if message.len() > 4096 => {
-            return Err(wasmi::Error::new("log message exceeds 4096 bytes"));
-        }
-        _ => {}
-    }
+    let phase = state
+        .phase
+        .ok_or_else(|| wasmi::Error::new("invalid output buffer"))?;
+    action
+        .allowed_during(phase)
+        .and_then(|()| action.check())
+        .map_err(wasmi::Error::new)?;
     state.output_bytes += len;
     state.actions.push(action);
     Ok(0)

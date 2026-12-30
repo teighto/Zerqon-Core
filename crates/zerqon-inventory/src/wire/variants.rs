@@ -113,16 +113,3 @@ pub(super) fn tooltip(
         hidden_components,
     })
 }
-
-pub(super) fn translated_name(data: &mut &[u8], limit: usize) -> Result<String, ItemError> {
-    // Exactly one named NBT string. No extra styles, events or nested text.
-    let header = b"\x0a\x08\x00\x09translate";
-    if take(data, header.len())? != header {
-        return Err(ItemError::UnsupportedComponent("rich item name".into()));
-    }
-    let value = read_utf(data, limit.min(256))?;
-    if take(data, 1)? != [0] {
-        return Err(ItemError::Invalid("unexpected translated name field"));
-    }
-    Ok(value)
-}

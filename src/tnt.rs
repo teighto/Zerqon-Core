@@ -1,10 +1,12 @@
 use crate::{
     Result,
+    blast_blocks::{Area, Ruins, Terms},
     blast_damage::BlastDamage,
     entity_packets,
     game_data::GameData,
+    item_drops::{DropLease, ItemDrops, ItemsFull},
     players::{EntityIds, PacketBatch, PlayerSnapshot, WorldPlayers},
-    runtime::{BulkEditConflict, World},
+    runtime::{BulkEditConflict, State, World, bulk::BulkDrops, paper::PaperLink, rules::Rule},
     tnt_packets,
     tnt_physics::{Body, Terrain},
 };
@@ -12,40 +14,53 @@ use bytes::Bytes;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
+use zerqon_blocks::Position;
 
 const MAX_ACTIVE: usize = 4096;
 const FUSE: u16 = 80;
+/// The largest power that plugins can give to an explosion.
+const MAX_POWER: f64 = 100.0;
 const RANGE: f64 = 64.0;
 type Observer = (Uuid, i32);
 
 pub(crate) struct IgnitionReservation {
     service: Arc<TntService>,
     live: OwnedMutexGuard<Live>,
-    prepared: Option<Primed>,
+    prepared: Vec<Primed>,
 }
 
 impl IgnitionReservation {
+    pub(crate) fn has_room(&self, count: usize) -> bool {
+        self.live.active.len() + self.prepared.len() + count <= MAX_ACTIVE
+    }
+
     pub(crate) fn stage(&mut self, position: [i32; 3]) -> Result<()> {
-        if self.live.active.len() >= MAX_ACTIVE {
+        if self.live.active.len() + self.prepared.len() >= MAX_ACTIVE {
             return Err("TNT active limit reached".into());
         }
-        self.prepared = Some(self.service.primed(position, FUSE)?);
+        self.prepared.push(self.service.primed(position, FUSE)?);
         Ok(())
     }
 
     pub(crate) fn publish(mut self) -> Result<()> {
-        let entity = self
-            .prepared
-            .take()
-            .ok_or("TNT ignition was not prepared")?;
-        // Flint and steel and fire charges both prime the same fuse. Only
-        // the committed interaction plays the sound, never a later resync.
+        if self.prepared.is_empty() {
+            return Err("TNT ignition was not prepared".into());
+        }
+        for entity in std::mem::take(&mut self.prepared) {
+            self.publish_one(entity)?;
+        }
+        Ok(())
+    }
+
+    fn publish_one(&mut self, entity: Primed) -> Result<()> {
+        // Every way to light TNT uses the same fuse. Only the committed
+        // change plays the sound, never a later resync.
         let sound = entity_packets::sound_entity(
             "minecraft:entity.tnt.primed",
             4, // BLOCKS
@@ -71,6 +86,17 @@ struct Primed {
     motion_changed: bool,
 }
 impl Primed {
+    /// This TNT as Bukkit plugins read it.
+    fn plugin_view(&self) -> serde_json::Value {
+        let ([x, y, z], [dx, dy, dz]) = (self.body.position, self.body.velocity);
+        serde_json::json!({
+            "uuid": self.uuid, "id": self.id, "type": "minecraft:tnt",
+            "x": x, "y": y, "z": z, "motion_x": dx, "motion_y": dy, "motion_z": dz,
+            "on_ground": self.body.on_ground, "fuse": self.fuse,
+            "width": 0.98, "height": 0.98,
+        })
+    }
+
     fn client_velocity(&self) -> [f64; 3] {
         if self.paused || self.fuse == 0 {
             [0.; 3]
@@ -97,6 +123,8 @@ struct Live {
     active: BTreeMap<i32, Primed>,
     visible: HashMap<Observer, BTreeSet<i32>>,
     load_cursor: usize,
+    /// The last explosion had no room for the items of a container.
+    crowded: bool,
 }
 
 pub struct TntService {
@@ -108,8 +136,8 @@ pub struct TntService {
     damage: Arc<BlastDamage>,
     type_id: i32,
     explosions_per_tick: usize,
-    tnt: u32,
-    protected: BTreeSet<u32>,
+    drops: Option<(Arc<ItemDrops>, Arc<zerqon_inventory::ItemCatalog>)>,
+    plugins: OnceLock<Arc<PaperLink>>,
     live: Arc<Mutex<Live>>,
     active: AtomicUsize,
     ready: AtomicUsize,
@@ -119,6 +147,90 @@ pub struct TntService {
 }
 
 impl TntService {
+    /// Primed TNT as Bukkit plugins read it.
+    pub(crate) async fn plugin_view(&self) -> crate::Result<Vec<serde_json::Value>> {
+        let live = self.live.lock().await;
+        Ok(live.active.values().map(Primed::plugin_view).collect())
+    }
+
+    /// Lets Bukkit plugins decide about explosions.
+    pub(crate) fn connect(&self, state: Arc<PaperLink>) {
+        // A second call would name the same server.
+        let _ = self.plugins.set(state);
+    }
+
+    fn plugins(&self, event: &str) -> Option<Arc<State>> {
+        let state = self.plugins.get()?.state()?;
+        state.paper_wants(event).then_some(state)
+    }
+
+    /// The bridge looks an entity up in its world.
+    fn placed(&self, entity: &serde_json::Value) -> serde_json::Value {
+        let mut entity = entity.clone();
+        if !entity.is_null() {
+            entity["dimension"] = self.world.dimension.key().into();
+        }
+        entity
+    }
+
+    /// The explosion after plugins had a look at it, or nothing if one of them
+    /// stopped it.
+    async fn prime(&self, mut blast: Blast, entity: &serde_json::Value) -> Option<Blast> {
+        let Some(state) = self
+            .plugins("explosion_prime")
+            .filter(|_| !entity.is_null())
+        else {
+            return Some(blast);
+        };
+        let verdict = state
+            .paper_asks(serde_json::json!({
+                "event": "explosion_prime", "entity": self.placed(entity),
+                "dimension": self.world.dimension.key(), "power": blast.power, "fire": blast.fire,
+            }))
+            .await;
+        if let Some(change) = verdict.explosion {
+            if let Some(power) = change["power"].as_f64().filter(|power| power.is_finite()) {
+                blast.power = power.clamp(0.0, MAX_POWER) as f32;
+            }
+            blast.fire = change["fire"].as_bool().unwrap_or(blast.fire);
+        }
+        (!verdict.cancelled).then_some(blast)
+    }
+
+    /// Lets plugins change which blocks break. False if they stop it all.
+    async fn ask(
+        &self,
+        terms: &mut Terms,
+        broken: &mut BTreeSet<Position>,
+        entity: &serde_json::Value,
+    ) -> bool {
+        let Some(state) = self.plugins("explosion") else {
+            return true;
+        };
+        let blocks: Vec<_> = broken.iter().map(|at| [at.x, at.y, at.z]).collect();
+        let [x, y, z] = terms.center;
+        let verdict = state
+            .paper_asks(serde_json::json!({
+                "event": "explosion", "dimension": self.world.dimension.key(),
+                "entity": self.placed(entity),
+                "x": x, "y": y, "z": z, "blocks": blocks,
+                "yield": terms.decay.map_or(1.0, f32::recip), "decay": terms.decay.is_some(),
+            }))
+            .await;
+        if let Some(change) = verdict.explosion {
+            if let Ok(blocks) = serde_json::from_value::<Vec<[i32; 3]>>(change["blocks"].clone()) {
+                *broken = blocks
+                    .into_iter()
+                    .map(|[x, y, z]| Position::new(x, y, z))
+                    .collect();
+            }
+            if let Some(share) = change["yield"].as_f64() {
+                terms.decay = (share < 1.0).then(|| share.max(0.0).recip() as f32);
+            }
+        }
+        !verdict.cancelled
+    }
+
     pub fn new(
         world: Arc<World>,
         players: WorldPlayers,
@@ -131,30 +243,11 @@ impl TntService {
         if !(1..=MAX_ACTIVE).contains(&explosions_per_tick) {
             return Err("TNT explosions per tick must be 1..4096".into());
         }
-        let tnt = data
-            .default_block_state("minecraft:tnt")
+        data.default_block_state("minecraft:tnt")
             .ok_or("TNT state missing from registry")?;
         let type_id = data
             .entity_type("minecraft:tnt")
             .ok_or("TNT entity missing from registry")?;
-        let protected = [
-            "bedrock",
-            "obsidian",
-            "crying_obsidian",
-            "barrier",
-            "end_portal",
-            "end_portal_frame",
-            "end_gateway",
-            "reinforced_deepslate",
-            "command_block",
-            "chain_command_block",
-            "repeating_command_block",
-            "structure_block",
-            "jigsaw",
-        ]
-        .into_iter()
-        .filter_map(|name| data.default_block_state(&format!("minecraft:{name}")))
-        .collect();
         Ok(Self {
             world,
             players,
@@ -164,8 +257,8 @@ impl TntService {
             damage,
             type_id,
             explosions_per_tick,
-            tnt,
-            protected,
+            drops: None,
+            plugins: OnceLock::new(),
             live: Arc::new(Mutex::new(Live::default())),
             active: AtomicUsize::new(0),
             ready: AtomicUsize::new(0),
@@ -173,6 +266,16 @@ impl TntService {
             destroyed: AtomicU64::new(0),
             paused: AtomicUsize::new(0),
         })
+    }
+
+    /// Broken blocks leave their items here. Without it they leave nothing.
+    pub(crate) fn dropping(
+        mut self,
+        drops: Option<Arc<ItemDrops>>,
+        items: Option<Arc<zerqon_inventory::ItemCatalog>>,
+    ) -> Self {
+        self.drops = drops.zip(items);
+        self
     }
 
     pub fn status(&self) -> String {
@@ -192,17 +295,20 @@ impl TntService {
         Ok(IgnitionReservation {
             service: Arc::clone(self),
             live: Arc::clone(&self.live).lock_owned().await,
-            prepared: None,
+            prepared: Vec::new(),
         })
     }
 
-    pub(crate) async fn remove_all(&self) -> Result<usize> {
+    /// Removes primed TNT by entity number.
+    pub(crate) async fn remove(&self, ids: &std::collections::BTreeSet<i32>) -> Result<usize> {
         let mut live = self.live.lock().await;
-        let count = live.active.len();
-        live.active.clear();
-        self.paused.store(0, Ordering::Relaxed);
-        self.counters(&live);
-        self.synchronize(&mut live, false, None)?;
+        let before = live.active.len();
+        live.active.retain(|id, _| !ids.contains(id));
+        let count = before - live.active.len();
+        if count > 0 {
+            self.counters(&live);
+            self.synchronize(&mut live, false, None)?;
+        }
         Ok(count)
     }
 
@@ -231,29 +337,36 @@ impl TntService {
     }
 
     pub async fn tick(&self, tick: u64) -> Result<()> {
-        let mut live = self.live.lock().await;
-        if live.active.is_empty() && live.visible.is_empty() {
-            return Ok(());
-        }
-        self.world.check_available()?;
-        self.advance(&mut live).await?;
-        let due: Vec<_> = live
-            .active
-            .values()
-            .filter(|entity| entity.fuse == 0 && !entity.paused)
-            .take(self.explosions_per_tick)
-            .cloned()
-            .collect();
+        let due: Vec<_> = {
+            let mut live = self.live.lock().await;
+            if live.active.is_empty() && live.visible.is_empty() {
+                return Ok(());
+            }
+            self.world.check_available()?;
+            self.advance(&mut live).await?;
+            live.active
+                .values()
+                .filter(|entity| entity.fuse == 0 && !entity.paused)
+                .take(self.explosions_per_tick)
+                .cloned()
+                .collect()
+        };
         let mut effects = Vec::with_capacity(due.len());
         for entity in due {
-            if let Some(changed) = self.detonate(&mut live, &entity).await? {
-                let packet = Bytes::from(tnt_packets::explosion(
-                    entity.body.explosion_center(),
-                    changed,
-                ));
+            let center = entity.body.explosion_center();
+            let view = entity.plugin_view();
+            let Some(blast) = self.prime(Blast::TNT, &view).await else {
+                self.live.lock().await.active.remove(&entity.id);
+                continue;
+            };
+            if let Some(Burst::Seen(reached)) =
+                self.burst(center, blast, Some(entity.id), &view).await?
+            {
+                let packet = Bytes::from(tnt_packets::explosion(center, blast.power, reached));
                 effects.push((entity, packet));
             }
         }
+        let mut live = self.live.lock().await;
         self.counters(&live);
         let batches = self
             .players
@@ -401,71 +514,210 @@ impl TntService {
         Ok(())
     }
 
-    async fn detonate(&self, live: &mut Live, entity: &Primed) -> Result<Option<usize>> {
-        let center = entity.body.explosion_center();
-        let block = center.map(|coordinate| coordinate.floor() as i32);
-        let positions = blast_positions(block);
-        let states = self.world.read_blocks(positions.clone()).await?;
-        let snapshot: BTreeMap<_, _> = positions.into_iter().zip(states).collect();
-        let mut edits = Vec::new();
-        let mut chain = Vec::new();
-        let free = MAX_ACTIVE
-            .saturating_sub(live.active.len())
-            .saturating_add(1);
-        for (&position, &state) in &snapshot {
-            edits.push((position, state, state));
-            if self.data.is_air(state)
-                || self
-                    .blocks
-                    .state(zerqon_blocks::StateId(state))
-                    .is_ok_and(|block| block.has_block_entity())
-                || self.shields(state)
-                || !ray_clear(block, position, &snapshot, |state| self.shields(state))
-            {
-                continue;
-            }
-            if state == self.tnt {
-                if chain.len() == free {
-                    continue;
-                }
-                let mut primed = self.primed(position, FUSE)?;
-                // Use different random bits from the launch angle, not a
-                // pattern fixed to the coordinates of the TNT blocks.
-                primed.fuse =
-                    FUSE / 8 + ((primed.uuid.as_u128() >> 96) % u128::from(FUSE / 4)) as u16;
-                chain.push(primed);
-            }
-            if let Some(edit) = edits.last_mut() {
-                edit.2 = self.data.flat.air;
+    /// An explosion without a TNT block, such as that of a creeper. The entity
+    /// that caused it, or null, is told to plugins.
+    pub(crate) async fn explode(
+        &self,
+        center: [f64; 3],
+        blast: Blast,
+        entity: &serde_json::Value,
+    ) -> Result<()> {
+        if !blast.power.is_finite() || blast.power < 0.0 {
+            return Err("invalid explosion power".into());
+        }
+        // Plugins do not have to agree to what one of them did itself.
+        let asked = match blast.source {
+            Source::Plugin => Some(blast),
+            _ => self.prime(blast, entity).await,
+        };
+        let Some(blast) = asked else {
+            return Ok(());
+        };
+        let mut changed = None;
+        // The world may change between reading it and breaking it.
+        for _ in 0..3 {
+            changed = self.burst(center, blast, None, entity).await?;
+            if changed.is_some() {
+                break;
             }
         }
+        let Burst::Seen(changed) =
+            changed.ok_or("The world around the explosion keeps changing")?
+        else {
+            return Ok(());
+        };
+        let packet = Bytes::from(tnt_packets::explosion(center, blast.power, changed));
+        let batches = self
+            .players
+            .snapshots()?
+            .into_iter()
+            .filter(|player| {
+                [0, 2]
+                    .into_iter()
+                    .all(|axis| (player.position.xyz[axis] - center[axis]).abs() <= RANGE)
+            })
+            .map(|player| (player.uuid, player.id, vec![packet.clone()]))
+            .collect();
+        self.players.dispatch_batches(batches)?;
+        let mut live = self.live.lock().await;
+        self.counters(&live);
+        self.synchronize(&mut live, false, None)
+    }
+
+    /// Which blocks break, and what they leave.
+    async fn plan(
+        &self,
+        center: [f64; 3],
+        blast: Blast,
+        crowded: bool,
+        entity: &serde_json::Value,
+    ) -> Result<Ruins> {
+        let rules = self.players.rules();
+        let (breaks, decay) = match blast.source {
+            Source::Tnt => (true, rules.enabled(Rule::TntDecay)),
+            Source::Mob => (
+                rules.enabled(Rule::MobGriefing),
+                rules.enabled(Rule::MobDecay),
+            ),
+            Source::Block => (true, rules.enabled(Rule::BlockDecay)),
+            Source::Plugin => (true, false),
+        };
+        if !blast.breaks || !breaks || blast.power <= 0.0 {
+            return Ok(Ruins::default());
+        }
+        let terms = Terms {
+            center,
+            power: blast.power,
+            fire: blast.fire,
+            decay: decay.then_some(blast.power),
+            drops: rules.enabled(Rule::BlockDrops),
+            spare_containers: crowded,
+        };
+        let area = Area::load(
+            &self.world,
+            Arc::clone(&self.blocks),
+            Arc::clone(&self.data),
+            self.drops.as_ref().map(|(_, items)| Arc::clone(items)),
+            center,
+            blast.power,
+        )
+        .await?;
+        let (area, mut hit, mut terms) = self
+            .world
+            .execute(move || {
+                let hit = area.hit(&terms, &mut crate::loot::Dice::random());
+                Ok((area, hit, terms))
+            })
+            .await?;
+        if !self.ask(&mut terms, &mut hit.broken, entity).await {
+            return Ok(Ruins {
+                silent: true,
+                ..Ruins::default()
+            });
+        }
+        let mut ruins = self
+            .world
+            .execute(move || area.ruin(hit, &terms, &mut crate::loot::Dice::random()))
+            .await?;
+        // One transaction holds a limited number of chunks. Only the largest
+        // craters at a corner come near it, and lose their outermost blocks.
+        let mut chunks: Vec<_> = ruins
+            .edits
+            .iter()
+            .map(|(at, ..)| (at[0].div_euclid(16), at[2].div_euclid(16)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if chunks.len() > crate::runtime::bulk::MAX_EDIT_CHUNKS {
+            chunks.sort_by_key(|(x, z)| {
+                let far = |chunk: i32, axis: usize| {
+                    (f64::from(chunk * 16 + 8) - center[axis]).powi(2) as i64
+                };
+                far(*x, 0) + far(*z, 2)
+            });
+            let near = &chunks[..crate::runtime::bulk::MAX_EDIT_CHUNKS];
+            let kept = |at: &[i32; 3]| near.contains(&(at[0].div_euclid(16), at[2].div_euclid(16)));
+            ruins.edits.retain(|(at, ..)| kept(at));
+            ruins.lit.retain(kept);
+            ruins.items.retain(|(at, _)| kept(at));
+        }
+        Ok(ruins)
+    }
+
+    /// Returns nothing if the world changed meanwhile and the explosion has to
+    /// be tried again.
+    async fn burst(
+        &self,
+        center: [f64; 3],
+        blast: Blast,
+        source: Option<i32>,
+        entity: &serde_json::Value,
+    ) -> Result<Option<Burst>> {
+        let crowded = self.live.lock().await.crowded;
+        let ruins = self.plan(center, blast, crowded, entity).await?;
+        // Item drops come before primed TNT, in the order that players use.
+        let lease = match &self.drops {
+            Some((drops, _)) => Some(drops.reserve().await?),
+            None => None,
+        };
+        let mut live = self.live.lock().await;
+        if source.is_some_and(|id| !live.active.contains_key(&id)) {
+            return Ok(None);
+        }
+        let free = MAX_ACTIVE
+            .saturating_sub(live.active.len())
+            .saturating_add(usize::from(source.is_some()));
+        let mut edits = ruins.edits;
+        let mut chain = Vec::new();
+        for position in ruins.lit {
+            if !self.players.rules().enabled(Rule::TntExplodes) {
+                continue;
+            }
+            if chain.len() == free {
+                edits.retain(|edit| edit.0 != position);
+                continue;
+            }
+            let mut primed = self.primed(position, FUSE)?;
+            // Use different random bits from the launch angle, not a
+            // pattern fixed to the coordinates of the TNT blocks.
+            primed.fuse = FUSE / 8 + ((primed.uuid.as_u128() >> 96) % u128::from(FUSE / 4)) as u16;
+            chain.push(primed);
+        }
+        let reach = f64::from(blast.power) * 2.0;
         // Exposure must see the terrain before destruction. TNT blocks
         // primed by this blast only participate in subsequent explosions.
         let targets: Vec<_> = live
             .active
             .values()
             .filter(|other| {
-                other.fuse > 0 && crate::blast_damage::within_blast(center, other.position())
+                other.fuse > 0 && crate::blast_damage::within_blast(center, other.position(), reach)
             })
             .map(|other| other.id)
             .collect();
-        let damage = if targets.is_empty() {
-            self.damage.prepare(center).await?
-        } else {
-            self.damage.prepare_with_tnt(center, true).await?
-        };
+        let damage = self
+            .damage
+            .prepare_reaching(center, reach, !targets.is_empty())
+            .await?;
         let changed = if edits.is_empty() {
             0
         } else {
-            match self.world.edit_blocks_if(edits).await {
+            let drops = lease
+                .map(|lease| self.fallen(lease, ruins.items))
+                .transpose()?;
+            match self.world.edit_blocks_with_drops_if(edits, drops).await {
                 Ok(changed) => changed,
-                Err(error) if error.downcast_ref::<BulkEditConflict>().is_some() => {
+                Err(error) if error.is::<BulkEditConflict>() => return Ok(None),
+                Err(error) if error.is::<ItemsFull>() && !crowded => {
+                    live.crowded = true;
                     return Ok(None);
                 }
                 Err(error) => return Err(error),
             }
         };
-        live.active.remove(&entity.id);
+        live.crowded = false;
+        if let Some(id) = source {
+            live.active.remove(&id);
+        }
         for id in targets {
             if let Some(other) = live.active.get_mut(&id)
                 && let Some(impulse) = damage.tnt_impulse(other.position())
@@ -478,14 +730,36 @@ impl TntService {
         for primed in chain {
             live.active.insert(primed.id, primed);
         }
+        drop(live);
         self.detonated.fetch_add(1, Ordering::Relaxed);
         self.destroyed.fetch_add(changed as u64, Ordering::Relaxed);
         self.damage.apply(damage).await?;
-        Ok(Some(changed))
+        Ok(Some(match ruins.silent {
+            true => Burst::Silent,
+            false => Burst::Seen(ruins.reached),
+        }))
     }
 
-    fn shields(&self, state: u32) -> bool {
-        self.data.has_fluid(state) || self.protected.contains(&state)
+    /// Puts the items of broken blocks into the world, as many as fit.
+    fn fallen(
+        &self,
+        mut lease: DropLease,
+        items: Vec<([i32; 3], zerqon_inventory::ItemStack)>,
+    ) -> Result<BulkDrops> {
+        let mut writes = Vec::new();
+        for (at, stack) in items {
+            let key = zerqon_world::DropKey::new(Uuid::new_v4());
+            match lease.stage(key, crate::item_drops::mined_record(key, stack, at)) {
+                Ok(write) => writes.push(write),
+                Err(error) if error.is::<ItemsFull>() => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(BulkDrops {
+            lease,
+            writes,
+            spill: self.drops.as_ref().map(|(_, items)| Arc::clone(items)),
+        })
     }
 
     fn counters(&self, live: &Live) {
@@ -582,66 +856,44 @@ fn nearby(player: &PlayerSnapshot, entity: &Primed) -> bool {
         && (player.position.xyz[2] - entity.body.position[2]).abs() <= RANGE
 }
 
-fn blast_positions(center: [i32; 3]) -> Vec<[i32; 3]> {
-    let mut positions = Vec::with_capacity(257);
-    for dx in -4i32..=4 {
-        for dy in -4i32..=4 {
-            for dz in -4i32..=4 {
-                if dx * dx + dy * dy + dz * dz > 16 {
-                    continue;
-                }
-                let position = [center[0] + dx, center[1] + dy, center[2] + dz];
-                if position[0].unsigned_abs() <= 30_000_000
-                    && position[2].unsigned_abs() <= 30_000_000
-                    && (-64..320).contains(&position[1])
-                {
-                    positions.push(position);
-                }
-            }
-        }
-    }
-    positions
+/// How an explosion ended.
+enum Burst {
+    /// The number of blocks in reach, which players are told.
+    Seen(usize),
+    /// A plugin stopped it.
+    Silent,
 }
 
-fn ray_clear(
-    center: [i32; 3],
-    target: [i32; 3],
-    blocks: &BTreeMap<[i32; 3], u32>,
-    blocked: impl Fn(u32) -> bool,
-) -> bool {
-    let delta = std::array::from_fn::<_, 3, _>(|axis| target[axis] - center[axis]);
-    let steps = delta.iter().map(|value| value.abs()).max().unwrap_or(0) * 4;
-    (0..=steps).all(|step| {
-        let position = std::array::from_fn(|axis| {
-            (f64::from(center[axis])
-                + 0.5
-                + f64::from(delta[axis]) * f64::from(step) / f64::from(steps.max(1)))
-            .floor() as i32
-        });
-        blocks.get(&position).is_none_or(|state| !blocked(*state))
-    })
+/// Who set off an explosion. Game rules depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Tnt,
+    Mob,
+    /// Beds and respawn anchors.
+    Block,
+    Plugin,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// How strong an explosion is and what it does to blocks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Blast {
+    pub power: f32,
+    pub breaks: bool,
+    pub fire: bool,
+    pub source: Source,
+}
 
-    #[test]
-    fn blast_is_bounded_and_water_or_protected_blocks_shield_the_ray() {
-        let center = [0, 64, 0];
-        let positions = blast_positions(center);
-        assert_eq!(positions.len(), 257);
-        assert!(positions.contains(&[-4, 64, 0]));
-        assert!(!positions.contains(&[4, 65, 0]));
-        assert!(
-            blast_positions([30_000_000, -64, -30_000_000])
-                .iter()
-                .all(|position| position[0] <= 30_000_000
-                    && position[2] >= -30_000_000
-                    && position[1] >= -64)
-        );
-        let blocks = BTreeMap::from([([1, 64, 0], 7), ([2, 64, 0], 1)]);
-        assert!(!ray_clear(center, [2, 64, 0], &blocks, |state| state == 7));
-        assert!(ray_clear(center, [-2, 64, 0], &blocks, |state| state == 7));
-    }
+impl Blast {
+    const TNT: Self = Self {
+        power: 4.0,
+        breaks: true,
+        fire: false,
+        source: Source::Tnt,
+    };
+    pub(crate) const CREEPER: Self = Self {
+        power: 3.0,
+        breaks: true,
+        fire: false,
+        source: Source::Mob,
+    };
 }

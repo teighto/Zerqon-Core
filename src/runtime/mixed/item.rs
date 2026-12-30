@@ -1,5 +1,13 @@
 use super::*;
+use crate::deeds::Deed;
 use crate::menus::{self, MenuKind, OpenMenu};
+use crate::runtime::rules::Rule;
+use crate::{
+    decor::Decor,
+    runtime::{beacons, noise::Noise},
+};
+use zerqon_inventory::Rustle;
+use zerqon_inventory::{ItemCatalog, ItemStack};
 
 impl ItemEdit {
     pub(super) fn run(
@@ -154,11 +162,29 @@ impl ItemEdit {
                         return Ok(player.prepare_after(next)?.publish(revision).enqueue()?);
                     }
                 }
+            } else if let MenuKind::Workstation {
+                kind: zerqon_inventory::Workstation::Beacon,
+                position,
+                ..
+            } = menu.kind
+            {
+                let menu = next.menu.as_mut().expect("active menu");
+                if let MenuKind::Workstation { power, .. } = &mut menu.kind {
+                    *power = world.beacons.levels(position);
+                }
+                menu.powers = beacon_powers(position, &chunks);
             } else if matches!(&menu.kind, MenuKind::Storage { .. }) {
                 let menu = next.menu.as_mut().expect("active menu");
-                let contents =
-                    menus::load_storage(menu, &chunks, world.store.uuid()?, inventory.catalog())?;
-                next.menu.as_mut().expect("active menu").contents = contents;
+                let contents = menus::load_storage(
+                    menu,
+                    &chunks,
+                    world.store.uuid()?,
+                    world.existing_only(),
+                    inventory.catalog(),
+                )?;
+                let menu = next.menu.as_mut().expect("active menu");
+                menu.contents = contents;
+                menu.powered = powered(menu, &chunks, self.rules.as_deref());
             }
         }
         let mut remainder = None;
@@ -166,6 +192,12 @@ impl ItemEdit {
         let mut writes = Vec::new();
         let mut eaten = None;
         let mut used_bed = None;
+        let mut chosen = None;
+        let mut deeds = Vec::new();
+        let known = world.players.known_recipes(self.key.uuid);
+        let limited = world.players.rules.enabled(Rule::LimitedCrafting);
+        next.inventory
+            .limit_crafting(known.clone().filter(|_| limited));
         match &self.action {
             ItemAction::Bed { position } => {
                 let rules = self.rules.as_ref().ok_or("Block rules unavailable")?;
@@ -186,9 +218,13 @@ impl ItemEdit {
                 if world.day()?.occupied(bed) {
                     return Err("This bed is occupied".into());
                 }
-                let set_spawn = bed.sets_spawn() && (next.forced_spawn || next.respawn_bed != Some(bed.head));
+                let set_spawn = bed.sets_spawn()
+                    && (next.forced_spawn
+                        || next.respawn_dimension != world.dimension
+                        || next.respawn_bed != Some(bed.head));
                 if set_spawn {
-                    next.forced_spawn=false;
+                    next.forced_spawn = false;
+                    next.respawn_dimension = world.dimension;
                     next.respawn_bed = Some(bed.head);
                 }
                 used_bed = Some((bed, set_spawn, policy.creative));
@@ -242,7 +278,21 @@ impl ItemEdit {
                     }
                 }
                 eaten = Some(location.clone());
+                deeds.push(Deed::Consumed(expected.clone()));
                 next.location = Some(location);
+            }
+            ItemAction::Death => {
+                let catalog = inventory.catalog();
+                new_stacks.extend(menus::close_owned(&mut next, catalog, true)?);
+                // Slots 0..5 are the crafting grid, which was just emptied.
+                for index in 5..next.inventory.slots().len() {
+                    if let Some(stack) = next.inventory.slots()[index].clone() {
+                        next.inventory.set_slot(catalog, index as i16, None)?;
+                        new_stacks.push(stack);
+                    }
+                }
+                new_stacks.retain(|stack| !catalog.vanishes_on_death(stack));
+                next.experience = 0;
             }
             ItemAction::SetGameMode(mode) => {
                 new_stacks.extend(menus::close_owned(&mut next, inventory.catalog(), true)?);
@@ -250,6 +300,34 @@ impl ItemEdit {
                     next.previous_game_mode = Some(next.game_mode);
                     next.game_mode = *mode;
                 }
+            }
+            ItemAction::OpenStation { block } => {
+                let position = menus::NOWHERE;
+                let kind = match block.as_str() {
+                    "minecraft:crafting_table" => MenuKind::Crafting { position },
+                    "minecraft:stonecutter" => MenuKind::Stonecutter {
+                        position,
+                        selected: None,
+                    },
+                    block if menus::anvil_block(block) => MenuKind::Anvil {
+                        position,
+                        block: block.into(),
+                    },
+                    block => MenuKind::Workstation {
+                        position,
+                        kind: zerqon_inventory::Workstation::from_block(block)
+                            .ok_or("The server does not have this station yet")?,
+                        selected: None,
+                        power: 0,
+                    },
+                };
+                if next.enchantment_seed == 0 {
+                    next.enchantment_seed = (Uuid::new_v4().as_u128() as u32).max(1) as i32;
+                }
+                new_stacks.extend(menus::close_owned(&mut next, inventory.catalog(), true)?);
+                let id = next.menu_serial % 100 + 1;
+                next.menu_serial = id;
+                next.menu = Some(OpenMenu::new(i32::from(id), kind, Vec::new(), &world.data)?);
             }
             ItemAction::OpenMenu { position } => {
                 if !menus::in_range(*position, self.position.xyz) {
@@ -278,6 +356,8 @@ impl ItemEdit {
                             next.enchantment_seed = (Uuid::new_v4().as_u128() as u32).max(1) as i32;
                         }
                         shelves(*position)
+                    } else if kind == zerqon_inventory::Workstation::Beacon {
+                        world.beacons.levels(*position)
                     } else {
                         0
                     };
@@ -297,23 +377,57 @@ impl ItemEdit {
                         position: *position,
                         block: block.key().into(),
                     }
+                } else if block.key() == menus::ENDER_CHEST {
+                    if lid_blocked(*position, &chunks, rules) {
+                        return Ok(());
+                    }
+                    MenuKind::EnderChest {
+                        position: *position,
+                    }
                 } else if menus::container_block(block.key()) {
                     let positions = storage_positions(*position, block, &chunks, rules)?;
+                    if block.key().ends_with("chest")
+                        && positions
+                            .iter()
+                            .any(|part| lid_blocked(*part, &chunks, rules))
+                    {
+                        return Ok(());
+                    }
+                    let kind = menus::storage_kind(block.key()).ok_or("Not a container")?;
+                    if kind == menus::SHULKER_BOX
+                        && inventory.storage_viewers(*position)? == 0
+                        && box_blocked(*position, block, &chunks, rules)
+                    {
+                        return Ok(());
+                    }
                     MenuKind::Storage {
                         positions,
-                        block: block.key().into(),
+                        block: kind.into(),
                     }
                 } else {
                     return Err("This block no longer opens a menu".into());
                 };
+                if let Some(name) = opening(block.key()) {
+                    let name = format!("minecraft:{name}");
+                    deeds.push(Deed::Count("minecraft:custom", name, 1));
+                }
                 let id = next.menu_serial % 100 + 1;
                 let mut menu = OpenMenu::new(i32::from(id), kind, Vec::new(), &world.data)?;
-                menu.contents = menus::load_storage(
-                    &mut menu,
-                    &chunks,
-                    world.store.uuid()?,
-                    inventory.catalog(),
-                )?;
+                menu.contents = if matches!(menu.kind, MenuKind::EnderChest { .. }) {
+                    next.ender.clone()
+                } else {
+                    menus::load_storage(
+                        &mut menu,
+                        &chunks,
+                        world.store.uuid()?,
+                        world.existing_only(),
+                        inventory.catalog(),
+                    )?
+                };
+                menu.powered = powered(&menu, &chunks, Some(rules));
+                if block.key() == crate::decor::BEACON {
+                    menu.powers = beacon_powers(*position, &chunks);
+                }
                 new_stacks.extend(menus::close_owned(&mut next, inventory.catalog(), true)?);
                 next.menu_serial = id;
                 next.menu = Some(menu);
@@ -329,6 +443,7 @@ impl ItemEdit {
                         == original_menu.as_ref().map(|menu| &menu.contents)
                         && next.menu.as_ref().map(|menu| &menu.kind)
                             == original_menu.as_ref().map(|menu| &menu.kind)
+                        && next.menu.as_ref().map(marks) == original_menu.as_ref().map(marks)
                         && next.menu.as_ref().and_then(|menu| menu.cooking.as_ref())
                             == original_menu
                                 .as_ref()
@@ -346,6 +461,40 @@ impl ItemEdit {
                         .drop_selected(inventory.catalog(), *all, policy)?
                 {
                     new_stacks.extend(effects.drops);
+                }
+            }
+            ItemAction::EmptyBundle { hand } => {
+                let Some(effects) =
+                    next.inventory
+                        .empty_bundle(inventory.catalog(), *hand, policy)?
+                else {
+                    return Ok(());
+                };
+                new_stacks.extend(effects.drops);
+            }
+            ItemAction::Packet { id: 53, body, .. } => {
+                let powers = decode_powers(body)?;
+                let Some(MenuKind::Workstation {
+                    kind: zerqon_inventory::Workstation::Beacon,
+                    position,
+                    power,
+                    ..
+                }) = next.menu.as_ref().map(|menu| &menu.kind)
+                else {
+                    return Ok(());
+                };
+                if !beacons::allowed(powers, *power) {
+                    return Err("This beacon cannot give these effects".into());
+                }
+                let Some(payment) = next.table[0].take() else {
+                    return Ok(());
+                };
+                if payment.count() > 1 {
+                    next.table[0] = Some(payment.with_count(payment.count() - 1)?);
+                }
+                chosen = Some((*position, powers));
+                if let Some(menu) = &mut next.menu {
+                    menu.powers = powers;
                 }
             }
             ItemAction::Packet {
@@ -377,7 +526,13 @@ impl ItemEdit {
                             inventory.catalog(),
                         )?);
                     }
-                    let before = if *id == 18
+                    let potions: Vec<_> = match &next.menu {
+                        Some(menu) if menu.layout() == zerqon_inventory::MenuLayout::Brewing => {
+                            menu.contents[..3].to_vec()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let before = if matches!(*id, 18 | 39)
                         && let Some(menu) = &mut next.menu
                         && menu.cooking_kind().is_some()
                     {
@@ -388,21 +543,48 @@ impl ItemEdit {
                             inventory.crafting(),
                             inventory.catalog(),
                         )?);
-                        Some((
-                            menu.contents[0].clone(),
-                            menu.contents[2]
-                                .as_ref()
-                                .map_or(0, zerqon_inventory::ItemStack::count),
-                        ))
+                        Some((menu.contents[0].clone(), menu.contents[2].clone()))
                     } else {
                         None
                     };
-                    new_stacks.extend(inventory.apply_packet(
-                        &mut next,
-                        *id,
-                        body,
-                        *can_interact,
-                    )?);
+                    let thrown = if *id == 39 {
+                        inventory.place_recipe(&mut next, body, *can_interact, known.as_deref())?
+                    } else {
+                        inventory.apply_packet(&mut next, *id, body, *can_interact)?
+                    };
+                    if matches!(*id, 18 | 57) {
+                        for stack in &thrown {
+                            deeds.extend(dropped(inventory.catalog(), stack)?);
+                        }
+                    }
+                    new_stacks.extend(thrown);
+                    if let Some(menu) = &next.menu {
+                        let left = potions.iter().zip(&menu.contents);
+                        for potion in left.filter_map(|(before, after)| {
+                            before.as_ref().filter(|_| after.is_none())
+                        }) {
+                            let parts = potion.patch().added().values();
+                            if parts.into_iter().any(|part| {
+                                matches!(part, zerqon_inventory::ComponentValue::PotionContents(_))
+                            }) {
+                                deeds.push(Deed::Brewed(potion.clone()));
+                            }
+                        }
+                        if *id == 17
+                            && matches!(
+                                menu.kind,
+                                MenuKind::Workstation {
+                                    kind: zerqon_inventory::Workstation::Enchanting,
+                                    ..
+                                }
+                            )
+                            && let Some(item) = &next.table[0]
+                        {
+                            let levels = body.last().map_or(1, |index| u32::from(*index) + 1);
+                            let item = item.clone();
+                            deeds.push(Deed::Enchanted { item, levels });
+                        }
+                    }
                     if *id == 17
                         && !matches!(
                             next.menu.as_ref().map(|menu| &menu.kind),
@@ -431,11 +613,15 @@ impl ItemEdit {
                         if !same {
                             progress.reset_input();
                         }
-                        if menu.contents[2]
+                        let left = menu.contents[2]
                             .as_ref()
-                            .map_or(0, zerqon_inventory::ItemStack::count)
-                            < output
-                        {
+                            .map_or(0, zerqon_inventory::ItemStack::count);
+                        if let Some(output) = output.filter(|output| left < output.count()) {
+                            deeds.push(Deed::Smelted {
+                                recipes: progress.unclaimed().cloned().collect(),
+                                count: u32::from(output.count() - left),
+                                output,
+                            });
                             let xp = progress.claim_experience(
                                 &inventory.crafting().cooking,
                                 self.new_key.uuid.as_u128() as u64,
@@ -469,6 +655,8 @@ impl ItemEdit {
                     return Ok(());
                 }
                 amount = i32::from(result.inserted) + i32::from(result.discarded);
+                let name = inventory.catalog().item(record.stack.item())?.key.clone();
+                deeds.push(Deed::Count("minecraft:picked_up", name, amount));
                 remainder = result.remainder.map(|stack| {
                     record.stack = stack;
                     record
@@ -482,6 +670,14 @@ impl ItemEdit {
                 });
             }
         }
+        next.keep_ender_chest();
+        let rustle = next.inventory.take_rustle();
+        deeds.extend(next.inventory.take_made().into_iter().map(Deed::Made));
+        if matches!(self.action, ItemAction::Throw { .. }) {
+            for stack in &new_stacks {
+                deeds.extend(dropped(inventory.catalog(), stack)?);
+            }
+        }
         let mut changed = BTreeMap::new();
         let mut block_updates = Vec::new();
         let mut lighting = crate::runtime::relight::Changes::default();
@@ -491,17 +687,23 @@ impl ItemEdit {
             for (part, position) in positions.iter().enumerate() {
                 let key = menus::chunk_key(*position);
                 let width = menus::container_slots(block);
+                let source = chunks.get(&key).ok_or("Container chunk disappeared")?;
+                let x = position[0].rem_euclid(16) as u8;
+                let z = position[2].rem_euclid(16) as u8;
+                let mut kept = source
+                    .block_entity(x, position[1], z)
+                    .map(menus::Kept::of)
+                    .unwrap_or_default();
+                kept.closed = menu.closed;
                 let payload = menus::encode_container_state(
                     world.store.uuid()?,
                     *position,
                     block,
                     &menu.contents[part * width..part * width + width],
                     menu.cooking.as_ref(),
+                    kept,
                     inventory.catalog(),
                 )?;
-                let source = chunks.get(&key).ok_or("Container chunk disappeared")?;
-                let x = position[0].rem_euclid(16) as u8;
-                let z = position[2].rem_euclid(16) as u8;
                 if source.block_entity(x, position[1], z) != Some(payload.as_slice()) {
                     let chunk = changed.entry(key).or_insert_with(|| (**source).clone());
                     chunk.set_block_entity(x, position[1], z, Some(payload))?;
@@ -520,6 +722,17 @@ impl ItemEdit {
                     }
                 }
             }
+        }
+        if let Some((position @ [x, y, z], powers)) = chosen {
+            let key = menus::chunk_key(position);
+            let source = chunks.get(&key).ok_or("Beacon chunk disappeared")?;
+            let [primary, secondary] = powers.map(|power| {
+                power.map(|id| zerqon_inventory::EFFECT_NAMES[usize::from(id)].to_owned())
+            });
+            let record = Decor::Beacon { primary, secondary }.encode()?;
+            let chunk = changed.entry(key).or_insert_with(|| (**source).clone());
+            let (x, z) = (x.rem_euclid(16) as u8, z.rem_euclid(16) as u8);
+            chunk.set_block_entity(x, y, z, Some(record))?;
         }
         if new_stacks.len() + writes.len() + changed.len() + 1 > zerqon_world::MAX_DOMAIN_WRITES {
             return Err("Too many dropped stacks in one action".into());
@@ -548,10 +761,12 @@ impl ItemEdit {
                 return Err("New item identity already exists".into());
             }
             for (key, stack) in drop_keys.into_iter().zip(new_stacks) {
-                writes.push(drops.stage(
-                    key,
-                    crate::item_drops::thrown_record(key, stack, self.position, self.key.uuid),
-                )?);
+                let record = if matches!(self.action, ItemAction::Death) {
+                    crate::item_drops::death_record(key, stack, self.position)
+                } else {
+                    crate::item_drops::thrown_record(key, stack, self.position, self.key.uuid)
+                };
+                writes.push(drops.stage(key, record)?);
             }
         }
         let menu = next.menu.clone();
@@ -597,6 +812,32 @@ impl ItemEdit {
                 .apply_meal(self.key.uuid, self.key.session_id, meal)?;
         }
         publication.enqueue()?;
+        for deed in deeds {
+            world.players.deeds.tell(self.key.uuid, deed);
+        }
+        let bundle = match (&self.action, rustle) {
+            (ItemAction::EmptyBundle { .. }, _) => {
+                Some(("minecraft:item.bundle.drop_contents", true))
+            }
+            (_, Some(Rustle::Insert)) => Some(("minecraft:item.bundle.insert", false)),
+            (_, Some(Rustle::InsertFail)) => Some(("minecraft:item.bundle.insert_fail", false)),
+            (_, Some(Rustle::RemoveOne)) => Some(("minecraft:item.bundle.remove_one", false)),
+            _ => None,
+        };
+        if let Some((name, everyone)) = bundle {
+            let level = if rustle == Some(Rustle::InsertFail) {
+                [1.0, 1.0]
+            } else {
+                let step = Uuid::new_v4().as_u128() as u8;
+                [0.8, 0.8 + 0.4 * f32::from(step) / 256.0]
+            };
+            let owner = (self.key.uuid, self.key.session_id);
+            world.players.item_sound(owner, name, level, everyone)?;
+        }
+        if let Some((position, _)) = chosen {
+            let name = "minecraft:block.beacon.power_select";
+            world.make_noise(&[Noise::sound(name, 4, position, [1.0, 1.0], None)])?;
+        }
         if let Some((bed, set_spawn, creative)) = used_bed {
             if set_spawn {
                 world.players.dispatch_batches(vec![(
@@ -634,6 +875,9 @@ impl ItemEdit {
                 if let Some(block_type) = world.data.block_type(block) {
                     let count = inventory.storage_viewers(position)?
                         + usize::from(after.iter().any(|(p, _)| *p == position));
+                    if block == "minecraft:trapped_chest" {
+                        world.redstone.crowd(position, count)?;
+                    }
                     let column = (position[0].div_euclid(16), position[2].div_euclid(16));
                     world.players.send_chunk_updates(&[(
                         column,
@@ -644,6 +888,13 @@ impl ItemEdit {
         }
         if let Some(menu) = &menu {
             inventory.refresh_storage(menu)?;
+        }
+        if let Some(rules) = &self.rules {
+            let menus = [original_menu.as_ref(), menu.as_ref()];
+            if let Err(error) = move_lids(world, inventory, rules, menus) {
+                // The items are safe, only the look of the block is not.
+                tracing::warn!(%error, "A container could not show that it moved");
+            }
         }
         if let Some(key) = existing_key {
             drops.publish_pickup(
@@ -661,14 +912,247 @@ impl ItemEdit {
     }
 }
 
+/// The statistic of a block that opens a menu.
+fn opening(block: &str) -> Option<&'static str> {
+    let name = block.trim_start_matches("minecraft:");
+    Some(match name {
+        "chest" => "open_chest",
+        "trapped_chest" => "trigger_trapped_chest",
+        "ender_chest" => "open_enderchest",
+        "barrel" => "open_barrel",
+        "furnace" => "interact_with_furnace",
+        "blast_furnace" => "interact_with_blast_furnace",
+        "smoker" => "interact_with_smoker",
+        "brewing_stand" => "interact_with_brewingstand",
+        "beacon" => "interact_with_beacon",
+        "hopper" => "inspect_hopper",
+        "dropper" => "inspect_dropper",
+        "dispenser" => "inspect_dispenser",
+        "crafting_table" => "interact_with_crafting_table",
+        "stonecutter" => "interact_with_stonecutter",
+        "loom" => "interact_with_loom",
+        "grindstone" => "interact_with_grindstone",
+        "smithing_table" => "interact_with_smithing_table",
+        "cartography_table" => "interact_with_cartography_table",
+        _ if menus::anvil_block(block) => "interact_with_anvil",
+        _ if name.ends_with("shulker_box") => "open_shulker_box",
+        _ if name.ends_with("copper_chest") => "open_chest",
+        _ => return None,
+    })
+}
+
+/// A stack that a player threw away on purpose.
+fn dropped(catalog: &ItemCatalog, stack: &ItemStack) -> Result<[Deed; 2]> {
+    let name = catalog.item(stack.item())?.key.clone();
+    Ok([
+        Deed::Count("minecraft:dropped", name, i32::from(stack.count())),
+        Deed::Count("minecraft:custom", "minecraft:drop".into(), 1),
+    ])
+}
+
+/// What a menu shows besides items and progress.
+fn marks(menu: &OpenMenu) -> (u16, bool, [Option<u8>; 2]) {
+    (menu.closed, menu.powered, menu.powers)
+}
+
+fn beacon_powers(
+    [x, y, z]: [i32; 3],
+    chunks: &BTreeMap<ChunkKey, Arc<zerqon_world::Chunk>>,
+) -> [Option<u8>; 2] {
+    let record = chunks
+        .get(&menus::chunk_key([x, y, z]))
+        .and_then(|chunk| chunk.block_entity(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8));
+    match record.and_then(Decor::read) {
+        Some(Decor::Beacon { primary, secondary }) => {
+            [primary, secondary].map(|name| name.and_then(|name| beacons::effect_id(&name)))
+        }
+        _ => [None; 2],
+    }
+}
+
+fn decode_powers(mut body: &[u8]) -> Result<[Option<u8>; 2]> {
+    let mut powers = [None; 2];
+    for power in &mut powers {
+        let (&present, rest) = body.split_first().ok_or("invalid beacon packet")?;
+        body = rest;
+        if present != 0 {
+            let id = zerqon_protocol::codec::get_varint(&mut body)?;
+            *power = Some(u8::try_from(id)?);
+        }
+    }
+    if !body.is_empty() {
+        return Err("invalid beacon packet".into());
+    }
+    Ok(powers)
+}
+
+/// Whether the crafter behind this menu gets a signal.
+fn powered(
+    menu: &OpenMenu,
+    chunks: &BTreeMap<ChunkKey, Arc<zerqon_world::Chunk>>,
+    rules: Option<&zerqon_blocks::Catalog>,
+) -> bool {
+    let (MenuKind::Storage { positions, block }, Some(rules)) = (&menu.kind, rules) else {
+        return false;
+    };
+    if block != menus::CRAFTER {
+        return false;
+    }
+    let [x, y, z] = positions[0];
+    chunks
+        .get(&menus::chunk_key(positions[0]))
+        .and_then(|chunk| chunk.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8))
+        .and_then(|id| rules.state(StateId(id)).ok())
+        .is_some_and(|state| state.property("triggered") == Some("true"))
+}
+
+/// Lets a container that nobody else looks into sound and look open or shut.
+fn move_lids(
+    world: &World,
+    inventory: &MixedInventoryLease,
+    rules: &zerqon_blocks::Catalog,
+    menus: [Option<&OpenMenu>; 2],
+) -> Result<()> {
+    let [before, after] = menus.map(|menu| {
+        menus::storage_positions(menu)
+            .into_iter()
+            .map(|(position, _)| position)
+            .collect::<Vec<_>>()
+    });
+    if before == after {
+        return Ok(());
+    }
+    for (places, open) in [(before, false), (after, true)] {
+        let Some(&at) = places.first() else {
+            continue;
+        };
+        if inventory.storage_viewers(at)? != 0 {
+            continue;
+        }
+        let key = menus::chunk_key(at);
+        let (x, z) = (at[0].rem_euclid(16) as u8, at[2].rem_euclid(16) as u8);
+        let reads = world.store.snapshot_domain(&[key], &[], &[])?;
+        let Some(chunk) = reads.chunks[0].chunk() else {
+            continue;
+        };
+        let Some(old) = chunk.get_block(x, at[1], z) else {
+            continue;
+        };
+        let block = rules.state(StateId(old))?;
+        let Some(voice) = lid_sound(block.key()) else {
+            continue;
+        };
+        if block.key() == "minecraft:barrel" {
+            let value = if open { "true" } else { "false" };
+            let shown = rules.with_properties(block.id(), [("open", value)])?;
+            if shown.0 != old {
+                let mut chunk = (**chunk).clone();
+                chunk.set_block(x, at[1], z, shown.0)?;
+                let replacement = Arc::new(chunk);
+                let write = ChunkWrite {
+                    key,
+                    replacement: Arc::clone(&replacement),
+                };
+                world
+                    .store
+                    .commit_domain(Uuid::new_v4(), &reads, &[write], &[], &[])?;
+                world
+                    .cache
+                    .lock()
+                    .map_err(|_| "chunk cache poisoned")?
+                    .insert(replacement);
+                let update = crate::edit_packets::block_change(at, shown.0);
+                world.players.send_chunk_updates(&[update])?;
+            }
+        }
+        let pitch = crate::loot::Dice::random().unit() as f32 * 0.1 + 0.9;
+        let name = format!("block.{voice}.{}", if open { "open" } else { "close" });
+        world.make_noise(&[super::super::noise::Noise::sound(
+            &name,
+            super::super::noise::BLOCK_SOUNDS,
+            at,
+            [0.5, pitch],
+            None,
+        )])?;
+    }
+    Ok(())
+}
+
+fn lid_sound(block: &str) -> Option<&'static str> {
+    let name = block.trim_start_matches("minecraft:");
+    Some(match name {
+        "chest" | "trapped_chest" => "chest",
+        "ender_chest" => "ender_chest",
+        "barrel" => "barrel",
+        _ if name.ends_with("shulker_box") => "shulker_box",
+        _ if !name.ends_with("copper_chest") => return None,
+        _ if name.contains("weathered") => "copper_chest_weathered",
+        _ if name.contains("oxidized") => "copper_chest_oxidized",
+        _ => "copper_chest",
+    })
+}
+
+/// A shulker box needs half a block of room to open.
+fn box_blocked(
+    position: [i32; 3],
+    block: zerqon_blocks::State<'_>,
+    chunks: &BTreeMap<ChunkKey, Arc<zerqon_world::Chunk>>,
+    rules: &zerqon_blocks::Catalog,
+) -> bool {
+    let Some(facing) = block.property("facing").and_then(Direction::parse) else {
+        return false;
+    };
+    let offset = facing.offset();
+    let [x, y, z]: [i32; 3] = std::array::from_fn(|axis| position[axis] + offset[axis]);
+    let Some(front) = chunks
+        .get(&menus::chunk_key([x, y, z]))
+        .and_then(|chunk| chunk.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8))
+        .and_then(|id| rules.state(StateId(id)).ok())
+    else {
+        return false;
+    };
+    let axis = offset.iter().position(|step| *step != 0).unwrap_or(1);
+    // The half of the next cell that touches the box.
+    let (low, high) = if offset[axis] > 0 {
+        (0.0, 0.5)
+    } else {
+        (0.5, 1.0)
+    };
+    front.collision().is_ok_and(|parts| {
+        parts
+            .iter()
+            .any(|part| part.min[axis] < high - 1e-6 && part.max[axis] > low + 1e-6)
+    })
+}
+
+/// A chest stays shut under a full block.
+fn lid_blocked(
+    [x, y, z]: [i32; 3],
+    chunks: &BTreeMap<ChunkKey, Arc<zerqon_world::Chunk>>,
+    rules: &zerqon_blocks::Catalog,
+) -> bool {
+    chunks
+        .get(&menus::chunk_key([x, y, z]))
+        .and_then(|chunk| chunk.get_block(x.rem_euclid(16) as u8, y + 1, z.rem_euclid(16) as u8))
+        .and_then(|above| rules.state(StateId(above)).ok())
+        .is_some_and(|above| above.conducts_redstone())
+}
+
 pub(in crate::runtime) fn storage_positions(
     position: [i32; 3],
     block: zerqon_blocks::State<'_>,
     chunks: &BTreeMap<ChunkKey, Arc<zerqon_world::Chunk>>,
     rules: &zerqon_blocks::Catalog,
 ) -> Result<Vec<[i32; 3]>> {
-    if matches!(block.key(), "minecraft:barrel" | "minecraft:hopper")
-        || menus::timed_container(block.key())
+    if matches!(
+        block.key(),
+        "minecraft:barrel"
+            | "minecraft:hopper"
+            | "minecraft:dispenser"
+            | "minecraft:dropper"
+            | menus::CRAFTER
+    ) || menus::timed_container(block.key())
+        || block.key().ends_with("shulker_box")
         || block.property("type") == Some("single")
     {
         return Ok(vec![position]);

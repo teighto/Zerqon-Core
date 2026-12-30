@@ -14,6 +14,10 @@
 python tools/block-data/generate.py --check
 python tools/block-data/generate-light.py --check
 python tools/block-data/generate-fire.py --check
+python tools/block-data/generate-support.py --check
+python tools/block-data/generate-loot.py --check
+python tools/block-data/generate-advancements.py --check
+python tools/block-data/generate-push.py --check
 ```
 
 `--check` сравнивает заново полученные данные, контрольную сумму каталога и эталонные примеры ступеней с файлами репозитория. Чтобы обновить эти файлы, выполни команды без флага.
@@ -22,6 +26,10 @@ python tools/block-data/generate-fire.py --check
 python tools/block-data/generate.py
 python tools/block-data/generate-light.py
 python tools/block-data/generate-fire.py
+python tools/block-data/generate-support.py
+python tools/block-data/generate-loot.py
+python tools/block-data/generate-advancements.py
+python tools/block-data/generate-push.py
 ```
 
 ## Что попадает в каталог
@@ -31,6 +39,23 @@ python tools/block-data/generate-fire.py
 Для огня `FireFacts.java` проверяет, служит ли верхняя грань опорой и цепляется ли пламя за блок сбоку. В `fire-26.3.bin` на эти ответы отведено по два бита на каждое из 35 723 состояний.
 
 Динамические формы отмечены отдельно. Использовать их как обычные статические области нельзя. Особые методы разрушения блоков предметами пока не поддерживаются, даже если исходный компонент TOOL разрешает добычу.
+
+## Установка и добыча блоков
+
+`support-26.3.zlib` описывает, на чём держится каждый блок: опорные грани всех 35 723 состояний, классы оригинала, которые отвечают за установку и реакцию на соседей, взрывостойкость, звук установки и нужные теги. Файл готовит `generate-support.py`.
+
+`loot-26.3.json.zlib` содержит таблицы добычи оригинала. Их упаковывает `generate-loot.py`, а сервер вычисляет выпадающие предметы по ним.
+
+`advancements-26.3.json.zlib` содержит достижения оригинала и условия, которые открывают рецепты. Их упаковывает `generate-advancements.py`.
+
+`push-26.3.bin` записывает `generate-push.py`. Программа `PushFacts.java` спрашивает у оригинала, как каждое состояние блока отвечает поршню: двигается, ломается, стоит на месте или только отталкивается.
+
+`generate-placement.py` запускает оригинальный сервер и записывает результат установки каждого блока на разные опоры, под разными углами, в воде и рядом с таким же блоком. Полная запись содержит больше полумиллиона случаев, двадцатая часть лежит в `crates/zerqon-blocks/tests/fixtures/placement-26.3.zlib`, и с ней сверяется обычный запуск тестов. Для новой записи передай свой принятый `eula.txt`.
+
+```sh
+python tools/block-data/generate-placement.py --eula PATH/eula.txt --output facts.txt
+ZERQON_FACTS=$PWD/facts.txt cargo test --release -p zerqon-blocks --test vanilla
+```
 
 ## Освещение
 

@@ -62,7 +62,7 @@ impl Trace {
     }
 }
 
-async fn put_potion(player: &mut Client, slot: i16, potion: u8, item: i32) -> Vec<u8> {
+pub(super) async fn put_potion(player: &mut Client, slot: i16, potion: u8, item: i32) -> Vec<u8> {
     let mut body = slot.to_be_bytes().to_vec();
     put_varint(1, &mut body);
     put_varint(item, &mut body);

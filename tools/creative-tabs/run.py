@@ -72,7 +72,7 @@ async def session(command, root, env, requests, capture, *, restart=False):
             await client.join()
             check(client.joined and client.chunks == 9 and client.initial and client.threshold == 256,
                   f'Incomplete Play login: {client.failure}, {client.chunks} chunks')
-            await expect(f'Players (1): {client.name}', 'list')
+            await expect(f'players online: {client.name}', 'list')
             if restart:
                 # The last item has a multi-explosion component. Decode it again
                 # after a complete server restart and login of the same player.
@@ -105,7 +105,7 @@ async def session(command, root, env, requests, capture, *, restart=False):
         left = f'Player left player={client.name}'
         if not any(left in line for line in lines):
             await expect(left)
-        await expect('Players (0):', 'list')
+        await expect('There are 0 of a max of', 'list')
 
 
 def main():

@@ -31,6 +31,10 @@ import java.util.jar.Manifest;
 public final class PluginHost implements AutoCloseable {
     private static final int MAX_PLUGINS = 64;
     private static final int MAX_LINE_BYTES = 65536;
+    private static final int EFFECTS_FRAME_CHARS = 1024 * 1024;
+    private static final long MAX_PLUGIN_BYTES = 16 * 1024 * 1024;
+    /** Published Bukkit plugins often carry their libraries inside. */
+    private static final long MAX_PAPER_PLUGIN_BYTES = 256 * 1024 * 1024;
     private final Map<String, LoadedPlugin> plugins = new TreeMap<>();
     private final NativeTransport nativeTransport;
     private PaperSupport paper;
@@ -43,6 +47,7 @@ public final class PluginHost implements AutoCloseable {
         System.setErr(new PrintStream(System.err, true, StandardCharsets.UTF_8));
         System.setOut(System.err);
         System.setIn(InputStream.nullInputStream());
+        HostLog.install(System.err);
         NativeTransport nativeTransport = new NativeTransport(protocol, requests);
         try (PluginHost host = new PluginHost(nativeTransport)) {
             byte[] line;
@@ -73,6 +78,8 @@ public final class PluginHost implements AutoCloseable {
                 if (shutdown) break;
             }
         }
+        // Plugins often leave threads behind that would keep the process alive.
+        System.exit(0);
     }
 
     private JsonObject handle(JsonElement id, String operation, JsonObject request) throws IOException {
@@ -81,8 +88,9 @@ public final class PluginHost implements AutoCloseable {
         try {
             JsonArray results = switch (operation) {
                 case "load" -> {
-                    Wire.fields(request, "id", "op", "directory", "server_version");
-                    yield loadDirectory(Path.of(Wire.string(request, "directory", 4096)), Wire.string(request, "server_version", 128));
+                    Wire.fields(request, "id", "op", "directory", "paper_directory", "server_version");
+                    Path directory = Path.of(Wire.string(request, "directory", 4096));
+                    yield loadDirectory(directory, request.has("paper_directory") ? Path.of(Wire.string(request, "paper_directory", 4096)) : null, Wire.string(request, "server_version", 128));
                 }
                 case "event" -> {
                     Wire.fields(request, "id", "op", "plugin", "event", "context");
@@ -92,6 +100,11 @@ public final class PluginHost implements AutoCloseable {
                     Event decoded = Wire.event(event.getAsJsonObject());
                     nativeTransport.context(decoded, request);
                     yield dispatch(target, decoded);
+                }
+                case "paper" -> {
+                    Wire.fields(request, "id", "op", "event");
+                    if (paper != null) paper.event(Wire.object(request, "event"));
+                    yield new JsonArray();
                 }
                 case "anvil" -> reviewAnvil(request);
                 case "list" -> {
@@ -107,64 +120,91 @@ public final class PluginHost implements AutoCloseable {
                 }
                 default -> throw new IllegalArgumentException("unknown operation: " + operation);
             };
-            return response(id, true, results);
+            JsonObject response = response(id, true, results);
+            if (paper != null) response.add("effects", effects());
+            return response;
         } finally { nativeTransport.end(); }
     }
 
-    private JsonArray loadDirectory(Path directory, String serverVersion) throws IOException {
-        Files.createDirectories(directory);
+    /** Large world edits leave in several frames, the rest goes with the answer. */
+    private JsonArray effects() {
+        JsonArray part = new JsonArray();
+        int size = 0;
+        for (JsonObject effect : paper.takeEffects()) {
+            int length = effect.toString().length();
+            if (size > 0 && size + length > EFFECTS_FRAME_CHARS) { nativeTransport.effects(part); part = new JsonArray(); size = 0; }
+            part.add(effect);
+            size += length;
+        }
+        return part;
+    }
+
+    /** The name the server knows a file by. Published files often have versions with dots or spaces in their names. */
+    static String identity(Path file) {
+        String name = file.getFileName().toString();
+        name = name.substring(0, name.length() - 4).replaceAll("[^A-Za-z0-9_-]", "_");
+        return name.length() > 64 ? name.substring(0, 64) : name;
+    }
+
+    private static List<Path> jars(Path directory) throws IOException {
         List<Path> jars = new ArrayList<>();
         try (var entries = Files.newDirectoryStream(directory)) {
             for (Path path : entries) {
-                if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && path.getFileName().toString().endsWith(".jar")) {
-                    if (!path.getFileName().toString().matches("[A-Za-z0-9_-]{1,64}\\.jar")) {
-                        throw new IllegalArgumentException("invalid plugin file name; use 1..64 ASCII letters, digits, underscores or hyphens before .jar");
-                    }
-                    jars.add(path);
-                }
-                if (jars.size() > MAX_PLUGINS) throw new IOException("too many Java plugin files; maximum is 64");
+                if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && path.getFileName().toString().endsWith(".jar") && path.getFileName().toString().length() > 4) jars.add(path);
+                if (jars.size() > MAX_PLUGINS) throw new IOException("too many Java plugin files; maximum is " + MAX_PLUGINS);
             }
         }
         jars.sort(Path::compareTo);
+        return jars;
+    }
+
+    private JsonArray loadDirectory(Path directory, Path paperDirectory, String serverVersion) throws IOException {
+        Files.createDirectories(directory);
+        List<Path> jars = jars(directory);
+        if (paperDirectory != null) jars.addAll(jars(paperDirectory));
+        java.util.Set<String> identities = new java.util.HashSet<>();
         JsonArray results = new JsonArray();
         List<Path> paperJars = new ArrayList<>();
         for (Path path : jars) {
-            String identity = path.getFileName().toString().replaceFirst("\\.jar$", "");
+            String identity = identity(path);
+            if (!identities.add(identity)) { System.err.println("[WARN] " + path + " is skipped, because another plugin file has the same name"); continue; }
             LoadedPlugin existing = plugins.get(identity);
             if (existing != null) { results.add(result(identity, existing.enabled(), new JsonArray(), "plugin already loaded")); continue; }
-            if (paper != null && paper.contains(identity)) { results.add(paper.existing(identity)); continue; }
+            if (paper != null && paper.contains(identity)) { results.add(result(identity, true, new JsonArray(), "plugin already loaded")); continue; }
             if (plugins.size() + paperJars.size() + (paper == null ? 0 : paper.size()) >= MAX_PLUGINS) { results.add(result(identity, false, new JsonArray(), "plugin count limit reached")); continue; }
             try {
-                if (Files.size(path) > 16 * 1024 * 1024) throw new IOException("plugin JAR exceeds 16 MiB");
                 boolean paperPlugin;
                 try (JarFile jar = new JarFile(path.toFile())) { paperPlugin = jar.getJarEntry("plugin.yml") != null || jar.getJarEntry("paper-plugin.yml") != null; }
-                if (paperPlugin) paperJars.add(path); else results.add(load(path, serverVersion));
+                if (paperPlugin && Files.size(path) > MAX_PAPER_PLUGIN_BYTES) throw new IOException("plugin JAR exceeds 256 MiB");
+                if (paperPlugin) paperJars.add(path); else results.add(load(path, identity, serverVersion));
             } catch (IOException failure) {
-                String name = path.getFileName().toString().replaceFirst("\\.jar$", "");
-                results.add(result(name, false, new JsonArray(), Wire.error(failure)));
+                results.add(result(identity, false, new JsonArray(), Wire.error(failure)));
             }
         }
         if (!paperJars.isEmpty()) {
             try {
-                if (paper == null) paper = new PaperSupport(directory, nativeTransport);
-                results.addAll(paper.load(paperJars, serverVersion));
+                if (paper != null) throw new IllegalStateException("Bukkit plugins load only while the server starts");
+                paper = new PaperSupport(root(directory), nativeTransport);
+                results.addAll(paper.load(paperJars));
             } catch (RuntimeException | LinkageError failure) {
-                for (Path path : paperJars) results.add(result(path.getFileName().toString().replaceFirst("\\.jar$", ""), false, new JsonArray(), "Paper bridge unavailable: " + Wire.error(failure)));
+                for (Path path : paperJars) results.add(result(identity(path), false, new JsonArray(), "Paper bridge unavailable: " + Wire.error(failure)));
             }
         }
         return results;
     }
 
-    private JsonObject load(Path path, String serverVersion) {
-        String fileName = path.getFileName().toString();
-        String name = fileName.substring(0, fileName.length() - 4);
+    private static Path root(Path directory) {
+        Path parent = directory.toAbsolutePath().getParent();
+        return directory.endsWith(Path.of("plugins", "java-plugins")) && parent != null && parent.getParent() != null ? parent.getParent() : directory;
+    }
+
+    private JsonObject load(Path path, String name, String serverVersion) {
         LoadedPlugin existing = plugins.get(name);
         if (existing != null) return result(name, existing.enabled(), new JsonArray(), "plugin already loaded");
         URLClassLoader loader = null;
         try {
-            if (!name.matches("[A-Za-z0-9_-]{1,64}")) throw new IllegalArgumentException("invalid plugin file name");
             if (plugins.size() >= MAX_PLUGINS) throw new IllegalArgumentException("plugin count limit reached");
-            if (Files.size(path) > 16 * 1024 * 1024) throw new IOException("plugin JAR exceeds 16 MiB");
+            if (Files.size(path) > MAX_PLUGIN_BYTES) throw new IOException("plugin JAR exceeds 16 MiB");
             String entry;
             try (JarFile jar = new JarFile(path.toFile(), true)) {
                 Manifest manifest = jar.getManifest();
@@ -236,14 +276,12 @@ public final class PluginHost implements AutoCloseable {
     private JsonArray dispatch(String target, Event event) {
         JsonArray results = new JsonArray();
         if (target != null) {
-            if (paper != null && paper.contains(target)) return paper.dispatch(target, event);
             LoadedPlugin plugin = plugins.get(target);
             if (plugin == null) throw new IllegalArgumentException("plugin not found: " + target);
             if (plugin.enabled()) results.add(invoke(plugin, event));
             else results.add(result(target, false, new JsonArray(), "plugin is disabled: " + plugin.error));
         } else {
             for (LoadedPlugin plugin : plugins.values()) if (plugin.enabled()) results.add(invoke(plugin, event));
-            if (paper != null) results.addAll(paper.dispatch(null, event));
         }
         return results;
     }
@@ -318,7 +356,7 @@ public final class PluginHost implements AutoCloseable {
         return response;
     }
 
-    private static JsonObject result(String name, boolean enabled, JsonArray actions, String error) {
+    static JsonObject result(String name, boolean enabled, JsonArray actions, String error) {
         JsonObject result = new JsonObject();
         result.addProperty("name", name);
         result.addProperty("enabled", enabled);

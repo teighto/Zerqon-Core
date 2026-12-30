@@ -501,7 +501,7 @@ impl ConnectionSession {
                 let command = command_input(work.packet.as_ref().expect("command owns its input"))?;
                 work.inner
                     .state
-                    .command(
+                    .typed_command(
                         CommandSource::Player {
                             uuid: work.inner.uuid,
                             session_id: work.inner.id,
@@ -626,6 +626,9 @@ impl SessionInner {
             } else {
                 Ok(())
             };
+            if let Err(error) = inner.state.close_journal(inner.uuid, inner.id).await {
+                tracing::error!(player=%inner.name,%error,"Progress was not saved");
+            }
             if let Err(failure) = inventory_cleanup {
                 cleanup = Err(match cleanup {
                     Ok(()) => failure,
@@ -650,8 +653,7 @@ impl SessionInner {
                 tracing::info!(player=%inner.name,"Player left");
                 let _ = inner
                     .state
-                    .players
-                    .broadcast(crate::packets::system_chat(&crate::chat::left(&inner.name)).into());
+                    .announce_session(inner.uuid, &crate::chat::left(&inner.name));
             }
             *inner
                 .outcome
@@ -1178,10 +1180,9 @@ mod command_tests {
         assert_eq!(before_jobs, 0);
         assert_eq!(before_bytes, 0);
         assert_eq!(final_bytes, 0);
-        assert_eq!(
-            replies,
-            ["Permission denied"],
-            "player named CONSOLE gained console authority"
+        assert!(
+            replies.len() == 1 && replies[0].contains("you do not have permission"),
+            "player named CONSOLE gained console authority: {replies:?}"
         );
         assert!(!stopped);
     }
@@ -1239,7 +1240,7 @@ mod command_tests {
         session.close().await.unwrap();
         drop(session);
         fixture.shutdown().await.unwrap();
-        assert!(replies.iter().any(|reply| reply.contains("Minecraft 26.3")));
+        assert!(replies.iter().any(|reply| reply.contains("MC: 26.3")));
         assert_eq!(
             observed,
             Some((false, true, 0)),

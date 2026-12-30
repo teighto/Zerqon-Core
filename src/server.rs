@@ -34,7 +34,7 @@ enum ConsoleControl {
 
 pub(crate) fn console_version() -> String {
     format!(
-        "Zerqon {} / Minecraft {MINECRAFT_VERSION}",
+        "This server is running Zerqon version {} (MC: {MINECRAFT_VERSION})",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -78,6 +78,7 @@ fn submit_console_line(
 
 pub struct TickStats {
     samples: VecDeque<(Instant, Duration, [Duration; 4])>,
+    pub history: crate::spark::TickHistory,
     failures: std::collections::HashMap<String, (Instant, u64)>,
 }
 impl TickStats {
@@ -86,13 +87,14 @@ impl TickStats {
     }
     fn bar_at(&self, now: Instant) -> (String, f32) {
         (
-            self.report_at(now),
+            self.history.bar_title(now),
             (self.tps_at(now).unwrap_or(0.0) / 20.0).clamp(0.0, 1.0) as f32,
         )
     }
     pub fn new() -> Self {
         Self {
             samples: VecDeque::with_capacity(1200),
+            history: crate::spark::TickHistory::default(),
             failures: std::collections::HashMap::new(),
         }
     }
@@ -117,6 +119,7 @@ impl TickStats {
             self.samples.pop_front();
         }
         self.samples.push_back((now, busy, phases));
+        self.history.push(now, busy);
     }
     pub fn report(&self) -> String {
         let summary = self.report_at(Instant::now());
@@ -225,6 +228,9 @@ pub async fn run(
             return Err(error);
         }
     };
+    if let Err(error) = state.spark.start() {
+        tracing::warn!(%error, "CPU and memory usage will not be shown in /spark");
+    }
     let (commands_tx, commands) = mpsc::channel::<String>(32);
     let (controls_tx, controls) = mpsc::channel::<ConsoleControl>(8);
     if !no_console {
@@ -355,7 +361,9 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
     let started = Instant::now();
     let mut failures = Vec::new();
     let mut cancellation = None;
-    if let Err(error) = crate::runtime::daylight::tick(&state, tick).await {
+    // In a frozen world only the players go on.
+    let running = state.pace.advance();
+    if running && let Err(error) = crate::runtime::daylight::tick(&state, tick).await {
         if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
             cancellation = Some(error);
         } else {
@@ -368,17 +376,28 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         if let Some(inventories) = &state.inventories {
             match state.players.take_wear() {
                 Ok(worn) => {
-                    for (uuid, id, amount,shield) in worn {
-                        if let Some((slot,cost))=shield{
-                            match inventories.wear_shield(uuid,id,slot,cost).await{
-                                Ok(true)=>{let event=crate::entity_packets::entity_event(id,if slot==45{48}else{47});
-                                    if let Err(error)=state.players.broadcast_in(state.dimension_of(uuid),event.into()){tracing::debug!(%error,"Shield break event failed");}
+                    for (uuid, id, amount, shield) in worn {
+                        if let Some((slot, cost)) = shield {
+                            match inventories.wear_shield(uuid, id, slot, cost).await {
+                                Ok(true) => {
+                                    let event = crate::entity_packets::entity_event(
+                                        id,
+                                        if slot == 45 { 48 } else { 47 },
+                                    );
+                                    if let Err(error) = state
+                                        .players
+                                        .broadcast_in(state.dimension_of(uuid), event.into())
+                                    {
+                                        tracing::debug!(%error,"Shield break event failed");
+                                    }
                                 }
-                                Ok(false)=>{},
-                                Err(error)=>tracing::debug!(%error,"Shield wear was not saved"),
+                                Ok(false) => {}
+                                Err(error) => tracing::debug!(%error,"Shield wear was not saved"),
                             }
                         }
-                        if amount==0 {continue}
+                        if amount == 0 {
+                            continue;
+                        }
                         match inventories.wear_armor(uuid, id, amount).await {
                             Ok(broken) => {
                                 for index in broken {
@@ -417,7 +436,8 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         failures.push(format!("fishing: {error}"));
     }
     let players_done = Instant::now();
-    if !*state.shutdown.borrow()
+    if running
+        && !*state.shutdown.borrow()
         && let Some(mobs) = &state.mobs
         && let Err(error) = mobs
             .tick_with_inventory(tick, state.inventories.as_deref())
@@ -434,13 +454,15 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             failures.push(format!("mob tick: {error}"));
         }
     }
-    if !*state.shutdown.borrow()
+    if running
+        && !*state.shutdown.borrow()
         && let (Some(mobs), Some(tnt)) = (&state.mobs, &state.tnt)
     {
         match mobs.take_explosions() {
             Ok(explosions) => {
-                for position in explosions {
-                    if let Err(error) = tnt.summon(position, 0).await {
+                for (position, creeper) in explosions {
+                    let blast = crate::tnt::Blast::CREEPER;
+                    if let Err(error) = tnt.explode(position, blast, &creeper).await {
                         tracing::warn!(%error, "Creeper explosion failed");
                     }
                 }
@@ -448,7 +470,8 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             Err(error) => failures.push(format!("creeper explosions: {error}")),
         }
     }
-    if !*state.shutdown.borrow()
+    if running
+        && !*state.shutdown.borrow()
         && let Some(tnt) = &state.tnt
         && let Err(error) = tnt.tick(tick).await
     {
@@ -458,11 +481,12 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             failures.push(format!("TNT tick: {error}"));
         }
     }
-    if !*state.shutdown.borrow()
+    if running
+        && !*state.shutdown.borrow()
         && let Some(drops) = &state.drops
         && let Err(error) = async {
             if let Some(mobs) = &state.mobs {
-                mobs.deliver_loot(drops).await?;
+                state.settle_mobs(mobs, drops).await?;
             }
             let candidates = drops.tick(tick).await?;
             for (uuid, id, key) in candidates {
@@ -479,7 +503,7 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         }
     }
     for realm in &state.realms {
-        if *state.shutdown.borrow() {
+        if !running || *state.shutdown.borrow() {
             break;
         }
         if let Some(mobs) = &realm.mobs {
@@ -492,8 +516,9 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             if let Some(tnt) = &realm.tnt {
                 match mobs.take_explosions() {
                     Ok(explosions) => {
-                        for position in explosions {
-                            if let Err(error) = tnt.summon(position, 0).await {
+                        for (position, creeper) in explosions {
+                            let blast = crate::tnt::Blast::CREEPER;
+                            if let Err(error) = tnt.explode(position, blast, &creeper).await {
                                 tracing::warn!(%error, "Creeper explosion failed");
                             }
                         }
@@ -510,7 +535,7 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         if let Some(drops) = &realm.drops
             && let Err(error) = async {
                 if let Some(mobs) = &realm.mobs {
-                    mobs.deliver_loot(drops).await?;
+                    state.settle_mobs(mobs, drops).await?;
                 }
                 for (uuid, id, key) in drops.tick(tick).await? {
                     state.pickup_item(uuid, id, key).await?;
@@ -525,8 +550,34 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             ));
         }
     }
-    let entities_done = Instant::now();
     if !*state.shutdown.borrow()
+        && let Err(error) = state.tick_journals(tick).await
+        && !*state.shutdown.borrow()
+    {
+        failures.push(format!("progress: {error}"));
+    }
+    if !*state.shutdown.borrow()
+        && let Err(error) = state.tick_board(tick).await
+        && !*state.shutdown.borrow()
+    {
+        failures.push(format!("scoreboard: {error}"));
+    }
+    if running
+        && !*state.shutdown.borrow()
+        && let Err(error) = state.tick_functions().await
+        && !*state.shutdown.borrow()
+    {
+        failures.push(format!("functions: {error}"));
+    }
+    if let Err(error) = state.tick_cameras() {
+        failures.push(format!("spectators: {error}"));
+    }
+    if let Err(error) = state.tick_digging() {
+        failures.push(format!("digging: {error}"));
+    }
+    let entities_done = Instant::now();
+    if running
+        && !*state.shutdown.borrow()
         && tick.is_multiple_of(5)
         && let Err(error) = state.tick_furnaces(tick).await
     {
@@ -536,14 +587,15 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             failures.push(format!("furnace tick: {error}"));
         }
     }
-    if !*state.shutdown.borrow()
+    if running
+        && !*state.shutdown.borrow()
         && tick.is_multiple_of(10)
-        && let Err(error) = crate::runtime::farming::tick(&state, tick).await
+        && let Err(error) = crate::runtime::nature::tick(&state, tick).await
     {
         if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
             cancellation = Some(error);
         } else {
-            failures.push(format!("crop growth: {error}"));
+            failures.push(format!("natural changes: {error}"));
         }
     }
     if !*state.shutdown.borrow()
@@ -571,7 +623,8 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
         .iter()
         .chain(state.realms.iter().map(|realm| &realm.world))
     {
-        if !*state.shutdown.borrow()
+        if running
+            && !*state.shutdown.borrow()
             && let Err(error) = world.tick_fluids(&state, tick).await
         {
             if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
@@ -580,7 +633,8 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
                 failures.push(format!("{} fluid tick: {error}", world.dimension.key()));
             }
         }
-        if !*state.shutdown.borrow()
+        if running
+            && !*state.shutdown.borrow()
             && let Err(error) = world.tick_redstone(&state, tick).await
         {
             if *state.shutdown.borrow() && crate::managed_tasks::is_cancelled(error.as_ref()) {
@@ -589,10 +643,15 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
                 failures.push(format!("{} redstone tick: {error}", world.dimension.key()));
             }
         }
-        if !*state.shutdown.borrow() && let Err(error)=world.tick_gravity(&state,tick).await{
-            if !*state.shutdown.borrow(){failures.push(format!("{} gravity: {error}",world.dimension.key()));}
+        if running
+            && !*state.shutdown.borrow()
+            && let Err(error) = world.tick_gravity(&state, tick).await
+            && !*state.shutdown.borrow()
+        {
+            failures.push(format!("{} gravity: {error}", world.dimension.key()));
         }
-        if !*state.shutdown.borrow()
+        if running
+            && !*state.shutdown.borrow()
             && tick.is_multiple_of(8)
             && let Err(error) = world.tick_hoppers(&state).await
         {
@@ -608,13 +667,47 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             failures.push(format!("{} lighting: {error}", world.dimension.key()));
         }
     }
+    if !*state.shutdown.borrow()
+        && let Err(error) = state.settle_hits().await
+    {
+        failures.push(format!("player damage: {error}"));
+    }
+    if !*state.shutdown.borrow()
+        && let Err(error) = state.settle_deaths(None).await
+    {
+        failures.push(format!("player deaths: {error}"));
+    }
     let world_done = Instant::now();
     if !*state.shutdown.borrow()
         && let Err(error) = state.event(zerqon_plugin_api::Event::Tick { tick }).await
     {
         failures.push(format!("plugin tick: {error}"));
     }
+    if !*state.shutdown.borrow() {
+        state.plugin_tick(tick).await;
+        state.paper_tick(tick).await;
+    }
     let finished = Instant::now();
+    if let Some(line) = state.pace.finish() {
+        tracing::info!("{line}");
+        if let Err(error) = state.tell_operators(&line) {
+            tracing::debug!(%error, "Sprint report was not delivered");
+        }
+    }
+    // A stop request interrupts whatever the tick was doing. Only a failed world
+    // turns that into an error; otherwise /stop would sometimes exit with one.
+    let storage_lost = state
+        .world
+        .iter()
+        .chain(state.realms.iter().map(|realm| &realm.world))
+        .any(|world| world.check_health().is_err());
+    if *state.shutdown.borrow() && !storage_lost && !failures.is_empty() {
+        tracing::debug!(
+            failures = failures.join("; "),
+            "Tick interrupted by shutdown"
+        );
+        failures.clear();
+    }
     if let Ok(mut stats) = state.stats.lock() {
         stats.record_phases(
             started,
@@ -630,10 +723,12 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             stats.report_failure(Instant::now(), failure);
         }
     }
-    let storage_lost = state
-        .world
-        .as_ref()
-        .is_some_and(|world| world.check_available().is_err());
+    for line in state.spark.observe(tick, finished - started) {
+        tracing::info!("{}", crate::spark::plain(&line));
+        if let Err(error) = state.tell_operators(&line) {
+            tracing::debug!(%error, "Tick monitor message was not delivered");
+        }
+    }
     if !failures.is_empty() && storage_lost {
         Err(failures.join("; ").into())
     } else if let Some(error) = cancellation {
@@ -645,12 +740,12 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
 
 async fn run_console(state: Arc<State>, line: String) -> Result<()> {
     match state
-        .command(crate::runtime::CommandSource::Console, line.trim())
+        .typed_command(crate::runtime::CommandSource::Console, line.trim())
         .await
     {
         Ok(replies) => {
             for reply in replies {
-                tracing::info!("{reply}");
+                tracing::info!("{}", crate::spark::plain(&reply));
             }
         }
         Err(error) => tracing::warn!(%error, "Command failed"),
@@ -692,6 +787,11 @@ async fn accept_loop(
         if *shutdown.borrow() {
             break;
         }
+        let period = state.pace.period();
+        if tick.period() != period {
+            tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        }
         tokio::select! {
             _=shutdown.changed()=>break,
             _=tick_due(&mut tick,jobs.available(JobKind::Tick))=>{
@@ -709,7 +809,7 @@ async fn accept_loop(
             },
             control=controls.recv(),if controls_open=>{
                 match control {
-                    Some(ConsoleControl::Tps)=>tracing::info!("{}", state.tick_report()),
+                    Some(ConsoleControl::Tps)=>tracing::info!("{}", crate::spark::plain(&state.tps_line())),
                     Some(ConsoleControl::Version)=>tracing::info!("{}",console_version()),
                     Some(ConsoleControl::Help)=>tracing::info!("{}",crate::runtime::console_help()),
                     None=>controls_open=false,
@@ -812,7 +912,10 @@ fn environment_tick(state: &State, tick: u64) -> Result<()> {
             if !chunks.contains_key(&crate::world_view::center(player.xyz[0], player.xyz[2])) {
                 continue;
             }
-            crate::environment::sample(chunks, blocks, player.xyz, min_y)
+            crate::players::Surroundings {
+                border_damage: world.border_damage(player.xyz),
+                ..crate::environment::sample(chunks, blocks, player.xyz, min_y)
+            }
         };
         samples.push((player.uuid, player.id, sample));
     }
@@ -839,6 +942,12 @@ async fn shutdown_components(state: &State) -> Result<()> {
     let mut failures = Vec::new();
     if let Err(error) = crate::runtime::daylight::shutdown(state).await {
         failures.push(format!("world clock: {error}"));
+    }
+    if let Err(error) = state.save_ledger(true).await {
+        failures.push(format!("command data: {error}"));
+    }
+    if let Err(error) = state.save_board().await {
+        failures.push(format!("scoreboard: {error}"));
     }
     for world in state
         .world
@@ -904,6 +1013,10 @@ async fn shutdown_components(state: &State) -> Result<()> {
     if let Err(error) = state.event(zerqon_plugin_api::Event::Disable).await {
         tracing::error!(%error,"Plugin shutdown failed");
         failures.push(format!("plugins: {error}"));
+    }
+    if let Err(error) = state.flush_plugin_storage().await {
+        tracing::error!(%error,"Plugin storage was not saved");
+        failures.push(format!("plugin storage: {error}"));
     }
     // The dimensions share a single transaction database. Wait for deferred
     // writes after all shutdown saves, while errors can still reach the caller.
@@ -1014,6 +1127,7 @@ mod tests {
                     worn: true,
                     ..Default::default()
                 },
+                Default::default(),
             )
             .unwrap();
         state
@@ -1424,8 +1538,11 @@ mod tests {
             .lifecycle
             .drain(tokio::time::Instant::now() + Duration::from_secs(5))
             .await;
-        assert!(edit.is_err(), "corrupt stored block was accepted");
-        assert!(stopped_by_world, "corruption did not stop the world");
+        let edit = edit.expect_err("corrupt stored block was accepted");
+        assert!(
+            stopped_by_world,
+            "corruption did not stop the world: {edit}"
+        );
         assert!(
             matches!(health, Err(error) if !crate::managed_tasks::is_cancelled(error.as_ref()))
         );

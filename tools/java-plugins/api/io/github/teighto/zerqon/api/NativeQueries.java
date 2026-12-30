@@ -24,6 +24,13 @@ public final class NativeQueries {
     }
     public static List<WorldSnapshot> worlds() { return access().worlds(); }
 
+    /** The block state at a position, such as {@code minecraft:oak_log[axis=y]}. An unloaded chunk is loaded or generated first. */
+    public static String block(String dimension, int x, int y, int z) {
+        identifier(dimension);
+        if (Math.abs((long) x) > 30_000_000 || Math.abs((long) z) > 30_000_000) throw new IllegalArgumentException("Block is outside the world");
+        return access().block(dimension, x, y, z);
+    }
+
     private static Access access() {
         Access access = CURRENT.get();
         if (access == null) throw new IllegalStateException("Native queries require an active synchronous plugin callback");
@@ -35,6 +42,7 @@ public final class NativeQueries {
         List<PlayerSnapshot> onlinePlayers();
         Optional<PlayerSnapshot> player(UUID uuid, Integer sessionId);
         List<WorldSnapshot> worlds();
+        String block(String dimension, int x, int y, int z);
     }
 
     public record Position(double x, double y, double z, float yaw, float pitch) {

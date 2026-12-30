@@ -1,6 +1,11 @@
 //! Bounded 2×2 and 3×3 recipe matching and crafting remainders.
 //! Menu transactions consume ingredients and place outputs atomically.
 
+mod book;
+mod special;
+
+pub use book::{BookRecipe, RecipeBook};
+
 use crate::{ItemCatalog, ItemError, ItemId, ItemStack, Slot, ValidatedPatch};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +25,10 @@ pub struct CraftingMatch {
     /// Zero-based row-major grid indices, unique and ascending. Consume one item
     /// from each only as part of a separately validated inventory transaction.
     pub consumed_slots: Vec<usize>,
+    /// What stays in some of these slots instead of the usual remainder.
+    pub kept: BTreeMap<usize, ItemStack>,
+    /// Whether players know this recipe without a recipe book.
+    pub special: bool,
 }
 
 /// Why a recipe was deliberately excluded from this limited matcher.
@@ -28,7 +37,6 @@ pub enum CraftingExclusionReason {
     UnsupportedType(String),
     DoesNotFit,
     OutputComponents(Vec<String>),
-    OutputItemHook,
     UnsupportedFields(Vec<String>),
 }
 
@@ -84,6 +92,7 @@ struct Recipe {
 #[derive(Debug, Default)]
 pub struct CraftingRecipes {
     recipes: BTreeMap<String, Recipe>,
+    special: BTreeMap<String, special::Special>,
     report: CraftingReport,
 }
 
@@ -107,11 +116,6 @@ impl CraftingRemainders {
                 return Err(ItemError::Invalid("air cannot have a crafting remainder"));
             }
             catalog.validate_stack(remainder)?;
-            if !catalog.supports_generic_click(remainder)? {
-                return Err(ItemError::Invalid(
-                    "unsupported crafting remainder item hook",
-                ));
-            }
         }
         Ok(Self { entries })
     }
@@ -184,6 +188,34 @@ impl CraftingRecipes {
         }
         let mut book = Self::default();
         for (id, value) in recipes {
+            let failed = |source| CraftingError::Recipe {
+                recipe_id: id.clone(),
+                source,
+            };
+            let fields = object(value).map_err(failed)?;
+            let kind = string(fields.get("type"))
+                .and_then(identifier)
+                .map_err(failed)?;
+            if kind.starts_with("minecraft:crafting_")
+                && !matches!(
+                    kind.as_str(),
+                    "minecraft:crafting_shaped" | "minecraft:crafting_shapeless"
+                )
+            {
+                match special::Special::parse(&kind, fields, &mut resolver, grid_size)
+                    .map_err(failed)?
+                {
+                    Ok(recipe) => {
+                        book.special.insert(id.clone(), recipe);
+                        book.report.supported.push(id.clone());
+                    }
+                    Err(reason) => book.report.excluded.push(CraftingExclusion {
+                        recipe_id: id.clone(),
+                        reason,
+                    }),
+                }
+                continue;
+            }
             match parse_recipe(value, &mut resolver, grid_size).map_err(|source| {
                 CraftingError::Recipe {
                     recipe_id: id.clone(),
@@ -230,18 +262,31 @@ impl CraftingRecipes {
         for stack in grid.iter().flatten() {
             catalog.validate_stack(stack)?;
         }
+        let found = |id: &String, output: ItemStack, kept, special| -> Result<_, ItemError> {
+            catalog.validate_stack(&output)?;
+            Ok(Some(CraftingMatch {
+                recipe_id: id.clone(),
+                output,
+                consumed_slots: grid
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, slot)| slot.as_ref().map(|_| index))
+                    .collect(),
+                kept,
+                special,
+            }))
+        };
+        if grid.iter().all(Option::is_none) {
+            return Ok(None);
+        }
         for (id, recipe) in &self.recipes {
             if recipe.pattern.matches(grid, size) {
-                catalog.validate_stack(&recipe.output)?;
-                return Ok(Some(CraftingMatch {
-                    recipe_id: id.clone(),
-                    output: recipe.output.clone(),
-                    consumed_slots: grid
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, slot)| slot.as_ref().map(|_| index))
-                        .collect(),
-                }));
+                return found(id, recipe.output.clone(), BTreeMap::new(), false);
+            }
+        }
+        for (id, recipe) in &self.special {
+            if let Some((output, kept)) = recipe.craft(grid, catalog)? {
+                return found(id, output, kept, recipe.unlisted());
             }
         }
         Ok(None)
@@ -394,9 +439,22 @@ fn parse_recipe(
         Ok(pattern) => pattern,
         Err(reason) => return Ok(Err(reason)),
     };
+    let output = match parse_output(object, resolver)? {
+        Ok(output) => output,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    Ok(Ok(Recipe { pattern, output }))
+}
+
+/// The result of a recipe with the components that it always has.
+fn parse_output(
+    object: &Map<String, Value>,
+    resolver: &TagResolver<'_>,
+) -> Result<Result<ItemStack, CraftingExclusionReason>, ItemError> {
     let result = object
         .get("result")
         .ok_or(ItemError::Invalid("missing crafting result"))?;
+    let mut patch = ValidatedPatch::default();
     let (output_id, count) = if let Some(name) = result.as_str() {
         (resolver.item(name)?, 1)
     } else {
@@ -410,11 +468,17 @@ fn parse_recipe(
             return Ok(Err(CraftingExclusionReason::UnsupportedFields(unknown)));
         }
         if let Some(components) = result.get("components").filter(|value| !value.is_null()) {
-            let components = self::object(components)?;
-            if !components.is_empty() {
-                return Ok(Err(CraftingExclusionReason::OutputComponents(
-                    components.keys().cloned().collect(),
-                )));
+            for (key, value) in self::object(components)? {
+                let effects = match key.as_str() {
+                    "minecraft:suspicious_stew_effects" => stew_effects(value),
+                    _ => None,
+                };
+                let Some(effects) = effects else {
+                    let keys = vec![key.clone()];
+                    return Ok(Err(CraftingExclusionReason::OutputComponents(keys)));
+                };
+                let effects = crate::ComponentValue::SuspiciousStewEffects(effects);
+                crate::anvil::set(resolver.catalog, &mut patch, effects)?;
             }
         }
         let output_id = resolver.item(string(result.get("id"))?)?;
@@ -429,12 +493,27 @@ fn parse_recipe(
         };
         (output_id, count)
     };
-    let output = ItemStack::new(output_id, count, ValidatedPatch::default())?;
+    let output = ItemStack::new(output_id, count, patch)?;
     resolver.catalog.validate_stack(&output)?;
-    if !resolver.catalog.supports_generic_click(&output)? {
-        return Ok(Err(CraftingExclusionReason::OutputItemHook));
-    }
-    Ok(Ok(Recipe { pattern, output }))
+    Ok(Ok(output))
+}
+
+fn stew_effects(value: &Value) -> Option<Vec<crate::StewEffect>> {
+    let effect = |value: &Value| {
+        let name = value["id"].as_str()?.strip_prefix("minecraft:")?;
+        let id = crate::EFFECT_NAMES
+            .iter()
+            .position(|known| known.strip_prefix("minecraft:").unwrap_or(known) == name)?;
+        let duration = match &value["duration"] {
+            Value::Null => 160,
+            duration => i32::try_from(duration.as_i64()?).ok()?,
+        };
+        Some(crate::StewEffect {
+            id: id as u8,
+            duration,
+        })
+    };
+    value.as_array()?.iter().map(effect).collect()
 }
 
 fn validate_metadata(object: &Map<String, Value>) -> Result<(), ItemError> {

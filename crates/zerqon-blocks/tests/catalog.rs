@@ -78,13 +78,23 @@ fn collision_geometry_distinguishes_slab_halves_and_dynamic_states() {
             }]
         );
     }
-    let powder = catalog()
-        .resolve("minecraft:powder_snow", &BTreeMap::new())
-        .unwrap();
+    let state = |key: &str| {
+        let id = catalog().resolve(key, &BTreeMap::new()).unwrap();
+        catalog().state(id).unwrap()
+    };
     assert!(matches!(
-        catalog().state(powder).unwrap().collision(),
+        state("minecraft:moving_piston").collision(),
         Err(Error::DynamicCollision)
     ));
+    assert_eq!(state("minecraft:powder_snow").collision().unwrap(), []);
+    assert_eq!(
+        state("minecraft:red_shulker_box").collision().unwrap(),
+        [Aabb {
+            min: [0.0; 3],
+            max: [1.0; 3]
+        }]
+    );
+    assert_eq!(state("minecraft:bamboo").collision().unwrap().len(), 1);
 }
 
 #[test]
