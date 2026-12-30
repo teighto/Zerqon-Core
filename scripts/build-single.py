@@ -50,8 +50,8 @@ def stage(bundle: Path, *, defer_java=True):
     allowed = RELEASE["allowlist"](version, "windows-x86_64", paper)
     sources = {name: path for name, path in allowed.items()
                if name.startswith("libraries/") and name.endswith(".jar")}
-    if len(sources) != 54 or len(sources) != len(paper) + 4:
-        raise ValueError("Expected 50 pinned Paper dependencies and four Java runtime JARs")
+    if not paper or len(sources) != len(paper) + 4:
+        raise ValueError("Expected every pinned Paper dependency and four Java runtime JARs")
     sources["LICENSE"] = "LICENSE"
     for name in ("THIRD-PARTY-NOTICES.txt", "PAPER-LICENSES.txt"):
         sources[name] = "target/release-notices/" + name

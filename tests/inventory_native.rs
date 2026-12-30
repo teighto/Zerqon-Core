@@ -1799,6 +1799,13 @@ async fn native_survival_policy_blocks_forged_privileges_and_unfinished_digs_but
     timeout(Duration::from_secs(90), async {
         let directory = tempfile::tempdir().unwrap();
         let mut server = Server::start_in_mode(directory.path(), "survival");
+        // Only the players could change the world, and they must not: no sheep
+        // eats grass and no grass spreads.
+        for rule in ["mob_griefing false", "random_tick_speed 0"] {
+            server
+                .confirmed(&format!("gamerule {rule}"), "is now set to")
+                .await;
+        }
         let mut client = Client::join(&server.address, "Survival").await;
         let mut observer = Client::join(&server.address, "Observer").await;
         assert_login_mode(&client, 0, 0);

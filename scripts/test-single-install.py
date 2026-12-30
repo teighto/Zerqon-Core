@@ -200,7 +200,7 @@ async def main():
         expected = {f"paper/{entry['file']}" for entry in dependencies['artifacts']}
         expected.update({'gson-2.13.2.jar', f'zerqon-java-api-{VERSION}.jar', f'zerqon-java-host-{VERSION}.jar',
                          f'paper/zerqon-paper-bridge-{VERSION}.jar'})
-        check(len(jars) == 54 and {p.relative_to(folder / 'libraries').as_posix() for p in jars} == expected,
+        check({p.relative_to(folder / 'libraries').as_posix() for p in jars} == expected,
               'Unexpected Java library set')
         for jar in jars:
             check(jar.read_bytes() == (ROOT / jar.relative_to(folder)).read_bytes(), f'Mismatched {jar.name}')

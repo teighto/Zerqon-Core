@@ -30,7 +30,7 @@ const MAX_PENDING: usize = 131_072;
 const MAX_SEEDS: usize = 64;
 const MAX_VISITS: usize = 384;
 /// One batch covers a single chunk and its neighbors, so a tick runs several.
-const MAX_BATCHES: usize = 256;
+const MAX_BATCHES: u64 = 256;
 const TICK_BUDGET: Duration = Duration::from_millis(15);
 const FILE: &str = "redstone-ticks.json";
 
@@ -451,9 +451,10 @@ impl World {
         self.watch_containers(blocks)?;
         // Work that does not fit stays queued for the next tick.
         let started = Instant::now();
+        // On a slow disk only one batch fits, so the turns go on in the next tick.
         for turn in 0..MAX_BATCHES {
             let more = self
-                .redstone_batch(state, blocks, tick, turn % 2 == 0)
+                .redstone_batch(state, blocks, tick, (tick + turn).is_multiple_of(2))
                 .await?;
             if !more || started.elapsed() >= TICK_BUDGET || *state.shutdown.borrow() {
                 break;
