@@ -12,6 +12,8 @@ pub(in crate::runtime::redstone) struct Signals<'a> {
     pub playing: &'a HashMap<Pos, u64>,
     /// How many players look into each trapped chest.
     pub crowds: &'a HashMap<Pos, u8>,
+    /// How full the carts on detector rails are.
+    pub carts: &'a HashMap<Pos, u8>,
     pub data: &'a crate::game_data::GameData,
     pub items: Option<&'a ItemCatalog>,
     pub world: Uuid,
@@ -40,6 +42,8 @@ fn shown(state: Block<'_>) -> Option<u8> {
         } else {
             0
         }),
+        // The cart on it says how much.
+        "minecraft:detector_rail" => Some(0),
         key if key.ends_with("copper_bulb") => Some(if state.property("lit") == Some("true") {
             15
         } else {
@@ -142,6 +146,10 @@ impl<'a> Circuit<'a> {
             let record = chunk.block_entity(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8);
             let held = holder::Holder::read(state.key(), record, items)?;
             return Some(held.signal(state.key(), items, self.signals.data));
+        }
+        if state.redstone_part() == Some(Part::Detector) {
+            let load = self.signals.carts.get(&pos).filter(|_| powered(state));
+            return Some(load.copied().unwrap_or(0));
         }
         if !menus::container_block(state.key()) {
             return shown(state);

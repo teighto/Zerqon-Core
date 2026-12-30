@@ -340,6 +340,7 @@ fn mobs() -> impl Iterator<Item = (&'static str, &'static str)> {
         .into_iter()
         .map(zerqon_entities::MobKind::identifier)
         .chain(["minecraft:tnt"])
+        .chain(zerqon_entities::VEHICLES)
         .map(|name| (name.trim_start_matches("minecraft:"), name))
 }
 
@@ -599,6 +600,10 @@ fn command(name: &str, level: u8) -> Node<'_> {
         "loot" => loot(node),
         "list" => node.optional([literal("uuids")]),
         "save-all" => node.optional([literal("flush")]),
+        "ride" => node.required([arg("target", Entity).required([
+            literal("mount").required([arg("vehicle", Entity)]),
+            literal("dismount"),
+        ])]),
         "swing" => node.optional([
             arg("targets", Entities).optional([literal("mainhand"), literal("offhand")])
         ]),

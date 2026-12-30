@@ -13,7 +13,7 @@ mod template;
 mod tests;
 
 use library::Library;
-pub(crate) use raise::{Built, Canvas, FEATURES, Newborn};
+pub(crate) use raise::{Arrivals, Built, Canvas, FEATURES, Newborn, Wagon};
 use sites::Spot;
 pub(crate) use sites::{Site, Terrain};
 pub(crate) use template::{Mirror, Turn};
@@ -351,16 +351,16 @@ impl Builder {
     }
 
     /// Builds what belongs into one new chunk.
-    pub(crate) fn raise(&self, chunk: Chunk, sites: &[Arc<Site>]) -> (Chunk, Vec<Newborn>) {
+    pub(crate) fn raise(&self, chunk: Chunk, sites: &[Arc<Site>]) -> (Chunk, Arrivals) {
         let key = (chunk.x, chunk.z);
         let bare = chunk.clone();
         let Some(mut canvas) = self.canvas([chunk]) else {
-            return (bare, Vec::new());
+            return (bare, Arrivals::default());
         };
         for site in sites {
             if let Err(error) = canvas.raise(site) {
                 tracing::warn!(structure = site.name, chunk = ?key, %error, "Could not build a structure");
-                return (bare, Vec::new());
+                return (bare, Arrivals::default());
             }
         }
         let built = canvas.chunks.remove(&key);

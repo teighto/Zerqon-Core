@@ -4359,6 +4359,9 @@ mod attributes;
 #[path = "fixtures/falls.rs"]
 mod falls;
 
+#[path = "fixtures/vehicles.rs"]
+mod vehicles;
+
 #[path = "fixtures/chunks.rs"]
 mod chunks;
 #[path = "fixtures/structures.rs"]

@@ -173,7 +173,7 @@ impl State<'_> {
             .unwrap_or(0)
     }
     /// Water in this cell: whether it is a source.
-    fn water(self) -> Option<bool> {
+    pub fn water(self) -> Option<bool> {
         match short(self) {
             "water" => Some(self.property("level") == Some("0")),
             "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" | "bubble_column" => Some(true),
@@ -882,7 +882,7 @@ pub(super) fn after_place<V: BlockView>(
             let shape = state.property("shape").ok_or(Error::Properties)?;
             Rail::load(reads, ctx.at)?
                 .ok_or(BuildError::Invalid)?
-                .place(reads, shape)?;
+                .place(reads, shape, false)?;
         }
         "MossyCarpet" if gives_way(reads.get(above)?, ctx) => {
             let top = catalog.resolve(
@@ -2194,6 +2194,27 @@ fn wall_update<V: BlockView>(
     wall_shape(reads.catalog, state.id(), joined, above)
 }
 
+/// Only plain rails with exactly three neighbors turn.
+pub(super) fn turn_rail<V: BlockView>(
+    reads: &mut Reads<'_, V>,
+    at: Position,
+    powered: bool,
+) -> Result<(), BuildError> {
+    let Some(rail) = Rail::load(reads, at)?.filter(|rail| !rail.straight) else {
+        return Ok(());
+    };
+    let mut neighbors = 0;
+    for side in Direction::HORIZONTAL {
+        neighbors += usize::from(Rail::near(reads, step(at, side)?)?.is_some());
+    }
+    if neighbors != 3 {
+        return Ok(());
+    }
+    let shape = reads.get(at)?.property("shape").ok_or(Error::Properties)?;
+    let shape = shape.to_owned();
+    rail.place(reads, &shape, powered)
+}
+
 /// One rail and the cells that it leads to.
 struct Rail {
     at: Position,
@@ -2353,6 +2374,7 @@ impl Rail {
         mut self,
         reads: &mut Reads<'_, V>,
         shape: &str,
+        powered: bool,
     ) -> Result<(), BuildError> {
         let mut open = [false; 4];
         for (index, side) in Direction::HORIZONTAL.into_iter().enumerate() {
@@ -2371,7 +2393,13 @@ impl Rail {
             _ => initial,
         };
         if !self.straight && along && across {
-            shape = if south && east {
+            shape = if powered && north && west {
+                "north_west"
+            } else if powered && north && east {
+                "north_east"
+            } else if powered && south && west {
+                "south_west"
+            } else if south && east {
                 "south_east"
             } else if south && west {
                 "south_west"

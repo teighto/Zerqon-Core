@@ -39,8 +39,8 @@ fn nearest(land: &Generator, shelf: &Shelf, name: &str) -> Option<Arc<Site>> {
 fn built(land: &Generator, shelf: &Shelf, site: &Site) -> (BTreeMap<(i32, i32), Chunk>, usize) {
     let mut born = 0;
     let chunks = site.chunks().map(|(x, z)| {
-        let (chunk, mobs) = land.generate(x, z, &shelf.data);
-        born += mobs.len();
+        let (chunk, arrivals) = land.generate(x, z, &shelf.data);
+        born += arrivals.mobs.len();
         ((x, z), chunk)
     });
     (chunks.collect(), born)
@@ -387,7 +387,7 @@ fn rails_follow_their_corridor() {
     let shelf = shelf();
     let land = overworld(&shelf);
     let builder = land.builder().unwrap();
-    let (mut rails, mut planks) = (0, 0);
+    let (mut rails, mut planks, mut carts) = (0, 0, 0);
     for seed in 0..4 {
         let view = land.land(&shelf.data);
         let site = builder
@@ -399,6 +399,13 @@ fn rails_follow_their_corridor() {
             .map(|(x, z)| land.generate(x, z, &shelf.data).0);
         let mut canvas = builder.canvas(bare).unwrap();
         canvas.raise(&site).unwrap();
+        for wagon in &canvas.born.carts {
+            let cart = wagon.build(&shelf.items).unwrap();
+            assert!(cart.slots.iter().flatten().count() > 1);
+            assert_eq!(canvas.key(wagon.at), Some("minecraft:rail"));
+            carts += 1;
+        }
+        let stands = |at| canvas.born.carts.iter().any(|wagon| wagon.at == at);
         for piece in &site.pieces {
             let [x, _, z] = [0, 1, 2].map(|axis| piece.bounds.max[axis] - piece.bounds.min[axis]);
             for at in cells(&piece.bounds) {
@@ -406,7 +413,7 @@ fn rails_follow_their_corridor() {
                     .block(at)
                     .and_then(|id| shelf.blocks.state(id).ok())
                     .unwrap();
-                if state.key() == "minecraft:rail" {
+                if state.key() == "minecraft:rail" && !stands(at) {
                     let shape = if x > z { "east_west" } else { "north_south" };
                     assert_eq!(state.property("shape"), Some(shape));
                     rails += 1;
@@ -416,6 +423,7 @@ fn rails_follow_their_corridor() {
         }
     }
     assert!(rails > 20 && planks > 50, "{rails} {planks}");
+    assert!(carts > 0);
 }
 
 #[test]

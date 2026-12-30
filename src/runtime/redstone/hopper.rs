@@ -17,6 +17,8 @@ use zerqon_world::{ChunkKey, ChunkWrite, CommitError, DropWrite};
 
 const HOPPER: &str = "minecraft:hopper";
 const HOPPER_BUDGET: Duration = Duration::from_millis(20);
+/// Carts take in items this often, and as many at once.
+pub(crate) const CART_TICKS: u64 = 2;
 
 #[derive(Default)]
 pub(super) struct Index {
@@ -143,6 +145,15 @@ pub(super) struct Transfer<'a> {
     pub containers: BTreeMap<Pos, Container>,
     received: BTreeSet<Pos>,
     sent: BTreeSet<Pos>,
+    /// Cells with a cart or boat that holds items, and the name under which
+    /// `containers` has it.
+    holds: BTreeMap<Pos, Pos>,
+    vehicles: BTreeMap<Pos, DropKey>,
+}
+
+/// Containers of vehicles stand far below every world.
+fn berth(index: usize) -> Pos {
+    [index as i32, -2_000_000, 0]
 }
 
 impl<'a> Transfer<'a> {
@@ -162,7 +173,52 @@ impl<'a> Transfer<'a> {
             containers: BTreeMap::new(),
             received: BTreeSet::new(),
             sent: BTreeSet::new(),
+            holds: BTreeMap::new(),
+            vehicles: BTreeMap::new(),
         }
+    }
+
+    /// Lets carts and boats take part, found by the cells that they touch.
+    pub(super) fn admit(&mut self, lease: &DropLease, found: Vec<(DropKey, Vec<Pos>)>) {
+        for (key, cells) in found {
+            let Some((vehicle, _)) = lease.vehicle(key) else {
+                continue;
+            };
+            let name = berth(self.vehicles.len());
+            self.vehicles.insert(name, key);
+            for cell in cells {
+                self.holds.entry(cell).or_insert(name);
+            }
+            self.containers.insert(
+                name,
+                Container {
+                    name: "vehicle".into(),
+                    slots: vehicle.slots.clone(),
+                    cooking: None,
+                    numbers: None,
+                    item: None,
+                    closed: 0,
+                    dirty: false,
+                },
+            );
+        }
+    }
+
+    /// The vehicle in a cell that has no container of its own.
+    pub(super) fn hold(&self, pos: Pos) -> Vec<Pos> {
+        self.holds.get(&pos).copied().into_iter().collect()
+    }
+
+    /// Takes the changed vehicles out again, before the blocks are stored.
+    pub(super) fn loaded(&mut self) -> Vec<(DropKey, Vec<Slot>)> {
+        let vehicles = std::mem::take(&mut self.vehicles);
+        vehicles
+            .into_iter()
+            .filter_map(|(name, key)| {
+                let held = self.containers.remove(&name)?;
+                held.dirty.then_some((key, held.slots))
+            })
+            .collect()
     }
 
     pub(super) fn state(&self, pos: Pos) -> Option<zerqon_blocks::State<'a>> {
@@ -481,7 +537,18 @@ impl World {
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let candidates = lease.hopper_candidates(&positions.iter().copied().collect());
-        let drop_keys: Vec<_> = candidates.values().copied().collect();
+        let beside = positions
+            .iter()
+            .flat_map(|&p| Direction::ALL.map(|side| step(p, side)))
+            .collect();
+        let holds = lease.holds_at(&beside);
+        let drop_keys: Vec<_> = candidates
+            .values()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .chain(holds.iter().map(|(key, _)| *key))
+            .collect();
         let reads = self.store.snapshot_domain(&keys, &[], &drop_keys)?;
         let chunks: BTreeMap<_, _> = reads
             .chunks
@@ -509,7 +576,9 @@ impl World {
                 .crowds
                 .lock()
                 .map_err(|_| "trapped chests poisoned")?;
+            let carts = self.redstone.carts.lock().map_err(|_| "carts poisoned")?;
             let inputs = power::Signals {
+                carts: &carts,
                 playing: &playing,
                 crowds: &crowds,
                 data: &self.data,
@@ -521,6 +590,7 @@ impl World {
             power::inhibited(blocks, &signals, self.dimension, &positions, inputs)
         };
         let mut transfer = Transfer::new(world, blocks, items, book, &chunks);
+        transfer.admit(&lease, holds);
         let mut item_writes = Vec::new();
         let mut collected = Vec::new();
         for p in positions {
@@ -540,7 +610,10 @@ impl World {
             if hopper.is_empty() {
                 continue;
             }
-            let out = transfer.open(step(p, face))?;
+            let mut out = transfer.open(step(p, face))?;
+            if out.is_empty() {
+                out = transfer.hold(step(p, face));
+            }
             transfer.move_one(&hopper, &out, face)?;
             if transfer.received.contains(&p) {
                 continue;
@@ -551,6 +624,10 @@ impl World {
                 .is_some_and(|s| menus::container_block(s.key()) || holder::piped(s.key()))
             {
                 let inlet = transfer.open(above)?;
+                transfer.move_one(&inlet, &hopper, Direction::Down)?;
+            } else if let inlet = transfer.hold(above)
+                && !inlet.is_empty()
+            {
                 transfer.move_one(&inlet, &hopper, Direction::Down)?;
             } else if let Some(&key) = candidates.get(&p)
                 && let Some((_, mut record, revision)) = lease.item(key)
@@ -571,7 +648,26 @@ impl World {
                 collected.push((key, next));
             }
         }
-        self.store_containers(transfer, &reads, &item_writes, |revision| {
+        self.store_exchange(transfer, &reads, item_writes, collected, lease)
+    }
+
+    /// Commits containers, vehicles and lying items together.
+    fn store_exchange(
+        &self,
+        mut transfer: Transfer<'_>,
+        reads: &zerqon_world::DomainSnapshot,
+        mut item_writes: Vec<DropWrite>,
+        collected: Vec<(DropKey, Option<crate::drop_record::DropRecord>)>,
+        mut lease: DropLease,
+    ) -> Result<()> {
+        let loaded = transfer.loaded();
+        for (key, slots) in &loaded {
+            item_writes.push(lease.load_hold(*key, slots)?);
+        }
+        self.store_containers(transfer, reads, &item_writes, |revision| {
+            for (key, slots) in loaded {
+                lease.publish_hold(key, slots, revision)?;
+            }
             if collected.is_empty() {
                 Ok(())
             } else {
@@ -579,6 +675,195 @@ impl World {
             }
         })
         .map(|_| ())
+    }
+
+    /// Carts with hoppers take in items from above and around.
+    pub(crate) async fn tick_hopper_carts(self: &Arc<Self>, state: &State) -> Result<()> {
+        let (Some(items), Some(inventories), Some(drops)) = (
+            state.items.clone(),
+            state.inventories.as_ref(),
+            state.drops_in(self.dimension),
+        ) else {
+            return Ok(());
+        };
+        let mut carts = drops.hungry_carts().await;
+        if carts.is_empty() {
+            return Ok(());
+        }
+        // Take turns when there are more than one commit can hold.
+        carts.sort_by_key(|(key, _)| *key);
+        let data = inventories.crafting();
+        let mut columns = BTreeSet::new();
+        let mut group = Vec::new();
+        let mut groups = Vec::new();
+        for (key, at) in carts {
+            let cell = at.map(|v| v.floor() as i32);
+            for (dx, dz) in [(-2, -2), (-2, 2), (2, -2), (2, 2)] {
+                columns.insert(column([cell[0] + dx, cell[1], cell[2] + dz]));
+            }
+            if columns.len() > crate::runtime::bulk::MAX_EDIT_CHUNKS && !group.is_empty() {
+                groups.push(std::mem::take(&mut group));
+                columns.clear();
+            }
+            group.push(key);
+        }
+        groups.push(group);
+        let started = Instant::now();
+        for group in groups {
+            if started.elapsed() >= HOPPER_BUDGET {
+                break;
+            }
+            let lease = drops.reserve().await?;
+            let gameplay = Arc::clone(&self.gameplay).write_owned().await;
+            let world = Arc::clone(self);
+            let (items, data) = (Arc::clone(&items), Arc::clone(&data));
+            self.execute(move || {
+                let _gameplay = gameplay;
+                world.feed_carts(group, &items, &data.cooking, lease)
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    fn feed_carts(
+        &self,
+        carts: Vec<DropKey>,
+        items: &ItemCatalog,
+        book: &CookingBook,
+        lease: DropLease,
+    ) -> Result<()> {
+        self.check_available()?;
+        let Some(blocks) = self.redstone.rules.get() else {
+            return Ok(());
+        };
+        let loaded = self.chunk_index()?;
+        // Nothing is read from the disk unless something lies or stands there.
+        let mut hungry = Vec::new();
+        let mut keys = BTreeSet::new();
+        let mut above = BTreeSet::new();
+        let mut lying = BTreeSet::new();
+        for key in carts {
+            let Some((vehicle, _)) = lease.vehicle(key) else {
+                continue;
+            };
+            let [x, y, z] = vehicle.position;
+            let cell = [x, y + 1.5, z].map(|v| v.floor() as i32);
+            let Some(over) = loaded
+                .get(&column(cell))
+                .and_then(|chunk| block(chunk, cell))
+                .and_then(|id| blocks.state(StateId(id)).ok())
+            else {
+                continue;
+            };
+            let body = vehicle.bounds();
+            let container = menus::container_block(over.key()) || holder::piped(over.key());
+            let found = if container {
+                Vec::new()
+            } else {
+                lease.items_above(&body)
+            };
+            let vehicles = lease.holds_at(&BTreeSet::from([cell]));
+            if !container && found.is_empty() && vehicles.iter().all(|(other, _)| *other == key) {
+                continue;
+            }
+            for (dx, dz) in [(-2, -2), (-2, 2), (2, -2), (2, 2)] {
+                let p = [cell[0] + dx, cell[1], cell[2] + dz];
+                if loaded.contains_key(&column(p)) {
+                    keys.insert(menus::chunk_key(p));
+                }
+            }
+            above.insert(cell);
+            lying.extend(found.iter().copied());
+            hungry.push((key, cell, container, found));
+        }
+        drop(loaded);
+        if hungry.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<_> = keys.into_iter().collect();
+        let stripes: BTreeSet<_> = keys.iter().map(|k| stripe(k.x, k.z)).collect();
+        let _locks = stripes
+            .iter()
+            .map(|&i| self.stripes[i].lock().map_err(|_| "chunk lock poisoned"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut holds: BTreeMap<_, _> = lease.holds_at(&above).into_iter().collect();
+        for (key, ..) in &hungry {
+            holds.entry(*key).or_default();
+        }
+        let drop_keys: Vec<_> = lying.iter().chain(holds.keys()).copied().collect();
+        let reads = self.store.snapshot_domain(&keys, &[], &drop_keys)?;
+        let chunks: BTreeMap<_, _> = reads
+            .chunks
+            .iter()
+            .filter_map(|s| Some((s.key(), s.chunk()?.clone())))
+            .collect();
+        let world = self.store.uuid()?;
+        let mut transfer = Transfer::new(world, blocks, items, book, &chunks);
+        transfer.admit(&lease, holds.into_iter().collect());
+        let names: BTreeMap<_, _> = transfer
+            .vehicles
+            .iter()
+            .map(|(p, key)| (*key, *p))
+            .collect();
+        let mut item_writes = Vec::new();
+        let mut collected = Vec::new();
+        let mut taken = BTreeSet::new();
+        for (key, cell, container, found) in hungry {
+            let own = [names[&key]];
+            let inlet = if container {
+                transfer.open(cell)?
+            } else {
+                let other = transfer.hold(cell);
+                other.into_iter().filter(|name| *name != own[0]).collect()
+            };
+            if container || !inlet.is_empty() {
+                // One item for each tick since the last turn.
+                for _ in 0..CART_TICKS {
+                    transfer.sent.clear();
+                    transfer.received.clear();
+                    if !transfer.move_one(&inlet, &own, Direction::Down)? {
+                        break;
+                    }
+                }
+                continue;
+            }
+            for item in found {
+                let Some((_, mut record, revision)) = lease.item(item) else {
+                    continue;
+                };
+                let current = reads
+                    .drops
+                    .iter()
+                    .any(|read| read.key() == item && read.revision() == revision);
+                if !current || !taken.insert(item) {
+                    continue;
+                }
+                let mut left = Some(record.stack.clone());
+                while let Some(stack) = left.clone() {
+                    if !transfer.insert_whole(&own, Direction::Down, &stack)? {
+                        break;
+                    }
+                    left = minus_one(&stack)?;
+                }
+                if left.as_ref() == Some(&record.stack) {
+                    taken.remove(&item);
+                    continue;
+                }
+                let next = left.map(|stack| {
+                    record.stack = stack;
+                    record
+                });
+                let replacement = next.as_ref().map(|r| lease.encode(item, r)).transpose()?;
+                item_writes.push(DropWrite {
+                    key: item,
+                    replacement,
+                });
+                collected.push((item, next));
+                break;
+            }
+        }
+        self.store_exchange(transfer, &reads, item_writes, collected, lease)
     }
 
     /// Puts items into the slots of one block. Open menus show them on the next
@@ -717,7 +1002,7 @@ impl World {
                 Some(payload),
             )?;
         }
-        if changed.is_empty() {
+        if changed.is_empty() && item_writes.is_empty() {
             return Ok(false);
         }
         let writes: Vec<_> = changed

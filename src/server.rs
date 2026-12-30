@@ -479,6 +479,8 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             if let Some(mobs) = &state.mobs {
                 state.settle_mobs(mobs, drops).await?;
             }
+            let overworld = zerqon_world::Dimension::Overworld;
+            state.tick_vehicles(overworld, tick).await?;
             let candidates = drops.tick(tick).await?;
             for (uuid, id, key) in candidates {
                 state.pickup_item(uuid, id, key).await?;
@@ -520,6 +522,7 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
                 if let Some(mobs) = &realm.mobs {
                     state.settle_mobs(mobs, drops).await?;
                 }
+                state.tick_vehicles(realm.world.dimension, tick).await?;
                 for (uuid, id, key) in drops.tick(tick).await? {
                     state.pickup_item(uuid, id, key).await?;
                 }
@@ -632,6 +635,14 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             && !*state.shutdown.borrow()
         {
             failures.push(format!("{} gravity: {error}", world.dimension.key()));
+        }
+        if running
+            && !*state.shutdown.borrow()
+            && tick.is_multiple_of(crate::runtime::CART_TICKS)
+            && let Err(error) = world.tick_hopper_carts(&state).await
+            && !*state.shutdown.borrow()
+        {
+            failures.push(format!("{} hopper carts: {error}", world.dimension.key()));
         }
         if running
             && !*state.shutdown.borrow()

@@ -66,17 +66,44 @@ impl ItemEdit {
             })
             .collect::<std::result::Result<_, _>>()?;
         let mut player = io.lock_player()?;
-        let existing_key = if let ItemAction::Pickup(key) = &self.action {
-            Some(*key)
-        } else {
-            None
+        let cargo = match &next.menu {
+            Some(OpenMenu {
+                kind: MenuKind::Cargo { vehicle, .. },
+                ..
+            }) => Some(DropKey::new(*vehicle)),
+            _ => None,
         };
-        let mut reads = world.store.snapshot_domain(
-            &keys,
-            &[PlayerKey::new(self.key.uuid)],
-            existing_key.as_slice(),
-        )?;
+        let picked = match &self.action {
+            ItemAction::Pickup(key) => Some(*key),
+            _ => None,
+        };
+        // Records of items and vehicles that already exist.
+        let known_keys: Vec<_> = match &self.action {
+            ItemAction::Pickup(key)
+            | ItemAction::OpenCargo { vehicle: key }
+            | ItemAction::Stoke { vehicle: key, .. } => Some(*key),
+            _ => None,
+        }
+        .into_iter()
+        .chain(cargo)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+        let mut first_keys = known_keys.clone();
+        if matches!(self.action, ItemAction::Launch { .. }) {
+            first_keys.push(self.new_key);
+        }
+        let mut reads =
+            world
+                .store
+                .snapshot_domain(&keys, &[PlayerKey::new(self.key.uuid)], &first_keys)?;
         player.check_snapshot(&reads.players[0])?;
+        for read in &reads.drops {
+            let live = drops.vehicle(read.key()).map(|(_, revision)| revision);
+            if live.is_some_and(|revision| revision != read.revision()) {
+                return Err(CleanupError("Vehicle record differs from the live one".into()).into());
+            }
+        }
         let chunks: BTreeMap<_, _> = reads
             .chunks
             .iter()
@@ -134,7 +161,12 @@ impl ItemEdit {
                 && self
                     .rules
                     .as_ref()
-                    .is_some_and(|rules| menus::valid_blocks(menu, &chunks, rules));
+                    .is_some_and(|rules| menus::valid_blocks(menu, &chunks, rules))
+                && cargo.is_none_or(|key| {
+                    drops.vehicle(key).is_some_and(|(vehicle, _)| {
+                        crate::runtime::garage::within_reach(self.position.xyz, vehicle)
+                    })
+                });
             if !valid || matches!(&self.action, ItemAction::CloseCurrent) {
                 new_stacks.extend(menus::close_owned(&mut next, inventory.catalog(), true)?);
                 closed = true;
@@ -173,6 +205,9 @@ impl ItemEdit {
                     *power = world.beacons.levels(position);
                 }
                 menu.powers = beacon_powers(position, &chunks);
+            } else if let Some((vehicle, _)) = cargo.and_then(|key| drops.vehicle(key)) {
+                let contents = vehicle.slots.clone();
+                next.menu.as_mut().expect("active menu").contents = contents;
             } else if matches!(&menu.kind, MenuKind::Storage { .. }) {
                 let menu = next.menu.as_mut().expect("active menu");
                 let contents = menus::load_storage(
@@ -193,6 +228,7 @@ impl ItemEdit {
         let mut eaten = None;
         let mut used_bed = None;
         let mut chosen = None;
+        let mut stoked = None;
         let mut deeds = Vec::new();
         let known = world.players.known_recipes(self.key.uuid);
         let limited = world.players.rules.enabled(Rule::LimitedCrafting);
@@ -360,6 +396,60 @@ impl ItemEdit {
                 next.inventory.advance_state_id();
                 let revision = player.current().revision;
                 return Ok(player.prepare_after(next)?.publish(revision).enqueue()?);
+            }
+            ItemAction::OpenCargo { vehicle: key } => {
+                let Some((vehicle, _)) = drops.vehicle(*key) else {
+                    return Ok(());
+                };
+                let (block, _) = vehicle.kind.hold().ok_or("Nothing to open")?;
+                let kind = MenuKind::Cargo {
+                    vehicle: key.uuid,
+                    kind: vehicle.kind.key().into(),
+                    block: block.into(),
+                };
+                let id = next.menu_serial % 100 + 1;
+                let slots = vehicle.slots.clone();
+                let mut menu = OpenMenu::new(i32::from(id), kind, slots, &world.data)?;
+                menu.name = vehicle.name.clone();
+                new_stacks.extend(menus::close_owned(&mut next, inventory.catalog(), true)?);
+                next.menu_serial = id;
+                next.menu = Some(menu);
+            }
+            ItemAction::Launch {
+                vehicle,
+                hand,
+                expected,
+            } => {
+                let index = hand_slot(&next, *hand);
+                if next.inventory.slots()[index].as_ref() != Some(expected) {
+                    return Err("The item in this hand has changed".into());
+                }
+                if !policy.creative {
+                    use_up(&mut next, index, expected, inventory.catalog())?;
+                }
+                writes.push(drops.stage_vehicle(self.new_key, (**vehicle).clone())?);
+                let name = inventory.catalog().item(expected.item())?.key.clone();
+                deeds.push(Deed::Count("minecraft:used", name, 1));
+            }
+            ItemAction::Stoke { vehicle: key, hand } => {
+                let index = hand_slot(&next, *hand);
+                let held = next.inventory.slots()[index].clone();
+                let catalog = inventory.catalog();
+                let coal = match &held {
+                    Some(stack) => matches!(
+                        catalog.item(stack.item())?.key.as_str(),
+                        "minecraft:coal" | "minecraft:charcoal"
+                    ),
+                    None => false,
+                };
+                let Some((vehicle, burns)) = drops.stoked(*key, self.position.xyz, coal) else {
+                    return Ok(());
+                };
+                if let Some(stack) = held.filter(|_| burns && !policy.creative) {
+                    use_up(&mut next, index, &stack, catalog)?;
+                }
+                writes.push(drops.write_vehicle(*key, &vehicle)?);
+                stoked = Some((*key, vehicle));
             }
             ItemAction::OpenMenu { position } => {
                 if !menus::in_range(*position, self.position.xyz) {
@@ -671,7 +761,11 @@ impl ItemEdit {
                 let Some((_, mut record, revision)) = drops.item(*key) else {
                     return Ok(());
                 };
-                if revision != reads.drops[0].revision() {
+                if !reads
+                    .drops
+                    .iter()
+                    .any(|read| read.key() == *key && read.revision() == revision)
+                {
                     return Err(CleanupError(
                         "Item pickup revision differs from live simulation".into(),
                     )
@@ -766,6 +860,17 @@ impl ItemEdit {
             let (x, z) = (x.rem_euclid(16) as u8, z.rem_euclid(16) as u8);
             chunk.set_block_entity(x, y, z, Some(record))?;
         }
+        let mut loaded = None;
+        if let Some(menu) = &next.menu
+            && let MenuKind::Cargo { vehicle, .. } = &menu.kind
+        {
+            let key = DropKey::new(*vehicle);
+            let (vehicle, _) = drops.vehicle(key).ok_or("This vehicle is gone")?;
+            if vehicle.slots != menu.contents {
+                writes.push(drops.load_hold(key, &menu.contents)?);
+                loaded = Some((key, menu.contents.clone()));
+            }
+        }
         if new_stacks.len() + writes.len() + changed.len() + 1 > zerqon_world::MAX_DOMAIN_WRITES {
             return Err("Too many dropped stacks in one action".into());
         }
@@ -779,7 +884,7 @@ impl ItemEdit {
                     }
                 })
                 .collect();
-            drop_keys.extend(existing_key);
+            drop_keys.extend(&known_keys);
             reads =
                 world
                     .store
@@ -788,7 +893,7 @@ impl ItemEdit {
             if reads
                 .drops
                 .iter()
-                .any(|read| Some(read.key()) != existing_key && read.revision() != 0)
+                .any(|read| !known_keys.contains(&read.key()) && read.revision() != 0)
             {
                 return Err("New item identity already exists".into());
             }
@@ -958,7 +1063,13 @@ impl ItemEdit {
                 tracing::warn!(%error, "A container could not show that it moved");
             }
         }
-        if let Some(key) = existing_key {
+        if let Some((key, slots)) = loaded {
+            drops.publish_hold(key, slots, receipt.revision)?;
+        }
+        if let Some((key, vehicle)) = stoked {
+            drops.publish_vehicle(key, vehicle, receipt.revision);
+        }
+        if let Some(key) = picked {
             drops.publish_pickup(
                 key,
                 remainder,
@@ -967,11 +1078,33 @@ impl ItemEdit {
                 amount,
             )?;
         }
-        if writes.iter().any(|write| Some(write.key) != existing_key) {
+        if writes.iter().any(|write| !known_keys.contains(&write.key)) {
             drops.publish_new(receipt.revision)?;
         }
         Ok(())
     }
+}
+
+fn hand_slot(player: &crate::player_record::PlayerRecord, hand: zerqon_inventory::Hand) -> usize {
+    match hand {
+        zerqon_inventory::Hand::Main => 36 + usize::from(player.inventory.selected()),
+        zerqon_inventory::Hand::Off => 45,
+    }
+}
+
+/// Takes one item out of a slot.
+fn use_up(
+    player: &mut crate::player_record::PlayerRecord,
+    index: usize,
+    stack: &ItemStack,
+    catalog: &ItemCatalog,
+) -> Result<()> {
+    let left = match stack.count() {
+        1 => None,
+        count => Some(stack.with_count(count - 1)?),
+    };
+    player.inventory.set_slot(catalog, index as i16, left)?;
+    Ok(())
 }
 
 /// The statistic of a block that opens a menu.

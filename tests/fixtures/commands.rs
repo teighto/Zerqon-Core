@@ -67,7 +67,7 @@ pub(super) async fn wait_for(client: &mut Client, wanted: i32, part: &[u8]) {
 
 /// The server drops a silent player after half a minute, and nothing changes
 /// where nobody is. The player cannot be used after this.
-async fn answering(client: &mut Client, work: impl Future<Output = ()>) {
+pub(super) async fn answering(client: &mut Client, work: impl Future<Output = ()>) {
     tokio::pin!(work);
     loop {
         tokio::select! {

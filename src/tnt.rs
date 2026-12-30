@@ -574,7 +574,7 @@ impl TntService {
     ) -> Result<Ruins> {
         let rules = self.players.rules();
         let (breaks, decay) = match blast.source {
-            Source::Tnt => (true, rules.enabled(Rule::TntDecay)),
+            Source::Tnt | Source::Cart => (true, rules.enabled(Rule::TntDecay)),
             Source::Mob => (
                 rules.enabled(Rule::MobGriefing),
                 rules.enabled(Rule::MobDecay),
@@ -592,6 +592,7 @@ impl TntService {
             decay: decay.then_some(blast.power),
             drops: rules.enabled(Rule::BlockDrops),
             spare_containers: crowded,
+            spare_rails: blast.source == Source::Cart,
         };
         let area = Area::load(
             &self.world,
@@ -694,11 +695,17 @@ impl TntService {
             })
             .map(|other| other.id)
             .collect();
+        let vehicles = self
+            .drops
+            .as_ref()
+            .map(|(drops, _)| drops)
+            .filter(|drops| drops.has_vehicles());
         let damage = self
             .damage
-            .prepare_reaching(center, reach, !targets.is_empty())
+            .prepare_reaching(center, reach, !targets.is_empty() || vehicles.is_some())
             .await?;
         let changed = if edits.is_empty() {
+            drop(lease);
             0
         } else {
             let drops = lease
@@ -733,6 +740,9 @@ impl TntService {
         drop(live);
         self.detonated.fetch_add(1, Ordering::Relaxed);
         self.destroyed.fetch_add(changed as u64, Ordering::Relaxed);
+        if let Some(drops) = vehicles {
+            drops.blast(|bounds| damage.strength(bounds)).await?;
+        }
         self.damage.apply(damage).await?;
         Ok(Some(match ruins.silent {
             true => Burst::Silent,
@@ -868,6 +878,8 @@ enum Burst {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
     Tnt,
+    /// A minecart with TNT that somebody lit. It spares the rails.
+    Cart,
     Mob,
     /// Beds and respawn anchors.
     Block,

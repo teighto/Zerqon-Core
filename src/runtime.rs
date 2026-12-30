@@ -10,7 +10,7 @@ use crate::{
     player_inventory::{InventoryHandle, InventoryService},
     players::{EntityIds, Players},
     server::TickStats,
-    structures::{Builder, Newborn},
+    structures::{Arrivals, Builder, Newborn, Wagon},
 };
 use std::{
     collections::HashMap,
@@ -47,6 +47,7 @@ mod farming;
 mod feedback;
 mod fluids;
 pub(crate) mod forced;
+mod garage;
 mod gravity;
 mod hearths;
 pub mod java_host;
@@ -55,6 +56,7 @@ pub(crate) use journal::LOOK_TICKS;
 mod landing;
 mod lightning;
 mod redstone;
+pub(crate) use redstone::CART_TICKS;
 mod signs;
 mod spawn_guard;
 mod spawning;
@@ -1970,18 +1972,41 @@ impl World {
             .born
             .lock()
             .map_err(|_| "chunk list lock poisoned")?;
-        let count = list.len().min(most);
-        Ok(list.drain(..count).collect())
+        let count = list.mobs.len().min(most);
+        Ok(list.mobs.drain(..count).collect())
+    }
+
+    /// The carts of new structures whose chunk is loaded.
+    pub(crate) fn take_wagons(&self, most: usize) -> Result<Vec<Wagon>> {
+        let mut list = self
+            .new_chunks
+            .born
+            .lock()
+            .map_err(|_| "chunk list lock poisoned")?;
+        if list.carts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let loaded = self.chunk_index()?;
+        let mut taken = Vec::new();
+        list.carts.retain(|wagon| {
+            let [x, _, z] = wagon.at.map(|axis| axis.div_euclid(16));
+            let ready = taken.len() < most && loaded.contains_key(&(x, z));
+            if ready {
+                taken.push(*wagon);
+            }
+            !ready
+        });
+        Ok(taken)
     }
 
     pub(crate) fn has_newborn(&self) -> bool {
         self.new_chunks
             .born
             .lock()
-            .is_ok_and(|list| !list.is_empty())
+            .is_ok_and(|list| !list.mobs.is_empty())
     }
 
-    pub(crate) fn keep_newborn(&self, newborn: Vec<Newborn>) -> Result<()> {
+    pub(crate) fn keep_newborn(&self, newborn: Arrivals) -> Result<()> {
         let list = self.new_chunks.born.lock();
         let mut list = list.map_err(|_| "chunk list lock poisoned")?;
         enqueue(&mut list, newborn);
@@ -2482,7 +2507,7 @@ impl Generator {
         }
     }
     /// A new chunk with its structures, and the mobs that live in them.
-    pub(crate) fn generate(&self, x: i32, z: i32, data: &GameData) -> (Chunk, Vec<Newborn>) {
+    pub(crate) fn generate(&self, x: i32, z: i32, data: &GameData) -> (Chunk, Arrivals) {
         let land = self.land(data);
         let builder = self.builder();
         let sites = builder.map(|builder| builder.near(x, z, &land));
@@ -2498,7 +2523,7 @@ impl Generator {
         };
         match builder {
             Some(builder) if !sites.is_empty() => builder.raise(chunk, &sites),
-            _ => (chunk, Vec::new()),
+            _ => (chunk, Arrivals::default()),
         }
     }
     fn biome(&self, x: i32, z: i32, data: &GameData) -> i32 {
@@ -2633,10 +2658,13 @@ fn load_or_generate(
 const MAX_NEWBORN: usize = 4096;
 
 /// Those that have waited longest make room, because their chunk is far away by now.
-fn enqueue(list: &mut Vec<Newborn>, newborn: Vec<Newborn>) {
-    list.extend(newborn);
-    let excess = list.len().saturating_sub(MAX_NEWBORN);
-    list.drain(..excess);
+fn enqueue(list: &mut Arrivals, newborn: Arrivals) {
+    list.mobs.extend(newborn.mobs);
+    list.carts.extend(newborn.carts);
+    let excess = list.mobs.len().saturating_sub(MAX_NEWBORN);
+    list.mobs.drain(..excess);
+    let excess = list.carts.len().saturating_sub(MAX_NEWBORN);
+    list.carts.drain(..excess);
 }
 
 /// Chunks that nobody has seen before and that begin with animals.
@@ -2644,7 +2672,7 @@ struct NewChunks {
     seed: u64,
     list: Mutex<Vec<(i32, i32)>>,
     /// The inhabitants of new structures.
-    born: Mutex<Vec<Newborn>>,
+    born: Mutex<Arrivals>,
 }
 
 /// The same chunk always has the same luck, however often it is made.

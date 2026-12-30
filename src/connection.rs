@@ -1556,7 +1556,29 @@ async fn play(
                 {
                     return Err("invalid entity interaction".into());
                 }
-                if can_interact && let Some(mobs) = state.mobs_in(state.dimension_of(profile.uuid))
+                let actor = (profile.uuid, registration.id());
+                let vehicle = if can_interact {
+                    match output
+                        .wait(&mut play, state.use_vehicle(actor, target, hand, inventory))
+                        .await?
+                    {
+                        Ok(vehicle) => vehicle,
+                        Err(error) => {
+                            tracing::debug!(%error, "Vehicle interaction rejected");
+                            Some(false)
+                        }
+                    }
+                } else {
+                    None
+                };
+                if vehicle == Some(true) {
+                    state
+                        .players
+                        .swing(profile.uuid, registration.id(), hand, false)?;
+                }
+                if vehicle.is_none()
+                    && can_interact
+                    && let Some(mobs) = state.mobs_in(state.dimension_of(profile.uuid))
                 {
                     match mobs
                         .interact(profile.uuid, registration.id(), target, hand, inventory)
@@ -1579,6 +1601,36 @@ async fn play(
                         Err(error) => tracing::debug!(%error, "Entity interaction rejected"),
                     }
                 }
+            }
+            // A boat with the player at the oars has moved.
+            34 => {
+                let mut place = [0.0; 3];
+                for value in &mut place {
+                    *value = f64::from_be_bytes(take(&mut view, 8)?.try_into()?);
+                }
+                let yaw = f32::from_be_bytes(take(&mut view, 4)?.try_into()?);
+                let pitch = f32::from_be_bytes(take(&mut view, 4)?.try_into()?);
+                let on_ground = take(&mut view, 1)?[0] != 0;
+                let next = Position {
+                    xyz: place,
+                    yaw,
+                    pitch,
+                    on_ground,
+                };
+                if !view.is_empty() || !world_view::valid_position(next) {
+                    return Err("invalid vehicle movement".into());
+                }
+                if can_interact {
+                    registration.steer((place, [yaw % 360.0, pitch % 360.0]))?;
+                }
+            }
+            35 => {
+                let paddles = take(&mut view, 2)?;
+                let paddles = [paddles[0] != 0, paddles[1] != 0];
+                if !view.is_empty() {
+                    return Err("invalid paddle packet".into());
+                }
+                registration.paddle(paddles)?;
             }
             12 => {
                 let action = get_varint(&mut view)?;
@@ -2069,6 +2121,32 @@ async fn play(
                 if can_interact
                     && play.inventory_count <= 64
                     && meal.is_none()
+                    && state.holds_vehicle(inventory, hand, true)?
+                {
+                    let actor = (profile.uuid, registration.id());
+                    let result = output
+                        .wait(
+                            &mut play,
+                            state.place_boat(actor, inventory, hand, [yaw, pitch]),
+                        )
+                        .await?;
+                    if matches!(result, Ok(true)) {
+                        state
+                            .players
+                            .swing(profile.uuid, registration.id(), hand, false)?;
+                    }
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        sequence as u32,
+                        result.map(|_| ()),
+                    )?;
+                    continue;
+                }
+                if can_interact
+                    && play.inventory_count <= 64
+                    && meal.is_none()
                     && let Some(stack) = inventory.held_stack(hand)?
                     && inventory.item_key(&stack)? == "minecraft:sulfur_cube_bucket"
                     && let Some(mobs) = state.mobs_in(dimension)
@@ -2374,6 +2452,27 @@ async fn play(
                             Err(error) => Err(error),
                         }
                     }
+                } else if mode.builds() && state.holds_vehicle(inventory, request.hand, false)? {
+                    let hand = request.hand;
+                    let at = [request.block.x, request.block.y, request.block.z];
+                    let actor = (profile.uuid, registration.id());
+                    match output
+                        .wait(&mut play, state.place_cart(actor, inventory, hand, at))
+                        .await?
+                    {
+                        Ok(true) => {
+                            state
+                                .players
+                                .swing(profile.uuid, registration.id(), hand, false)?;
+                            Ok(())
+                        }
+                        Ok(false) => {
+                            output
+                                .wait(&mut play, edit(BlockInteraction::Place(request)))
+                                .await?
+                        }
+                        Err(error) => Err(error),
+                    }
                 } else if mode.builds()
                     && let Some(stack) = inventory.held_stack(request.hand)?
                     && zerqon_entities::MobKind::from_spawn_egg(&inventory.item_key(&stack)?)
@@ -2475,7 +2574,14 @@ async fn play(
                     )?;
                     // Mob combat and wear acquire their own gameplay readers.
                     drop(combat_guard);
-                    let landed = match pvp_hit {
+                    let struck = match pvp_hit {
+                        Some(landed) => Some(landed),
+                        None => {
+                            let actor = (profile.uuid, registration.id());
+                            state.hit_vehicle(actor, target, &terrain).await?
+                        }
+                    };
+                    let landed = match struck {
                         Some(landed) => landed,
                         None => match state.mobs_in(state.dimension_of(profile.uuid)) {
                             Some(mobs) => {
@@ -2623,6 +2729,9 @@ async fn play(
                 if !view.is_empty() || !world_view::valid_position(next) {
                     return Err("invalid movement packet".into());
                 }
+                if can_interact && ride_along(registration, &mut play, next)? {
+                    continue;
+                }
                 if can_interact {
                     let current = [play.position.0, play.position.1, play.position.2];
                     let outside = world.existing_only()
@@ -2750,6 +2859,9 @@ async fn play(
                 };
                 if !view.is_empty() || !world_view::valid_position(next) {
                     return Err("invalid movement packet".into());
+                }
+                if can_interact && ride_along(registration, &mut play, next)? {
+                    continue;
                 }
                 if can_interact {
                     if verify_motion(&state, world, &mut play, profile, inventory, next.xyz, next)
@@ -3388,6 +3500,26 @@ async fn arrive(
         &play.loaded,
     ));
     Ok(())
+}
+
+/// Passengers only turn their heads. The vehicle decides where they are.
+fn ride_along(
+    registration: &crate::players::PlayerHandle,
+    play: &mut PlayState,
+    next: Position,
+) -> Result<bool> {
+    let Some(seat) = registration.seat()? else {
+        return Ok(false);
+    };
+    registration.move_to(Position {
+        xyz: seat.xyz,
+        on_ground: false,
+        ..next
+    })?;
+    play.position = (seat.xyz[0], seat.xyz[1], seat.xyz[2]);
+    play.rotation = (next.yaw, next.pitch);
+    play.motion.reset();
+    Ok(true)
 }
 
 async fn verify_motion(

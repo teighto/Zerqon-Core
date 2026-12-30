@@ -30,6 +30,17 @@ pub struct PreparedBlast {
 }
 
 impl PreparedBlast {
+    /// How hard this hits a body without armor.
+    pub(crate) fn strength(&self, body: &Aabb) -> f32 {
+        let [low, high] = [body.min, body.max];
+        let feet = [(low[0] + high[0]) / 2.0, low[1], (low[2] + high[2]) / 2.0];
+        let size = [high[0] - low[0], high[1] - low[1]];
+        self.view
+            .as_ref()
+            .and_then(|view| view.effect(self.center, feet, size, 0.0))
+            .map_or(0.0, |effect| effect.damage)
+    }
+
     pub(crate) fn tnt_impulse(&self, position: [f64; 3]) -> Option<[f64; 3]> {
         // Primed TNT is pushed from its feet, unlike living entities.
         self.view

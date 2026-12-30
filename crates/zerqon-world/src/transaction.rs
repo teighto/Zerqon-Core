@@ -360,7 +360,11 @@ impl Transactions {
         let db = Database::builder()
             .set_cache_size(16 * 1024 * 1024)
             .create_file(file)
-            .map_err(error)?;
+            .map_err(|cause| match cause {
+                // Another dimension of this world is still open.
+                redb::DatabaseError::DatabaseAlreadyOpen => WorldError::Locked,
+                cause => error(cause),
+            })?;
         let read = db.begin_read().map_err(error)?;
         let meta = read.open_table(META).map_err(error)?;
         let bytes = meta

@@ -94,6 +94,8 @@ pub(crate) struct Terms {
     pub drops: bool,
     /// Keeps chests whole, when there is no room for more items in the world.
     pub spare_containers: bool,
+    /// Keeps rails and what they lie on.
+    pub spare_rails: bool,
 }
 
 /// The cells that an explosion reaches.
@@ -190,10 +192,16 @@ impl Area {
         Hit { cells, broken }
     }
 
+    fn rail(&self, at: [i32; 3]) -> bool {
+        let state = self.block(at).map(|id| self.blocks.state(StateId(id)));
+        state.is_some_and(|state| state.is_ok_and(|state| state.tagged("rails")))
+    }
+
     fn breakable(&self, at: [i32; 3], terms: &Terms) -> bool {
         self.block(at).is_some_and(|state| {
             !self.data.is_air(state)
                 && !(terms.spare_containers && self.data.container_key(state).is_some())
+                && !(terms.spare_rails && (self.rail(at) || self.rail([at[0], at[1] + 1, at[2]])))
         })
     }
 

@@ -3,6 +3,7 @@ use super::{
     select::{Entity, Frame, View, eye_height, look, place, rotation},
     *,
 };
+use crate::vehicles::{Kind, Vehicle};
 use crate::{players::Position, world_view};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -188,13 +189,28 @@ impl State {
             }
             return Ok(());
         }
+        let vehicle = Kind::named(&subject.kind).is_some();
         if dimension != subject.dimension {
             return Err("Only players can be moved to another dimension yet".into());
+        }
+        if let Some(drops) = self.drops_in(dimension) {
+            if vehicle {
+                let place = |vehicle: &mut Vehicle| {
+                    vehicle.position = xyz;
+                    (vehicle.yaw, vehicle.pitch) = (yaw, pitch);
+                    Ok(())
+                };
+                if !drops.rewrite(subject.id, place).await? {
+                    return Err(format!("{} is gone", subject.name).into());
+                }
+                return Ok(());
+            }
+            drops.disembark(subject.uuid, None).await?;
         }
         let mobs = self
             .mobs_in(dimension)
             .filter(|mobs| mobs.contains(subject.id))
-            .ok_or("Only players and mobs can be moved yet")?;
+            .ok_or("Only players, mobs and vehicles can be moved yet")?;
         let edit = MobEdit {
             position: Some(xyz),
             rotation: Some([yaw, pitch]),
@@ -320,12 +336,18 @@ impl State {
                 pitch: 0.0,
                 size: [0.0; 2],
             });
+        } else if let Some(kind) = Kind::named(&format!("minecraft:{name}")) {
+            let drops = self.drops_in(dimension).ok_or("Vehicles unavailable")?;
+            drops.launch(Vehicle::new(kind, xyz, 0.0)).await?.0
         } else {
             let kind = MobKind::from_name(name).ok_or_else(|| {
                 let names = MobKind::ALL.map(|kind| &kind.identifier()["minecraft:".len()..]);
                 format!(
-                    "Supported entities: {}, tnt, lightning_bolt",
-                    names.join(", ")
+                    "Supported entities: {}, tnt, lightning_bolt, {}",
+                    names.join(", "),
+                    zerqon_entities::VEHICLES
+                        .map(|name| &name["minecraft:".len()..])
+                        .join(", ")
                 )
             })?;
             let mobs = self
@@ -338,6 +360,66 @@ impl State {
             .into_iter()
             .find(|entity| entity.id == id)
             .ok_or("Unable to summon entity")?)
+    }
+
+    pub(super) async fn ride_command(
+        &self,
+        source: CommandSource<'_>,
+        command: &Builtin,
+        args: &[String],
+    ) -> Result<Vec<String>> {
+        let (target, vehicle) = match args {
+            [target, word] if word == "dismount" => (target, None),
+            [target, word, vehicle] if word == "mount" => (target, Some(vehicle)),
+            _ => return usage(command),
+        };
+        let target = self.select_entity(source, target).await?;
+        let name = &target.name;
+        let drops = self
+            .drops_in(target.dimension)
+            .ok_or("Vehicles unavailable")?;
+        let current = drops.ridden_by(target.uuid).await;
+        let Some(vehicle) = vehicle else {
+            let mobs = self.mobs_in(target.dimension).map(|mobs| mobs.presences());
+            let mobs = mobs.transpose()?.unwrap_or_default();
+            if current.is_none() || !drops.disembark(target.uuid, Some(mobs)).await? {
+                return Err(format!("{name} is not riding any vehicle").into());
+            }
+            outcome(1);
+            return Ok(vec![format!("{name} stopped riding")]);
+        };
+        let vehicle = self.select_entity(source, vehicle).await?;
+        if vehicle.is_player() {
+            return Err("Players can't be ridden".into());
+        }
+        if vehicle.dimension != target.dimension {
+            return Err("Can't mount entity in different dimension".into());
+        }
+        if let Some(id) = current {
+            let found = self.entities_in(target.dimension).await?;
+            let found = found.into_iter().find(|entity| entity.id == id);
+            let vehicle = found.map_or_else(|| "a vehicle".to_owned(), |entity| entity.name);
+            return Err(format!("{name} is already riding {vehicle}").into());
+        }
+        if Kind::named(&vehicle.kind).is_none() {
+            return Err("Only minecarts and boats can be ridden yet".into());
+        }
+        let seated = if target.is_player() {
+            drops.embark(vehicle.id, target.uuid, target.id).await?
+        } else if Kind::named(&target.kind).is_some() {
+            false
+        } else {
+            let mobs = self.mobs_in(target.dimension);
+            mobs.is_some_and(|mobs| mobs.contains(target.id))
+                && drops
+                    .embark_mob(vehicle.id, (target.uuid, target.id))
+                    .await?
+        };
+        if !seated {
+            return Err(format!("{name} couldn't start riding {}", vehicle.name).into());
+        }
+        outcome(1);
+        Ok(vec![format!("{name} started riding {}", vehicle.name)])
     }
 
     pub(super) async fn spread_command(

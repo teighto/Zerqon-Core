@@ -17,6 +17,37 @@ pub use extra::{Extra, Offer, Trade};
 pub use husbandry::{AnimalAction, WOOL};
 mod navigation;
 pub use effects::MobEffect;
+/// Minecarts and boats, which the server moves itself.
+pub const VEHICLES: [&str; 27] = [
+    "minecraft:minecart",
+    "minecraft:chest_minecart",
+    "minecraft:hopper_minecart",
+    "minecraft:furnace_minecart",
+    "minecraft:tnt_minecart",
+    "minecraft:oak_boat",
+    "minecraft:spruce_boat",
+    "minecraft:birch_boat",
+    "minecraft:jungle_boat",
+    "minecraft:acacia_boat",
+    "minecraft:cherry_boat",
+    "minecraft:dark_oak_boat",
+    "minecraft:pale_oak_boat",
+    "minecraft:mangrove_boat",
+    "minecraft:poplar_boat",
+    "minecraft:oak_chest_boat",
+    "minecraft:spruce_chest_boat",
+    "minecraft:birch_chest_boat",
+    "minecraft:jungle_chest_boat",
+    "minecraft:acacia_chest_boat",
+    "minecraft:cherry_chest_boat",
+    "minecraft:dark_oak_chest_boat",
+    "minecraft:pale_oak_chest_boat",
+    "minecraft:mangrove_chest_boat",
+    "minecraft:poplar_chest_boat",
+    "minecraft:bamboo_raft",
+    "minecraft:bamboo_chest_raft",
+];
+
 pub use kind::{Category, MobKind, Motion, Shot, Temper};
 pub use navigation::Brain as NavigationState;
 mod physics;
@@ -568,8 +599,13 @@ pub struct EntityWorld {
     wanted: Vec<Wanted>,
     gifts: Vec<Gift>,
     busy: BTreeMap<i32, [f64; 3]>,
+    seats: BTreeMap<i32, [f64; 3]>,
 }
 impl EntityWorld {
+    /// Those that sit in something which moves them.
+    pub fn set_seats(&mut self, seats: BTreeMap<i32, [f64; 3]>) {
+        self.seats = seats;
+    }
     /// Those that stand still and look at somebody, as traders do.
     pub fn set_busy(&mut self, busy: BTreeMap<i32, [f64; 3]>) {
         self.busy = busy;
@@ -649,6 +685,7 @@ impl EntityWorld {
             wanted: Vec::new(),
             gifts: Vec::new(),
             busy: BTreeMap::new(),
+            seats: BTreeMap::new(),
         })
     }
     pub fn spawn(
@@ -1701,19 +1738,32 @@ impl EntityWorld {
                 mob.velocity[0] += -yaw.sin() * acceleration;
                 mob.velocity[2] += yaw.cos() * acceleration;
             }
-            if !dying {
+            let seat = self.seats.get(&mob.id).copied();
+            if !dying && seat.is_none() {
                 neighbors.push_apart(mob);
             }
             let grounded = mob.on_ground;
-            let failure = match physics::move_scaled_with_scratch(
-                mob.position,
-                mob.kind,
-                mob.scale(),
-                mob.velocity,
-                mob.on_ground,
-                world,
-                &mut self.physics,
-            ) {
+            let motion = if let Some(position) = seat {
+                mob.velocity = [0.0; 3];
+                mob.fall_distance = 0.0;
+                Ok(physics::Movement {
+                    position,
+                    displacement: [0.0; 3],
+                    collided: [false; 3],
+                    on_ground: true,
+                })
+            } else {
+                physics::move_scaled_with_scratch(
+                    mob.position,
+                    mob.kind,
+                    mob.scale(),
+                    mob.velocity,
+                    mob.on_ground,
+                    world,
+                    &mut self.physics,
+                )
+            };
+            let failure = match motion {
                 Ok(movement) => {
                     self.blocked.remove(&mob.id);
                     let hit = movement.collided;

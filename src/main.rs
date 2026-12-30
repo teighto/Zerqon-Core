@@ -84,6 +84,7 @@ mod tnt;
 mod tnt_packets;
 mod tnt_physics;
 mod updates;
+mod vehicles;
 mod world_generation;
 mod world_view;
 

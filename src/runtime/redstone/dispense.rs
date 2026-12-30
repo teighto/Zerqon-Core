@@ -11,6 +11,7 @@ use crate::{
     player_inventory::ranged::Recovery,
     players::throwables::{Kind as Thrown, level_event},
     runtime::stripe,
+    vehicles::{Kind as Craft, Vehicle},
 };
 use zerqon_blocks::{Bounds, State as Block};
 use zerqon_entities::MobKind;
@@ -32,6 +33,7 @@ enum Effect {
     Throw(Thrown),
     Tnt,
     Mob(MobKind),
+    Vehicle(Box<Vehicle>),
     /// A placed shulker box, which still needs the items of its item.
     Box(u32),
 }
@@ -135,6 +137,13 @@ impl<'a> Planner<'a> {
         let Some(target) = self.block(front) else {
             return eject;
         };
+        if let Some(kind) = Craft::named(key) {
+            let Some(mut vehicle) = self.launch(kind, front, face) else {
+                return eject;
+            };
+            vehicle.name = crate::carried::title(stack);
+            return used(Effect::Vehicle(Box::new(vehicle)));
+        }
         let change = |id: StateId| vec![(front, target.id().0, id.0)];
         match key {
             "minecraft:tnt" => used(Effect::Tnt),
@@ -264,6 +273,61 @@ impl<'a> Planner<'a> {
             }
             _ => eject,
         }
+    }
+
+    /// Where a cart or boat appears. Without a rail or water it is just an item.
+    fn launch(&self, kind: Craft, front: Pos, face: Direction) -> Option<Vehicle> {
+        let direction = vector(face);
+        let from = step(front, face.opposite());
+        let center = from.map(|v| f64::from(v) + 0.5);
+        let target = self.block(front)?;
+        let below = self.block(step(front, Direction::Down));
+        if kind.boat() {
+            let wet = |state: Block<'_>| state.water() == Some(true);
+            let up = if wet(target) {
+                1.0
+            } else if target.is_air() && below.is_some_and(wet) {
+                0.0
+            } else {
+                return None;
+            };
+            let far = 0.5625 + kind.size()[0] / 2.0;
+            let at = [
+                center[0] + direction[0] * far,
+                center[1] + direction[1] * 1.125 + up,
+                center[2] + direction[2] * far,
+            ];
+            let yaw = match face {
+                Direction::West => 90.0,
+                Direction::North => 180.0,
+                Direction::East => 270.0,
+                _ => 0.0,
+            };
+            return Some(Vehicle::new(kind, at, yaw));
+        }
+        let slope = |rail: Block<'_>| {
+            let shape = rail.property("shape");
+            shape.is_some_and(|shape| shape.starts_with("ascending"))
+        };
+        let up = if target.tagged("rails") {
+            if slope(target) { 0.6 } else { 0.1 }
+        } else if target.is_air()
+            && let Some(rail) = below.filter(|below| below.tagged("rails"))
+        {
+            if face != Direction::Down && slope(rail) {
+                -0.4
+            } else {
+                -0.9
+            }
+        } else {
+            return None;
+        };
+        let at = [
+            center[0] + direction[0] * 1.125,
+            center[1].floor() + direction[1] + up,
+            center[2] + direction[2] * 1.125,
+        ];
+        Some(Vehicle::new(kind, at, 0.0))
     }
 
     fn shot(&self, transfer: &mut Transfer<'_>, pos: Pos) -> Result<Option<Outcome>> {
@@ -436,7 +500,7 @@ impl World {
         for shot in fired {
             let launched = !matches!(
                 shot.effect,
-                Effect::None | Effect::Tnt | Effect::Mob(_) | Effect::Box(_)
+                Effect::None | Effect::Tnt | Effect::Mob(_) | Effect::Box(_) | Effect::Vehicle(_)
             );
             let (pos, face) = (shot.pos, shot.face);
             // The item is already spent, so a full world only loses the entity.
@@ -486,13 +550,21 @@ impl World {
             .map(|&i| self.stripes[i].lock().map_err(|_| "chunk lock poisoned"))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let drop_keys: Vec<_> = shots.iter().map(|_| DropKey::new(Uuid::new_v4())).collect();
-        let reads = self.store.snapshot_domain(&keys, &[], &drop_keys)?;
+        let fronts = shots.iter().map(|shot| step(shot.pos, shot.face)).collect();
+        let holds = lease.holds_at(&fronts);
+        let known: Vec<_> = drop_keys
+            .iter()
+            .copied()
+            .chain(holds.iter().map(|(key, _)| *key))
+            .collect();
+        let reads = self.store.snapshot_domain(&keys, &[], &known)?;
         let chunks: BTreeMap<_, _> = reads
             .chunks
             .iter()
             .filter_map(|s| Some((s.key(), s.chunk()?.clone())))
             .collect();
         let mut transfer = Transfer::new(self.store.uuid()?, blocks, items, book, &chunks);
+        transfer.admit(&lease, holds);
         let mut writes = Vec::new();
         let mut fired = Vec::new();
         for (shot, key) in shots.into_iter().zip(drop_keys) {
@@ -518,8 +590,17 @@ impl World {
                         && transfer.state(front).is_some_and(|s| {
                             menus::container_block(s.key()) || holder::piped(s.key())
                         });
-                    if facing_container {
-                        let targets = transfer.open(front)?;
+                    let hold = if dropper && !facing_container {
+                        transfer.hold(front)
+                    } else {
+                        Vec::new()
+                    };
+                    if facing_container || !hold.is_empty() {
+                        let targets = if facing_container {
+                            transfer.open(front)?
+                        } else {
+                            hold
+                        };
                         if !transfer.insert(&targets, shot.face, &one)? {
                             continue; // full: the item stays
                         }
@@ -552,7 +633,14 @@ impl World {
             own.dirty = true;
             fired.push(shot);
         }
+        let loaded = transfer.loaded();
+        for (key, slots) in &loaded {
+            writes.push(lease.load_hold(*key, slots)?);
+        }
         self.store_containers(transfer, &reads, &writes, |revision| {
+            for (key, slots) in loaded {
+                lease.publish_hold(key, slots, revision)?;
+            }
             lease.publish_new(revision)
         })?;
         Ok(fired)
@@ -602,6 +690,10 @@ impl World {
                 self.change_record(front, placed, move |_| Ok(record))
                     .await?;
                 Ok(())
+            }
+            Effect::Vehicle(vehicle) => {
+                let drops = state.drops_in(self.dimension).ok_or("missing drops")?;
+                drops.launch(*vehicle).await.map(|_| ())
             }
             Effect::Mob(kind) => {
                 let mobs = state.mobs_in(self.dimension).ok_or("missing mobs")?;

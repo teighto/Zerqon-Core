@@ -87,6 +87,21 @@ pub(super) enum ItemAction {
         hand: zerqon_inventory::Hand,
     },
     Pickup(DropKey),
+    /// Opens the hold of a minecart or a boat.
+    OpenCargo {
+        vehicle: DropKey,
+    },
+    /// Puts the vehicle in a hand into the world.
+    Launch {
+        vehicle: Box<crate::vehicles::Vehicle>,
+        hand: zerqon_inventory::Hand,
+        expected: zerqon_inventory::ItemStack,
+    },
+    /// Fuels a cart with a furnace, or only turns it around.
+    Stoke {
+        vehicle: DropKey,
+        hand: zerqon_inventory::Hand,
+    },
     Packet {
         id: i32,
         body: Vec<u8>,

@@ -38,8 +38,14 @@ pub enum RedstonePart {
     /// Powered shelves join their neighbors.
     Shelf,
     Daylight,
-    /// Wooden and stone plates. Weighted plates count entities and are not simulated.
+    /// Wooden and stone plates.
     Plate,
+    /// Golden and iron plates count what lies on them.
+    Weighted,
+    /// Rails that carts notice when they get power.
+    Track,
+    /// Gives a signal under a cart.
+    Detector,
 }
 
 impl State<'_> {
@@ -70,7 +76,10 @@ impl State<'_> {
             key if key.ends_with("_shelf") => Shelf,
             key if key.ends_with("copper_bulb") => Bulb,
             key if key.ends_with("_button") => Button,
-            key if key.ends_with("_pressure_plate") && !key.contains("_weighted_") => Plate,
+            "minecraft:rail" | "minecraft:powered_rail" | "minecraft:activator_rail" => Track,
+            "minecraft:detector_rail" => Detector,
+            key if key.contains("_weighted_pressure_plate") => Weighted,
+            key if key.ends_with("_pressure_plate") => Plate,
             key if key.ends_with("_door") => Door,
             key if key.ends_with("_trapdoor") || key.ends_with("_fence_gate") => Gate,
             _ => return None,
@@ -104,7 +113,7 @@ impl State<'_> {
     pub fn redstone_support(self) -> Option<Direction> {
         use RedstonePart::*;
         match self.redstone_part()? {
-            Wire | Repeater | Comparator | Plate => Some(Direction::Down),
+            Wire | Repeater | Comparator | Plate | Weighted => Some(Direction::Down),
             Torch => Some(
                 self.redstone_facing()
                     .map_or(Direction::Down, Direction::opposite),

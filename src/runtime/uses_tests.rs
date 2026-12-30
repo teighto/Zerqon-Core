@@ -71,7 +71,17 @@ impl Bench {
             }
         }
         if !item.is_empty() {
-            inventories.give(UUID, id, item, count).await.unwrap();
+            loop {
+                match inventories.give(UUID, id, item, count).await {
+                    Err(InventoryServiceError::RateLimited) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    result => {
+                        result.unwrap();
+                        break;
+                    }
+                }
+            }
         }
     }
 

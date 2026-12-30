@@ -76,6 +76,7 @@ fn compound<const N: usize>(fields: [(&str, Nbt); N]) -> Fields {
 struct Details {
     mobs: HashMap<i32, serde_json::Value>,
     items: HashMap<i32, crate::drop_record::DropRecord>,
+    vehicles: HashMap<i32, crate::vehicles::Vehicle>,
 }
 
 impl State {
@@ -251,6 +252,7 @@ impl State {
         }
         if let Some(drops) = self.drops_in(dimension) {
             details.items = drops.records().await;
+            details.vehicles = drops.vehicles().await;
         }
         Ok(details)
     }
@@ -296,6 +298,34 @@ impl State {
                 ("OnGround", Nbt::Byte(i8::from(record.on_ground))),
                 ("Motion", doubles(record.velocity)),
             ]));
+        }
+        if let Some(vehicle) = details.vehicles.get(&entity.id) {
+            use crate::vehicles::Body;
+            data.insert("Motion".into(), doubles(vehicle.velocity));
+            data.insert("OnGround".into(), Nbt::Byte(i8::from(vehicle.on_ground)));
+            match vehicle.kind.body() {
+                Body::FurnaceCart => {
+                    data.insert("Fuel".into(), Nbt::Short(vehicle.fuel as i16));
+                    data.insert("PushX".into(), Nbt::Double(vehicle.push[0]));
+                    data.insert("PushZ".into(), Nbt::Double(vehicle.push[1]));
+                }
+                Body::TntCart => {
+                    data.insert("fuse".into(), Nbt::Int(vehicle.fuse));
+                }
+                Body::HopperCart => {
+                    data.insert("Enabled".into(), Nbt::Byte(i8::from(vehicle.enabled)));
+                }
+                _ => {}
+            }
+            if vehicle.kind.hold().is_some() {
+                let items = self.items.as_ref().ok_or("Items are unavailable")?;
+                let held = vehicle.slots.iter().enumerate();
+                let held = held.filter_map(|(slot, stack)| Some((slot, stack.as_ref()?)));
+                let held = held
+                    .map(|(slot, stack)| Ok(slotted(item_text::to_nbt(stack, items)?, slot)))
+                    .collect::<Result<Vec<_>>>()?;
+                data.insert("Items".into(), Nbt::list(held));
+            }
         }
         if let Some(mob) = details.mobs.get(&entity.id) {
             for (field, name) in [
@@ -356,12 +386,77 @@ impl State {
         }
     }
 
+    /// Everything but the tags of a minecart or boat.
+    async fn vehicle_write(&self, entity: &Entity, fields: &[String], new: &Nbt) -> Result<()> {
+        let items = self.items.as_ref().ok_or("Items are unavailable")?;
+        let drops = self
+            .drops_in(entity.dimension)
+            .ok_or("Vehicles unavailable")?;
+        let change = |vehicle: &mut crate::vehicles::Vehicle| {
+            use crate::vehicles::Body;
+            let body = vehicle.kind.body();
+            for field in fields {
+                let value = new
+                    .get(field)
+                    .ok_or_else(|| format!("This server cannot remove {field} from entities"))?;
+                match field.as_str() {
+                    "Pos" => vehicle.position = numbers(value)?,
+                    "Motion" => vehicle.velocity = numbers(value)?,
+                    "Rotation" => {
+                        let [yaw, pitch] = numbers(value)?;
+                        (vehicle.yaw, vehicle.pitch) = (yaw as f32, pitch as f32);
+                    }
+                    "Fuel" if body == Body::FurnaceCart => {
+                        vehicle.fuel = number(value)?.clamp(0.0, 32767.0) as _;
+                    }
+                    "PushX" if body == Body::FurnaceCart => vehicle.push[0] = number(value)?,
+                    "PushZ" if body == Body::FurnaceCart => vehicle.push[1] = number(value)?,
+                    "fuse" if body == Body::TntCart => {
+                        vehicle.fuse = number(value)?.clamp(-1.0, 32767.0) as _;
+                    }
+                    "Enabled" if body == Body::HopperCart => {
+                        vehicle.enabled = number(value)? != 0.0;
+                    }
+                    "Items" if vehicle.kind.hold().is_some() => {
+                        vehicle.slots.fill(None);
+                        for item in value.items() {
+                            if let Some(place) = vehicle.slots.get_mut(slot(item)?) {
+                                *place = Some(item_text::from_nbt(item, items)?);
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            format!("This server cannot change {field} of entities yet").into()
+                        );
+                    }
+                }
+            }
+            Ok(())
+        };
+        if !drops.rewrite(entity.id, change).await? {
+            return Err(format!("{} is gone", entity.name).into());
+        }
+        Ok(())
+    }
+
     async fn entity_write(&self, entity: &Entity, old: &Nbt, new: &Nbt) -> Result<()> {
+        let vehicle = crate::vehicles::Kind::named(&entity.kind).is_some();
+        if vehicle {
+            let mut fields = changed(old, new);
+            fields.retain(|field| field != "Tags");
+            if !fields.is_empty() {
+                self.vehicle_write(entity, &fields, new).await?;
+            }
+        }
         let mut edit = MobEdit::default();
         let mut tags = None;
         let mut any = false;
         let mut stack = None;
         for field in changed(old, new) {
+            if vehicle && field != "Tags" {
+                continue;
+            }
             let Some(value) = new.get(&field) else {
                 return Err(format!("This server cannot remove {field} from entities").into());
             };
@@ -503,7 +598,8 @@ impl State {
             };
             mobs.edit_all(vec![entity.id], edit).await?;
         }
-        if entity.kind == "minecraft:item" {
+        let vehicle = crate::vehicles::Kind::named(&entity.kind).is_some();
+        if vehicle || entity.kind == "minecraft:item" {
             let drops = self.drops_in(entity.dimension).ok_or("Items unavailable")?;
             drops.remove(&[entity.id].into()).await?;
         }

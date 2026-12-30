@@ -23,6 +23,32 @@ pub(crate) fn taken(
             kept.push(ComponentValue::Container(packed));
         }
     }
+    with(stack, kept, catalog)
+}
+
+/// The item of something that had a name of its own.
+pub(crate) fn titled(
+    stack: ItemStack,
+    name: Option<serde_json::Value>,
+    catalog: &ItemCatalog,
+) -> Result<ItemStack> {
+    with(stack, name.map(named).into_iter().collect(), catalog)
+}
+
+/// The name that somebody gave to an item.
+pub(crate) fn title(stack: &ItemStack) -> Option<serde_json::Value> {
+    stack
+        .patch()
+        .added()
+        .values()
+        .find_map(|value| match value {
+            ComponentValue::CustomName(text) => Some(text.as_str().into()),
+            ComponentValue::RichName(_) => Some(value.to_json()),
+            _ => None,
+        })
+}
+
+fn with(stack: ItemStack, kept: Vec<ComponentValue>, catalog: &ItemCatalog) -> Result<ItemStack> {
     if kept.is_empty() {
         return Ok(stack);
     }
@@ -45,20 +71,15 @@ pub(crate) fn placed(
     catalog: &ItemCatalog,
 ) -> Result<Vec<u8>> {
     let mut slots: Vec<Slot> = vec![None; menus::container_slots(block)];
-    let mut name = None;
+    let name = title(stack);
     for value in stack.patch().added().values() {
-        match value {
-            ComponentValue::Container(packed) => {
-                for (slot, item) in slots.iter_mut().zip(packed) {
-                    *slot = item
-                        .as_ref()
-                        .map(|item: &PackedItem| item.unpack(catalog))
-                        .transpose()?;
-                }
+        if let ComponentValue::Container(packed) = value {
+            for (slot, item) in slots.iter_mut().zip(packed) {
+                *slot = item
+                    .as_ref()
+                    .map(|item: &PackedItem| item.unpack(catalog))
+                    .transpose()?;
             }
-            ComponentValue::CustomName(text) => name = Some(text.as_str().into()),
-            ComponentValue::RichName(_) => name = Some(value.to_json()),
-            _ => {}
         }
     }
     let progress = menus::fresh_progress(block);

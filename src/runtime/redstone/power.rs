@@ -4,12 +4,15 @@ use zerqon_blocks::State as Block;
 mod comparator;
 mod piston;
 mod shelf;
+mod track;
 pub(super) use comparator::{Signals, reads_container, sensed};
 
 /// How long a pressed button or plate stays down.
 pub(super) fn release_delay(block: Block<'_>) -> u64 {
     match block.key() {
+        key if key.ends_with("_weighted_pressure_plate") => 10,
         key if key.ends_with("_pressure_plate") => 20,
+        "minecraft:detector_rail" => 20,
         "minecraft:stone_button" | "minecraft:polished_blackstone_button" => 20,
         "minecraft:observer" | "minecraft:lectern" => 2,
         _ => 30,
@@ -40,7 +43,12 @@ fn output(state: Block<'_>, towards: Direction, strong: bool, dust: bool) -> u8 
     match state.redstone_part() {
         Some(Part::Block) if !strong => 15,
         Some(Part::Daylight) if !strong => level(state),
-        Some(Part::Lectern) if powered(state) && (!strong || towards == Direction::Down) => 15,
+        Some(Part::Lectern | Part::Detector)
+            if powered(state) && (!strong || towards == Direction::Down) =>
+        {
+            15
+        }
+        Some(Part::Weighted) if !strong || towards == Direction::Down => level(state),
         Some(Part::Lever | Part::Button | Part::Plate)
             if powered(state) && (!strong || state.redstone_support() == Some(towards)) =>
         {
@@ -280,6 +288,8 @@ impl<'a> Circuit<'a> {
                     | Part::Lever
                     | Part::Button
                     | Part::Plate
+                    | Part::Weighted
+                    | Part::Detector
                     | Part::Torch
                     | Part::Lectern
                     | Part::Jukebox
@@ -572,7 +582,19 @@ impl<'a> Circuit<'a> {
                 self.delayed(pos, state, "lit", on, if on { 0 } else { 4 })
             }
             Some(Part::Shelf) => self.shelf(pos, state),
-            Some(Part::Button | Part::Plate | Part::Lectern) if powered(state) => {
+            Some(Part::Track) => self.track(pos, state),
+            Some(Part::Weighted) if level(state) > 0 => {
+                if self.due.remove(&pos) == Some(state.id().0) {
+                    self.plan.transitions.insert(pos, None);
+                    let up = self.catalog.with_properties(state.id(), [("power", "0")])?;
+                    self.set(pos, up);
+                } else {
+                    let wait = (state.id().0, release_delay(state));
+                    self.plan.transitions.insert(pos, Some(wait));
+                }
+                Ok(())
+            }
+            Some(Part::Button | Part::Plate | Part::Lectern | Part::Detector) if powered(state) => {
                 self.delayed(pos, state, "powered", false, release_delay(state))
             }
             Some(Part::Tnt) => {

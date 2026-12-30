@@ -20,6 +20,9 @@ use uuid::Uuid;
 use zerqon_inventory::ItemCatalog;
 use zerqon_world::{DropKey, DropWrite};
 
+mod fleet;
+pub(crate) use fleet::{Presence, REACH};
+
 struct Item {
     id: i32,
     record: DropRecord,
@@ -32,12 +35,14 @@ struct Item {
 struct Live {
     items: BTreeMap<DropKey, Item>,
     visible: HashMap<(Uuid, i32), BTreeMap<DropKey, i32>>,
+    fleet: fleet::Fleet,
     bytes: usize,
     pickup_cursor: Option<DropKey>,
     hopper_cursor: Option<DropKey>,
 }
 pub struct ItemDrops {
     world: Arc<World>,
+    data: Arc<GameData>,
     players: WorldPlayers,
     catalog: Arc<ItemCatalog>,
     blocks: Arc<zerqon_blocks::Catalog>,
@@ -48,6 +53,8 @@ pub struct ItemDrops {
     memory: usize,
     live: Arc<Mutex<Live>>,
     count: AtomicUsize,
+    vehicles: AtomicUsize,
+    fleet_shown: std::sync::atomic::AtomicBool,
 }
 pub struct ItemConfig {
     pub maximum: usize,
@@ -62,6 +69,7 @@ pub(crate) struct DropLease {
     service: Arc<ItemDrops>,
     live: OwnedMutexGuard<Live>,
     staged: Vec<(DropKey, Item)>,
+    launched: Vec<(DropKey, fleet::Berth)>,
 }
 
 impl ItemDrops {
@@ -96,8 +104,13 @@ impl ItemDrops {
                     cursor=Some(snapshot.key());
                     if let Some(data)=snapshot.data() {
                         let cost=data.len().saturating_mul(2).saturating_add(4096);
-                        if live.items.len()>=maximum||live.bytes.saturating_add(cost)>memory {return Err("Saved item entities exceed configured count or memory limits; raise item limits without deleting the world".into());}
+                        if live.items.len()+live.fleet.len()>=maximum||live.bytes.saturating_add(cost)>memory {return Err("Saved item entities exceed configured count or memory limits; raise item limits without deleting the world".into());}
                         let stored=zerqon_world::DropData{chunk:snapshot.chunk().ok_or("Live item has no chunk index")?,data:Arc::clone(data)};
+                        if crate::vehicles::is_vehicle(&stored.data) {
+                            let vehicle=crate::vehicles::Vehicle::decode(&stored,world_id,snapshot.key(),&items)?;
+                            live.fleet.load(item_ids.next()?,snapshot.key(),vehicle,(snapshot.revision(),cost));live.bytes+=cost;
+                            continue;
+                        }
                         let record=DropRecord::decode(&stored,world_id,snapshot.key(),&items)?;
                         live.items.insert(snapshot.key(),Item{id:item_ids.next()?,record,revision:snapshot.revision(),dirty:false,cost,collector:0});live.bytes+=cost;
                     }
@@ -105,9 +118,10 @@ impl ItemDrops {
             }
             Ok(live)
         }).await?;
-        let count = live.items.len();
+        let (count, vehicles) = (live.items.len(), live.fleet.len());
         Ok(Arc::new(Self {
             world,
+            data,
             players,
             catalog,
             blocks,
@@ -118,12 +132,16 @@ impl ItemDrops {
             memory,
             live: Arc::new(Mutex::new(live)),
             count: AtomicUsize::new(count),
+            vehicles: AtomicUsize::new(vehicles),
+            fleet_shown: Default::default(),
         }))
     }
     /// Items on the ground as Bukkit plugins read them.
     pub(crate) async fn plugin_view(&self) -> Result<Vec<serde_json::Value>> {
         let live = self.live.lock().await;
-        live.items
+        let mut views = self.fleet_view(&live);
+        let items = live
+            .items
             .iter()
             .map(|(key, item)| {
                 let record = &item.record;
@@ -140,7 +158,9 @@ impl ItemDrops {
                     "item": crate::player_store::encode_stack(&stack, &self.catalog)?,
                 }))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        views.extend(items);
+        Ok(views)
     }
     /// Every lying item by its entity number.
     pub(crate) async fn records(&self) -> std::collections::HashMap<i32, DropRecord> {
@@ -179,6 +199,7 @@ impl ItemDrops {
             self.save_changes(live, gone)?;
             self.synchronize(live, &BTreeSet::new(), false)?;
         }
+        let count = count + Self::scrap(&mut lease, ids)?;
         Ok(count)
     }
     pub fn count(&self) -> usize {
@@ -194,6 +215,7 @@ impl ItemDrops {
             service: Arc::clone(self),
             live: Arc::clone(&self.live).lock_owned().await,
             staged: Vec::new(),
+            launched: Vec::new(),
         })
     }
     pub async fn tick(self: &Arc<Self>, tick: u64) -> Result<Vec<(Uuid, i32, DropKey)>> {
@@ -420,6 +442,8 @@ impl ItemDrops {
             .execute(move || {
                 let mut live = live;
                 service.world.check_health()?;
+                service.part_with_players(&mut live)?;
+                service.save_moved(&mut live)?;
                 service.save_dirty(&mut live)
             })
             .await
@@ -708,9 +732,7 @@ impl DropLease {
                 .len()
                 .saturating_mul(2)
                 .saturating_add(4096);
-            if self.live.items.len() >= self.service.maximum
-                || self.live.bytes.saturating_add(cost) > self.service.memory
-            {
+            if self.full(cost) {
                 return Ok(false);
             }
             let write = self.stage(key, record)?;
@@ -734,16 +756,21 @@ impl DropLease {
             .get(&key)
             .map(|item| (item.id, item.record.clone(), item.revision))
     }
+    /// Whether something of this size finds no room any more.
+    fn full(&self, cost: usize) -> bool {
+        let held = self.live.items.len() + self.live.fleet.len();
+        let items = self.staged.iter().map(|(_, item)| item.cost);
+        let vehicles = self.launched.iter().map(|(_, berth)| berth.cost);
+        held + self.staged.len() + self.launched.len() >= self.service.maximum
+            || self.live.bytes + items.chain(vehicles).sum::<usize>() + cost > self.service.memory
+    }
     pub fn stage(&mut self, key: DropKey, record: DropRecord) -> Result<DropWrite> {
         if self.live.items.contains_key(&key) || self.staged.iter().any(|(k, _)| *k == key) {
             return Err("duplicate item identity".into());
         }
         let data = record.encode(self.service.world_id, key, &self.service.catalog)?;
         let cost = data.data.len().saturating_mul(2).saturating_add(4096);
-        if self.live.items.len() + self.staged.len() >= self.service.maximum
-            || self.live.bytes + self.staged.iter().map(|(_, item)| item.cost).sum::<usize>() + cost
-                > self.service.memory
-        {
+        if self.full(cost) {
             return Err(ItemsFull.into());
         }
         self.staged.push((
@@ -768,6 +795,7 @@ impl DropLease {
             self.live.bytes += item.cost;
             self.live.items.insert(key, item);
         }
+        self.publish_launched(revision);
         self.service
             .count
             .store(self.live.items.len(), Ordering::Relaxed);

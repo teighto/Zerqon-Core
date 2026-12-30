@@ -9,12 +9,12 @@ use std::collections::{BTreeSet, HashMap};
 /// Hundredths of a block by the name of their statistic, and the jumps.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Tally {
-    ways: [i32; 7],
+    ways: [i32; 9],
     jumps: i32,
     pub wet: bool,
 }
 
-const WAYS: [&str; 7] = [
+const WAYS: [&str; 9] = [
     "walk_one_cm",
     "crouch_one_cm",
     "sprint_one_cm",
@@ -22,6 +22,8 @@ const WAYS: [&str; 7] = [
     "walk_under_water_one_cm",
     "walk_on_water_one_cm",
     "aviate_one_cm",
+    "minecart_one_cm",
+    "boat_one_cm",
 ];
 /// Longer steps are teleports.
 const STEP: f64 = 100.0;
@@ -64,6 +66,16 @@ impl Player {
         };
         let way = &mut self.tally.ways[way];
         *way = way.saturating_add((length * 100.0).round() as i32);
+    }
+
+    /// Hundredths of a block in a minecart or a boat.
+    pub(super) fn count_ride(&mut self, to: [f64; 3], boat: bool) {
+        let way = std::array::from_fn::<_, 3, _>(|axis| to[axis] - self.position.xyz[axis]);
+        let whole = way.iter().map(|step| step * step).sum::<f64>().sqrt();
+        if whole <= STEP {
+            let way = &mut self.tally.ways[if boat { 8 } else { 7 }];
+            *way = way.saturating_add((whole * 100.0).round() as i32);
+        }
     }
 
     pub(super) fn count_jump(&mut self) {

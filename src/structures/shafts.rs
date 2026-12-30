@@ -544,12 +544,18 @@ impl Digger<'_, '_> {
         Ok(())
     }
 
-    /// A chest stands where the official game has a minecart with one.
+    /// A minecart with a chest, on a rail of its own.
     fn chest(&mut self, at: Point) -> Result<()> {
         let below = [at[0], at[1] - 1, at[2]];
         if self.clip.contains(at) && self.open(at) && !self.open(below) {
-            self.canvas
-                .chest(at, "chests/abandoned_mineshaft", self.seed)?;
+            let along = at_place(at, self.seed ^ 1).below(2) == 0;
+            let shape = if along { "north_south" } else { "east_west" };
+            self.set(at, &format!("rail[shape={shape}]"))?;
+            self.canvas.born.carts.push(super::Wagon {
+                at,
+                table: "chests/abandoned_mineshaft",
+                seed: self.seed,
+            });
         }
         Ok(())
     }

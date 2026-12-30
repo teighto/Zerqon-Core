@@ -38,7 +38,8 @@ for name in UNRECORDED:
 
 GSON = ("google/gson", "686fad782d969d8f15c7581a5435a208b810caa7", "LICENSE", "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30")
 MUSL_RUNTIME = (
-    "https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT?id=0784374d561435f7c787a555aeab8ede699ed298",
+    # A mirror, because the project's own site refuses scripts. The checksum is that of the original.
+    "https://raw.githubusercontent.com/kraj/musl/0784374d561435f7c787a555aeab8ede699ed298/COPYRIGHT",
     "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af",
 )
 LICENSE_NAME = re.compile(r"^(LICENSE|LICENCE|COPYING|NOTICE|COPYRIGHT)([._-]|$)", re.I)

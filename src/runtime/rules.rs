@@ -28,6 +28,7 @@ impl Rule {
     pub(crate) const Nether: Self = Self::named("allow_entering_nether_using_portals");
     pub(crate) const BlockDrops: Self = Self::named("block_drops");
     pub(crate) const BlockDecay: Self = Self::named("block_explosion_drop_decay");
+    pub(crate) const EntityDrops: Self = Self::named("entity_drops");
     pub(crate) const Drowning: Self = Self::named("drowning_damage");
     pub(crate) const Fall: Self = Self::named("fall_damage");
     pub(crate) const Fire: Self = Self::named("fire_damage");

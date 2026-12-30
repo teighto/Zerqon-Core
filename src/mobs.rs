@@ -508,6 +508,35 @@ impl Mobs {
             .collect())
     }
 
+    /// Every living mob, as vehicles meet it.
+    pub(crate) fn presences(&self) -> Result<Vec<crate::item_drops::Presence>> {
+        let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
+        Ok(live
+            .engine
+            .entities()
+            .filter(|mob| mob.health > 0.0)
+            .map(|mob| crate::item_drops::Presence {
+                id: mob.id,
+                uuid: mob.uuid,
+                kind: mob.kind,
+                position: mob.position,
+                bounds: zerqon_entities::scaled_bounds(mob.position, mob.kind, mob.scale()),
+                yaw: mob.yaw,
+                animal: mob.kind.category() == zerqon_entities::Category::Creature,
+            })
+            .collect())
+    }
+
+    /// Mobs in vehicles stay in their seats.
+    pub(crate) fn set_seats(
+        &self,
+        seats: &std::collections::BTreeMap<i32, [f64; 3]>,
+    ) -> Result<()> {
+        let mut live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
+        live.engine.set_seats(seats.clone());
+        Ok(())
+    }
+
     pub fn blockers_near(&self, position: [f64; 3]) -> Result<Vec<zerqon_blocks::Aabb>> {
         let live = self.live.lock().map_err(|_| "mob state lock poisoned")?;
         let mut blockers = Vec::new();
@@ -847,7 +876,10 @@ impl Mobs {
                             changes.push(change);
                         }
                     }
-                    world.keep_newborn(later)?;
+                    world.keep_newborn(crate::structures::Arrivals {
+                        mobs: later,
+                        ..Default::default()
+                    })?;
                 }
                 // Animals of new land leave some room for all others.
                 if natural && !observers.is_empty() && live.engine.len() < capacity.div_ceil(4) * 3

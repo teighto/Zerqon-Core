@@ -265,6 +265,19 @@ impl Catalog {
         }
     }
 
+    /// How a junction of three rails lies when its power changes.
+    pub fn turn_rail(
+        &self,
+        view: &impl BlockView,
+        bounds: Bounds,
+        at: Position,
+        powered: bool,
+    ) -> Result<EditPlan, BuildError> {
+        let mut reads = Reads::new(self, view, bounds);
+        vanilla::turn_rail(&mut reads, at, powered)?;
+        Ok(reads.finish())
+    }
+
     pub fn plan_farm(
         &self,
         view: &impl BlockView,
@@ -999,7 +1012,11 @@ impl State<'_> {
         match component.key() {
             "minecraft:redstone_wire" => self.sturdy(face) || self.key() == "minecraft:hopper",
             "minecraft:redstone_torch" => self.sturdy_center(face),
-            _ if component.redstone_part() == Some(crate::RedstonePart::Plate) => {
+            _ if matches!(
+                component.redstone_part(),
+                Some(crate::RedstonePart::Plate | crate::RedstonePart::Weighted)
+            ) =>
+            {
                 self.sturdy(face) || self.sturdy_center(face)
             }
             _ => self.sturdy(face),

@@ -33,6 +33,12 @@ pub enum MenuKind {
         positions: Vec<[i32; 3]>,
         block: String,
     },
+    /// The hold of a minecart or a boat, which looks like that of a block.
+    Cargo {
+        vehicle: Uuid,
+        kind: String,
+        block: String,
+    },
     /// Shows the player's own slots, which are the same in every ender chest.
     EnderChest {
         position: [i32; 3],
@@ -78,6 +84,7 @@ impl OpenMenu {
                 .into_iter()
                 .collect(),
             MenuKind::Storage { positions, .. } => positions.clone(),
+            MenuKind::Cargo { .. } => Vec::new(),
         }
     }
     pub fn layout(&self) -> MenuLayout {
@@ -130,6 +137,13 @@ impl OpenMenu {
             MenuKind::Anvil { .. } => ("minecraft:anvil", "container.repair"),
             MenuKind::Crafting { .. } => ("minecraft:crafting", "container.crafting"),
             MenuKind::EnderChest { .. } => ("minecraft:generic_9x3", "container.enderchest"),
+            MenuKind::Cargo { block, .. } => {
+                if block == "minecraft:hopper" {
+                    ("minecraft:hopper", "")
+                } else {
+                    ("minecraft:generic_9x3", "")
+                }
+            }
             MenuKind::Storage { positions, block } => {
                 if block == "minecraft:brewing_stand" {
                     ("minecraft:brewing_stand", "container.brewing")
@@ -169,6 +183,10 @@ impl OpenMenu {
                 }
             }
         };
+        let title = match &kind {
+            MenuKind::Cargo { kind, .. } => format!("entity.{}", kind.replace(':', ".")),
+            _ => title.into(),
+        };
         Ok(Self {
             id,
             kind,
@@ -178,7 +196,7 @@ impl OpenMenu {
             menu_type: data
                 .menu_type(key)
                 .ok_or("Menu registry entry unavailable")?,
-            title: title.into(),
+            title,
             name: None,
             rename: None,
             offer: None,
@@ -429,7 +447,7 @@ pub fn open_packet(menu: &OpenMenu) -> Vec<u8> {
             Some(text) => crate::packets::text_component(text, &mut out),
             None => zerqon_inventory::encode_text(name, &mut out).expect("checked with the item"),
         }
-    } else if menu.title.starts_with("container.") {
+    } else if menu.title.starts_with("container.") || menu.title.starts_with("entity.") {
         // Clients show the name in their own language.
         let title = serde_json::json!({"translate": menu.title});
         zerqon_inventory::encode_text(&title, &mut out).expect("a short key always fits");
@@ -747,6 +765,7 @@ pub fn valid_blocks(
         MenuKind::Stonecutter { .. } => "minecraft:stonecutter",
         MenuKind::Crafting { .. } => "minecraft:crafting_table",
         MenuKind::EnderChest { .. } => ENDER_CHEST,
+        MenuKind::Cargo { .. } => return true,
         MenuKind::Storage { block, .. } | MenuKind::Anvil { block, .. } => block,
     };
     menu.positions().iter().all(|position| {

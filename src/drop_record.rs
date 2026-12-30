@@ -191,15 +191,7 @@ impl DropRecord {
     }
 
     fn chunk(&self) -> Result<ChunkKey, DropRecordError> {
-        if self.position.iter().any(|value| !value.is_finite())
-            || self.position[0].abs() > 30_000_000.0
-            || self.position[1].abs() > 20_000_000.0
-            || self.position[2].abs() > 30_000_000.0
-        {
-            return Err(DropRecordError::Invalid(
-                "drop position is outside core world bounds",
-            ));
-        }
+        let chunk = position_chunk(self.position)?;
         // This durable codec preserves finite motion exactly. It does not apply
         // Entity.load's NBT normalization (>10 per axis becomes zero).
         if self.velocity.iter().any(|value| !value.is_finite())
@@ -209,13 +201,25 @@ impl DropRecord {
                 "drop velocity or rotation is nonfinite",
             ));
         }
-        // Floor before division: dividing a negative subnormal first can
-        // underflow to -0 and incorrectly move the indexed entity into chunk 0.
-        Ok(ChunkKey::new(
-            (self.position[0].floor() as i32).div_euclid(16),
-            (self.position[2].floor() as i32).div_euclid(16),
-        ))
+        Ok(chunk)
     }
+}
+
+/// The chunk of an entity, if the place is inside the world.
+pub(crate) fn position_chunk([x, y, z]: [f64; 3]) -> Result<ChunkKey, DropRecordError> {
+    if ![x, y, z].iter().all(|value| value.is_finite())
+        || x.abs() > 30_000_000.0
+        || y.abs() > 20_000_000.0
+        || z.abs() > 30_000_000.0
+    {
+        return Err(DropRecordError::Invalid(
+            "drop position is outside core world bounds",
+        ));
+    }
+    // Floor before division: dividing a negative subnormal first can
+    // underflow to -0 and incorrectly move the indexed entity into chunk 0.
+    let column = |value: f64| (value.floor() as i32).div_euclid(16);
+    Ok(ChunkKey::new(column(x), column(z)))
 }
 
 fn validate_identity(world: Uuid, key: DropKey) -> Result<(), DropRecordError> {

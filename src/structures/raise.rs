@@ -11,6 +11,7 @@ use crate::{
     loot::{self, Dice},
     menus,
     nbt::Nbt,
+    vehicles::Vehicle,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
@@ -30,11 +31,47 @@ pub(crate) struct Newborn {
     pub craft: Option<u8>,
 }
 
+/// A minecart with a chest that a structure brings with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Wagon {
+    pub at: Point,
+    pub table: &'static str,
+    pub seed: u64,
+}
+
+/// Everything that comes with structures and is no block.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Arrivals {
+    pub mobs: Vec<Newborn>,
+    pub carts: Vec<Wagon>,
+}
+
+impl Arrivals {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.mobs.is_empty() && self.carts.is_empty()
+    }
+}
+
+impl Wagon {
+    /// The cart itself, with its items spread over the chest.
+    pub(crate) fn build(&self, items: &ItemCatalog) -> Result<Vehicle> {
+        let mut dice = at_place(self.at, self.seed);
+        let at = self.at.map(|axis| f64::from(axis) + 0.5);
+        let mut cart = Vehicle::new(crate::vehicles::Kind::CHEST_CART, at, 0.0);
+        fill(
+            &mut cart.slots,
+            roll(self.table, items, &mut dice)?,
+            &mut dice,
+        )?;
+        Ok(cart)
+    }
+}
+
 /// What a command changes in chunks that exist.
 pub(crate) struct Built {
     pub blocks: Vec<(Point, u32)>,
     pub records: Vec<(Point, u32, Vec<u8>)>,
-    pub born: Vec<Newborn>,
+    pub born: Arrivals,
 }
 
 /// The small things that `/place feature` knows.
@@ -70,7 +107,7 @@ pub(crate) struct Canvas<'a> {
     pub chunks: BTreeMap<(i32, i32), Chunk>,
     /// The ground before any building, one above the highest block.
     tops: BTreeMap<(i32, i32), [i32; 256]>,
-    pub born: Vec<Newborn>,
+    pub born: Arrivals,
     /// Every place that got a block.
     pub touched: HashSet<Point>,
     /// Blocks of drawn rooms, which join their neighbours in the end.
@@ -95,7 +132,7 @@ impl<'a> Canvas<'a> {
             world,
             chunks: BTreeMap::new(),
             tops: BTreeMap::new(),
-            born: Vec::new(),
+            born: Arrivals::default(),
             touched: HashSet::new(),
             drawn: Vec::new(),
         };
@@ -186,7 +223,7 @@ impl<'a> Canvas<'a> {
     }
 
     pub(super) fn inhabit(&mut self, kind: MobKind, [x, y, z]: Point) {
-        self.born.push(Newborn {
+        self.born.mobs.push(Newborn {
             kind,
             at: [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5],
             yaw: 0.0,
@@ -565,7 +602,7 @@ impl<'a> Canvas<'a> {
                 .and_then(|data| data.get("profession")?.text())
                 .and_then(crate::mobs::craft_number)
                 .filter(|craft| *craft != 0);
-            self.born.push(Newborn {
+            self.born.mobs.push(Newborn {
                 kind,
                 at,
                 yaw: (yaw + f32::from(piece.turn.0) * 90.0).rem_euclid(360.0),

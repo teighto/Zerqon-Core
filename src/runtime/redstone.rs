@@ -23,6 +23,8 @@ mod plates;
 mod power;
 mod sources;
 
+pub(crate) use hopper::CART_TICKS;
+
 type Pos = [i32; 3];
 type Key = (i32, i32);
 type Edit = (Pos, u32, u32);
@@ -175,6 +177,8 @@ pub(super) struct Queue {
     playing: Mutex<HashMap<Pos, u64>>,
     /// How many players look into each trapped chest.
     crowds: Mutex<HashMap<Pos, u8>>,
+    /// How full the carts on detector rails are.
+    carts: Mutex<HashMap<Pos, u8>>,
     detectors: Mutex<sources::Detectors>,
 }
 
@@ -382,9 +386,17 @@ impl Queue {
             }
             if matches!(
                 part,
-                Some(Part::Button | Part::Plate | Part::Observer | Part::Lectern)
+                Some(
+                    Part::Button
+                        | Part::Plate
+                        | Part::Weighted
+                        | Part::Detector
+                        | Part::Observer
+                        | Part::Lectern
+                )
             ) && let Ok(state) = blocks.state(StateId(new))
-                && state.property("powered") == Some("true")
+                && (state.property("powered") == Some("true")
+                    || state.property("power").is_some_and(|power| power != "0"))
             {
                 q.schedule(pos, new, power::release_delay(state));
             }
@@ -584,7 +596,9 @@ impl World {
                     .crowds
                     .lock()
                     .map_err(|_| "trapped chests poisoned")?;
+                let carts = world.redstone.carts.lock().map_err(|_| "carts poisoned")?;
                 let signals = power::Signals {
+                    carts: &carts,
                     playing: &playing,
                     crowds: &crowds,
                     data: &world.data,

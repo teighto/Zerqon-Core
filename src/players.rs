@@ -251,6 +251,9 @@ struct Player {
     invulnerable_until: std::time::Instant,
     spawn_revision: u64,
     sneaking: bool,
+    /// The pressed keys, as the client reports them.
+    keys: u8,
+    ride: Option<riding::Ride>,
     sprinting: bool,
     falling: bool,
     gliding: bool,
@@ -525,6 +528,7 @@ mod guard_hits;
 mod personal;
 mod plugin_view;
 pub(crate) mod ranged;
+pub(crate) mod riding;
 mod shield;
 mod tally;
 pub(crate) mod throwables;
@@ -1707,6 +1711,7 @@ impl Players {
             return Ok(false);
         };
         player.travel = dimension.filter(|dimension| *dimension != player.dimension);
+        player.ride = None;
         player.falling = false;
         player.gliding = false;
         player.position = position;
@@ -2392,6 +2397,8 @@ impl Players {
                 slayer: None,
                 camera: None,
                 sneaking: false,
+                keys: 0,
+                ride: None,
                 worn: Sheet::default(),
                 sheet: Sheet::default(),
                 told: Sheet::default(),
@@ -2578,6 +2585,7 @@ impl Players {
         // The connection is the sole reader until it drains this prefix.
         let before_change = outbound.len();
         player.dimension = dimension;
+        player.ride = None;
         player.travel = None;
         player.falling = false;
         player.gliding = false;
@@ -2653,6 +2661,7 @@ impl PlayerHandle {
             .get_mut(&self.uuid)
             .filter(|p| p.id == self.id)
             .ok_or(PlayerError::Unavailable)?;
+        player.keys = flags;
         player.sneaking = flags & 32 != 0;
         player.sprinting = flags & 64 != 0;
         if shared_flags(player) != player.flags_shown {
@@ -2701,6 +2710,7 @@ impl PlayerHandle {
             .spawn_revision
             .checked_add(1)
             .ok_or(PlayerError::Capacity)?;
+        player.ride = None;
         player.effects = Effects::default();
         player.death = DeathStage::default();
         player.gliding = false;
