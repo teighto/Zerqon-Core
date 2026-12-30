@@ -375,7 +375,7 @@ impl Arrow {
     }
 
     /// A player sends a fireball back. The answer is false for anything else.
-    fn deflect(&mut self, by: (Uuid, i32, &str), look: Point) -> bool {
+    fn deflect(&mut self, by: (Uuid, i32, &str), pvp: bool, look: Point) -> bool {
         let Some(shell) = &mut self.shell else {
             return false;
         };
@@ -388,7 +388,7 @@ impl Arrow {
         self.source = Source::Player {
             uuid: by.0,
             name: by.2.to_owned(),
-            pvp: true,
+            pvp,
         };
         self.age = 0;
         true
@@ -409,7 +409,9 @@ impl LiveMobs {
         &mut self,
         target: i32,
         by: (Uuid, i32, &str),
+        pvp: bool,
         [yaw, pitch]: [f32; 2],
+        reaches: impl Fn(Point) -> bool,
     ) -> Option<Dispatch> {
         let [yaw, pitch] = [yaw, pitch].map(|angle| f64::from(angle).to_radians());
         let look = [
@@ -418,7 +420,10 @@ impl LiveMobs {
             yaw.cos() * pitch.cos(),
         ];
         let arrow = self.arrows.iter_mut().find(|arrow| arrow.id == target)?;
-        if !arrow.viewers.contains(&(by.0, by.1)) || !arrow.deflect(by, look) {
+        if !arrow.viewers.contains(&(by.0, by.1))
+            || !reaches(arrow.position)
+            || !arrow.deflect(by, pvp, look)
+        {
             return None;
         }
         let motion = Bytes::from(entity_packets::entity_motion(target, look).ok()?);

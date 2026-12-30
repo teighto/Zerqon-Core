@@ -102,10 +102,9 @@ impl Fixture {
             .await
     }
 
-    pub(super) fn players_leave(&self, trader: i32, by: Uuid) {
-        self.state
-            .players
-            .tell_shop(trader, ShopNews::Closed { by });
+    pub(super) fn players_leave(&self, trader: i32, visit: u64) {
+        let news = ShopNews::Closed { visit };
+        self.state.players.stalls().tell(trader, news);
     }
 
     pub(super) fn mobs(&self) -> &Arc<Mobs> {

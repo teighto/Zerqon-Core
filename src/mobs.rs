@@ -76,7 +76,7 @@ pub(crate) use eggs::EggTarget;
 pub(crate) use projectiles::shells::{Burst, Tasks, Throw};
 use projectiles::{Arrow, shells::Range};
 pub(crate) use tending::Reply;
-pub(crate) use trading::ShopNews;
+pub(crate) use trading::{ShopNews, Stalls};
 
 /// Tells what a hit did to a mob, if it did anything.
 fn tell_hit(
@@ -1136,6 +1136,7 @@ impl Mobs {
         player_id: i32,
         target: i32,
         view: ChunkView,
+        pvp: bool,
     ) -> Result<bool> {
         let _serial = self.serial.lock().await;
         let gameplay = Arc::clone(&self.gameplay).read_owned().await;
@@ -1164,7 +1165,10 @@ impl Mobs {
                 if live.engine.get(target).is_none() {
                     let look = [attacker_position.yaw, attacker_position.pitch];
                     let by = (uuid, player_id, name.as_str());
-                    let returned = live.return_fireball(target, by, look);
+                    // A large fireball is one block wide and high.
+                    let returned = live.return_fireball(target, by, pvp, look, |at| {
+                        crate::combat::can_reach(&view, reach, eye, at, 1.0, 1.0)
+                    });
                     return Ok((returned.is_some(), returned.unwrap_or_default()));
                 }
                 if !live

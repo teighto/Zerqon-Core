@@ -114,19 +114,33 @@ async fn villagers_learn_a_trade_and_sell_until_nothing_is_left() {
         (trade.offers[0].uses, trade.restocks, trade.restocked),
         (0, 1, 20)
     );
-    assert!(
-        fixture
-            .mobs()
-            .open_shop(other, 9, id, &items, 21)
-            .unwrap()
-            .is_some()
-    );
+    let open = |now| fixture.mobs().open_shop(other, 9, id, &items, now);
+    let (first, _) = open(21).unwrap().unwrap();
+
+    // A sale that is known to the trader only later still counts for the next
+    // window, and a window of an earlier visit sells nothing.
+    let stalls = || state.players.stalls();
+    assert!(stalls().pay(id, first.visit));
+    assert!(open(22).unwrap().is_none());
+    let news = ShopNews::Sold {
+        by: other,
+        visit: first.visit,
+        lines: vec![0],
+    };
+    stalls().paid(id, Some(news));
+    let (second, _) = open(22).unwrap().unwrap();
+    assert_eq!(second.deals[0].uses, 1);
+    assert!(!stalls().pay(id, first.visit));
+    // The end of the first visit does not close the second one.
+    fixture.players_leave(id, first.visit);
+    assert!(open(23).unwrap().is_some());
+    assert!(!stalls().pay(id, second.visit));
 
     // An untrained villager forgets its work with the workplace, a trained
     // one keeps it.
     let air = blocks.resolve("minecraft:air", &BTreeMap::new()).unwrap();
     world.edit_blocks(vec![([3, 64, 1], air.0)]).await.unwrap();
-    fixture.players_leave(id, other);
+    fixture.players_leave(id, open(24).unwrap().unwrap().0.visit);
     fixture.mobs().mind_shops(&items, 30).unwrap();
     let trade = fixture.trade(id);
     assert_eq!((trade.craft != 0, trade.site), (trade.xp > 0, None));

@@ -346,7 +346,12 @@ impl ItemEdit {
             }
             ItemAction::Goods(goods) => {
                 let open = next.menu.as_mut().and_then(|menu| menu.market.as_mut());
-                let Some(open) = open.filter(|open| open.trader == goods.trader) else {
+                // After another sale these goods are old, and newer ones follow.
+                let same = |open: &&mut Box<zerqon_inventory::Market>| {
+                    (open.trader, open.visit, open.trades)
+                        == (goods.trader, goods.visit, goods.trades)
+                };
+                let Some(open) = open.filter(same) else {
                     return Ok(());
                 };
                 let hint = open.hint;
@@ -797,7 +802,10 @@ impl ItemEdit {
             }
         }
         let market = next.menu.as_mut().and_then(|menu| menu.market.as_mut());
-        let sold = market.map(|market| (market.trader, std::mem::take(&mut market.sold)));
+        let sold = market.map(|market| {
+            let lines = std::mem::take(&mut market.sold);
+            (market.trader, market.visit, lines)
+        });
         let menu = next.menu.clone();
         let prepared = player.prepare_after(next)?;
         let chunk_writes: Vec<_> = changed
@@ -807,14 +815,30 @@ impl ItemEdit {
                 replacement: Arc::new(chunk),
             })
             .collect();
+        let stalls = &world.players;
+        let sale = sold.as_ref().filter(|(_, _, lines)| !lines.is_empty());
+        if let Some((trader, visit, _)) = sale
+            && !stalls.stalls().pay(*trader, *visit)
+        {
+            return Err("This trader serves somebody else now".into());
+        }
         *phase = Phase::Committing;
-        let receipt = match world.store.commit_domain(
+        let committed = world.store.commit_domain(
             Uuid::new_v4(),
             &reads,
             &chunk_writes,
             std::slice::from_ref(prepared.write()),
             &writes,
-        ) {
+        );
+        if let Some((trader, visit, lines)) = sale {
+            let news = committed.is_ok().then(|| crate::mobs::ShopNews::Sold {
+                by: self.key.uuid,
+                visit: *visit,
+                lines: lines.clone(),
+            });
+            stalls.stalls().paid(*trader, news);
+        }
+        let receipt = match committed {
             Ok(receipt) => {
                 *phase = Phase::Committed;
                 receipt
@@ -844,20 +868,14 @@ impl ItemEdit {
         for deed in deeds {
             world.players.deeds.tell(self.key.uuid, deed);
         }
-        let by = self.key.uuid;
         let left = original_menu
             .as_ref()
-            .and_then(|menu| Some(menu.market.as_ref()?.trader));
-        let stays = sold.as_ref().map(|(trader, _)| *trader);
-        if let Some((trader, lines)) = sold.filter(|(_, lines)| !lines.is_empty()) {
-            world
-                .players
-                .tell_shop(trader, crate::mobs::ShopNews::Sold { by, lines });
-        }
-        if let Some(trader) = left.filter(|trader| stays != Some(*trader)) {
-            world
-                .players
-                .tell_shop(trader, crate::mobs::ShopNews::Closed { by });
+            .and_then(|menu| menu.market.as_ref())
+            .map(|market| (market.trader, market.visit));
+        let stays = sold.map(|(trader, visit, _)| (trader, visit));
+        if let Some((trader, visit)) = left.filter(|left| stays != Some(*left)) {
+            let news = crate::mobs::ShopNews::Closed { visit };
+            world.players.stalls().tell(trader, news);
         }
         let bundle = match (&self.action, rustle) {
             (ItemAction::EmptyBundle { .. }, _) => {

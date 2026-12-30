@@ -75,6 +75,10 @@ pub struct Market {
     pub hint: usize,
     /// Lines sold since the server looked last.
     pub sold: Vec<usize>,
+    /// Which opening of the shop this window belongs to.
+    pub visit: u64,
+    /// All sales of this window.
+    pub trades: u64,
 }
 
 impl Market {
@@ -147,6 +151,7 @@ impl Market {
             }
         }
         deal.uses += 1;
+        self.trades += 1;
         self.sold.push(index);
         Ok(())
     }

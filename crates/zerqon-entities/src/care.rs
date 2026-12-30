@@ -115,7 +115,7 @@ impl Mob {
                 if self.kind == MobKind::Mooshroom {
                     match item {
                         "minecraft:bowl" => return Some(Care::Stew),
-                        "minecraft:shears" => return Some(Care::Shear),
+                        "minecraft:shears" if !self.sheared => return Some(Care::Shear),
                         _ => {}
                     }
                 }
@@ -248,6 +248,11 @@ impl EntityWorld {
                 changes.push(status(16));
             }
             Care::Shear if mob.kind == MobKind::Mooshroom => {
+                // It becomes a cow in the next tick. Until then nobody gets
+                // more mushrooms from it.
+                if std::mem::replace(&mut mob.sheared, true) {
+                    return Err(EntityError::Missing);
+                }
                 let extra = super::Extra {
                     name: mob.extra.name.clone(),
                     persistent: mob.extra.persistent,

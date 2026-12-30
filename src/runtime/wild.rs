@@ -40,12 +40,13 @@ impl State {
         let Some((market, title)) = mobs.open_shop(uuid, session, trader, items, now)? else {
             return Ok(());
         };
+        let visit = market.visit;
         let market = Box::new(market);
         let open = mixed::ItemAction::Trade { market, title };
         let result = mixed::edit_item(self, uuid, session, None, open).await;
         if result.is_err() {
-            let closed = crate::mobs::ShopNews::Closed { by: uuid };
-            self.players.tell_shop(trader, closed);
+            let closed = crate::mobs::ShopNews::Closed { visit };
+            self.players.stalls().tell(trader, closed);
         }
         result
     }

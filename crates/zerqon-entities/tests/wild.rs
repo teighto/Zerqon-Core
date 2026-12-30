@@ -370,3 +370,20 @@ fn villagers_remember_who_hurt_them() {
     assert_eq!(world.trade_mut(2).unwrap().reputation(player), -125);
     assert_eq!(world.trade_mut(3).unwrap().reputation(player), 0);
 }
+
+#[test]
+fn a_mooshroom_gives_its_mushrooms_only_once() {
+    let mut world = EntityWorld::new(9, 64).unwrap();
+    let player = Uuid::from_u128(77);
+    add(&mut world, 1, MobKind::Mooshroom, [0.5, 64.0, 0.5]);
+    let care = |world: &EntityWorld| {
+        let mob = world.get(1).unwrap();
+        mob.care(player, "minecraft:shears", false)
+    };
+    assert_eq!(care(&world), Some(Care::Shear));
+    world.tend(1, player, &Care::Shear).unwrap();
+    assert_eq!(care(&world), None);
+    assert!(world.tend(1, player, &Care::Shear).is_err());
+    assert_eq!(world.take_gifts().len(), 1);
+    assert_eq!(world.take_wanted().len(), 1);
+}

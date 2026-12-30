@@ -2456,15 +2456,15 @@ async fn play(
                         world.nearby_chunks(play.position.0, play.position.2)?,
                         Arc::clone(state.blocks.as_ref().ok_or("block catalog unavailable")?),
                     );
+                    let pvp = state.properties.pvp
+                        && state
+                            .players
+                            .rules
+                            .enabled(crate::runtime::rules::Rule::Pvp);
                     let pvp_hit = state.players.attack_player(
                         (profile.uuid, registration.id()),
                         target,
-                        state.properties.pvp
-                            && !state.players.allies(profile.uuid, target)
-                            && state
-                                .players
-                                .rules
-                                .enabled(crate::runtime::rules::Rule::Pvp),
+                        pvp && !state.players.allies(profile.uuid, target),
                         &terrain,
                     )?;
                     // Mob combat and wear acquire their own gameplay readers.
@@ -2473,7 +2473,7 @@ async fn play(
                         Some(landed) => landed,
                         None => match state.mobs_in(state.dimension_of(profile.uuid)) {
                             Some(mobs) => {
-                                mobs.attack(profile.uuid, registration.id(), target, terrain)
+                                mobs.attack(profile.uuid, registration.id(), target, terrain, pvp)
                                     .await?
                             }
                             None => false,

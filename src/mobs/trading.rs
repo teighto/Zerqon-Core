@@ -66,8 +66,83 @@ fn craft_of(block: &str) -> Option<u8> {
 /// What happened at the counters since the last tick.
 #[derive(Clone, Debug)]
 pub(crate) enum ShopNews {
-    Sold { by: Uuid, lines: Vec<usize> },
-    Closed { by: Uuid },
+    Sold {
+        by: Uuid,
+        visit: u64,
+        lines: Vec<usize>,
+    },
+    Closed {
+        visit: u64,
+    },
+}
+
+/// Which windows may sell, and what they sold. Transactions of inventories
+/// look here, since they do not hold the lock of the mobs.
+#[derive(Debug, Default)]
+pub(crate) struct Stalls {
+    /// The visit that each trader serves.
+    serving: BTreeMap<i32, u64>,
+    /// Sales that are on their way to the disk.
+    paying: BTreeMap<i32, usize>,
+    news: Vec<(i32, ShopNews)>,
+    visits: u64,
+}
+
+impl Stalls {
+    pub(crate) fn tell(&mut self, trader: i32, news: ShopNews) {
+        self.news.push((trader, news));
+    }
+
+    /// Whether this window may sell. After it `paid` must follow.
+    pub(crate) fn pay(&mut self, trader: i32, visit: u64) -> bool {
+        let serves = self.serving.get(&trader) == Some(&visit);
+        if serves {
+            *self.paying.entry(trader).or_default() += 1;
+        }
+        serves
+    }
+
+    /// The end of a sale, with its lines if it came about.
+    pub(crate) fn paid(&mut self, trader: i32, sale: Option<ShopNews>) {
+        if let Some(count) = self.paying.get_mut(&trader) {
+            *count -= 1;
+            if *count == 0 {
+                self.paying.remove(&trader);
+            }
+        }
+        self.news.extend(sale.map(|sale| (trader, sale)));
+    }
+
+    /// Begins to serve somebody, unless a sale is still under way.
+    fn serve(&mut self, trader: i32) -> Option<u64> {
+        if self.paying.contains_key(&trader) {
+            return None;
+        }
+        self.visits += 1;
+        self.serving.insert(trader, self.visits);
+        Some(self.visits)
+    }
+
+    fn close(&mut self, trader: i32) {
+        self.serving.remove(&trader);
+    }
+
+    fn take(&mut self, ours: impl Fn(i32) -> bool) -> Vec<(i32, ShopNews)> {
+        // Nobody asks for the news of traders that are gone.
+        let extra = self.news.len().saturating_sub(4096);
+        self.news.drain(..extra);
+        self.news
+            .extract_if(.., |(trader, _)| ours(*trader))
+            .collect()
+    }
+}
+
+struct Visit {
+    who: Uuid,
+    session: i32,
+    number: u64,
+    /// The sales that the trader already knows of.
+    trades: u64,
 }
 
 /// A window to open or to fill again, or to close without goods.
@@ -80,10 +155,12 @@ pub(crate) struct Counter {
 #[derive(Default)]
 pub(super) struct Shops {
     /// Who trades with which mob.
-    open: BTreeMap<i32, (Uuid, i32)>,
+    open: BTreeMap<i32, Visit>,
     /// Villagers that shake their heads, and until when.
     sulking: BTreeMap<i32, u64>,
     turn: usize,
+    /// What the next tick has to do.
+    late: Business,
 }
 
 fn stored(stack: &ItemStack, items: &ItemCatalog) -> Result<String> {
@@ -322,6 +399,7 @@ impl ChunkView {
 pub(crate) struct Business {
     pub counters: Vec<Counter>,
     pub orbs: Vec<([f64; 3], u32)>,
+    shown: Vec<(i32, Vec<Bytes>)>,
 }
 
 impl Mobs {
@@ -335,6 +413,8 @@ impl Mobs {
         now: u64,
     ) -> Result<Option<(Market, Value)>> {
         let mut live = self.live.lock().map_err(|_| "mob lock poisoned")?;
+        // The goods must count what the last customer bought a moment ago.
+        live.hear(items, &self.players)?;
         let Some(mob) = live.engine.get(target).filter(|mob| mob.alive()).cloned() else {
             return Ok(None);
         };
@@ -342,7 +422,7 @@ impl Mobs {
             .shops
             .open
             .get(&target)
-            .is_some_and(|(customer, _)| *customer != uuid)
+            .is_some_and(|visit| visit.who != uuid)
         {
             return Ok(None);
         }
@@ -351,7 +431,7 @@ impl Mobs {
             Deed::Count("minecraft:custom", "minecraft:talked_to_villager".into(), 1),
         );
         let market = market(&mob, uuid, items)?.filter(|market| !market.deals.is_empty());
-        let Some(market) = market.filter(|_| !mob.is_baby()) else {
+        let Some(mut market) = market.filter(|_| !mob.is_baby()) else {
             live.shops.sulking.insert(target, now + 40);
             let mut packets = vec![Bytes::from(look::sulk(target, 40))];
             packets
@@ -371,7 +451,17 @@ impl Mobs {
                 serde_json::json!({"translate": format!("entity.minecraft.villager.{craft}")})
             }
         };
-        live.shops.open.insert(target, (uuid, session));
+        let Some(number) = self.players.stalls().serve(target) else {
+            return Ok(None);
+        };
+        market.visit = number;
+        let visit = Visit {
+            who: uuid,
+            session,
+            number,
+            trades: 0,
+        };
+        live.shops.open.insert(target, visit);
         Ok(Some((market, title)))
     }
 
@@ -448,43 +538,24 @@ impl Mobs {
 
     /// Looks after everyone who trades. Called every tick.
     pub(crate) fn mind_shops(&self, items: &ItemCatalog, now: u64) -> Result<Business> {
-        let mut business = Business::default();
         let customers = self.players.snapshots()?;
-        let mut shown: Vec<(i32, Vec<Bytes>)> = Vec::new();
+        let mut business;
+        let mut shown;
         {
             let mut live = self.live.lock().map_err(|_| "mob lock poisoned")?;
             let live = &mut *live;
-            let news = self
-                .players
-                .shop_news(|mob| live.engine.get(mob).is_some())?;
-            for (target, news) in news {
-                match news {
-                    ShopNews::Closed { by } => {
-                        if live
-                            .shops
-                            .open
-                            .get(&target)
-                            .is_some_and(|(who, _)| *who == by)
-                        {
-                            live.shops.open.remove(&target);
-                        }
-                    }
-                    ShopNews::Sold { by, lines } => {
-                        let packets =
-                            live.sell(target, by, &lines, items, &self.players, &mut business)?;
-                        shown.push((target, packets));
-                    }
-                }
-            }
+            live.hear(items, &self.players)?;
+            business = std::mem::take(&mut live.shops.late);
+            shown = std::mem::take(&mut business.shown);
             let gone: Vec<_> = live
                 .shops
                 .open
                 .iter()
-                .filter(|(target, (who, session))| {
+                .filter(|(target, visit)| {
                     let place = live.engine.get(**target).filter(|mob| mob.alive());
                     let person = customers
                         .iter()
-                        .find(|player| player.uuid == *who && player.id == *session);
+                        .find(|player| player.uuid == visit.who && player.id == visit.session);
                     !place.zip(person).is_some_and(|(mob, player)| {
                         (0..3)
                             .map(|axis| (mob.position[axis] - player.position.xyz[axis]).powi(2))
@@ -495,10 +566,11 @@ impl Mobs {
                 .map(|(target, _)| *target)
                 .collect();
             for target in gone {
-                if let Some((player, session)) = live.shops.open.remove(&target) {
+                if let Some(visit) = live.shops.open.remove(&target) {
+                    self.players.stalls().close(target);
                     business.counters.push(Counter {
-                        player,
-                        session,
+                        player: visit.who,
+                        session: visit.session,
                         goods: None,
                     });
                 }
@@ -507,8 +579,8 @@ impl Mobs {
                 live.shops
                     .open
                     .iter()
-                    .filter_map(|(target, (who, _))| {
-                        let player = customers.iter().find(|player| player.uuid == *who)?;
+                    .filter_map(|(target, visit)| {
+                        let player = customers.iter().find(|player| player.uuid == visit.who)?;
                         let [x, y, z] = player.position.xyz;
                         Some((*target, [x, y + 1.62, z]))
                     })
@@ -540,6 +612,35 @@ impl Mobs {
 }
 
 impl LiveMobs {
+    /// Takes note of all sales and closed windows so far.
+    fn hear(&mut self, items: &ItemCatalog, players: &crate::players::Players) -> Result<()> {
+        let news = players
+            .stalls()
+            .take(|trader| self.engine.get(trader).is_some());
+        for (target, news) in news {
+            match news {
+                ShopNews::Closed { visit } => {
+                    if let Some(open) = self.shops.open.get(&target)
+                        && open.number == visit
+                    {
+                        self.shops.open.remove(&target);
+                        players.stalls().close(target);
+                    }
+                }
+                ShopNews::Sold { by, visit, lines } => {
+                    if let Some(open) = self.shops.open.get_mut(&target)
+                        && open.number == visit
+                    {
+                        open.trades += lines.len() as u64;
+                    }
+                    let packets = self.sell(target, by, &lines, items, players)?;
+                    self.shops.late.shown.push((target, packets));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Books what a player bought and lets the villager learn from it.
     fn sell(
         &mut self,
@@ -548,7 +649,6 @@ impl LiveMobs {
         lines: &[usize],
         items: &ItemCatalog,
         players: &crate::players::Players,
-        business: &mut Business,
     ) -> Result<Vec<Bytes>> {
         let Some(mob) = self.engine.get(target) else {
             return Ok(Vec::new());
@@ -582,19 +682,23 @@ impl LiveMobs {
         }
         if points > 0 {
             let [x, y, z] = position;
-            business.orbs.push(([x, y + 0.5, z], points));
+            self.shops.late.orbs.push(([x, y + 0.5, z], points));
         }
         if risen {
             // Regeneration for ten seconds.
             self.engine.apply_effect(target, 9, 0, 200)?;
         }
         let mob = self.engine.get(target).ok_or("Mob disappeared")?;
-        if let Some((player, session)) = self.shops.open.get(&target).filter(|(who, _)| *who == by)
-        {
-            business.counters.push(Counter {
-                player: *player,
-                session: *session,
-                goods: market(mob, by, items)?,
+        if let Some(visit) = self.shops.open.get(&target).filter(|visit| visit.who == by) {
+            let goods = market(mob, by, items)?.map(|goods| Market {
+                visit: visit.number,
+                trades: visit.trades,
+                ..goods
+            });
+            self.shops.late.counters.push(Counter {
+                player: visit.who,
+                session: visit.session,
+                goods,
             });
         }
         let voice = match kind {

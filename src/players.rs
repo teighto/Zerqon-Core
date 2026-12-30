@@ -711,7 +711,7 @@ pub struct Players {
     ids: Arc<EntityIds>,
     difficulty: std::sync::atomic::AtomicU8,
     ticks: AtomicU64,
-    shops: Mutex<Vec<(i32, crate::mobs::ShopNews)>>,
+    stalls: Mutex<crate::mobs::Stalls>,
 }
 pub struct PlayerHandle {
     players: Arc<Players>,
@@ -731,21 +731,10 @@ fn player_snapshot(player: &Player) -> PlayerSnapshot {
 }
 
 impl Players {
-    pub(crate) fn tell_shop(&self, trader: i32, news: crate::mobs::ShopNews) {
-        let mut shops = self.shops.lock().unwrap_or_else(|error| error.into_inner());
-        shops.push((trader, news));
-    }
-
-    /// What customers did at the traders that `ours` knows.
-    pub(crate) fn shop_news(
-        &self,
-        ours: impl Fn(i32) -> bool,
-    ) -> Result<Vec<(i32, crate::mobs::ShopNews)>, PlayerError> {
-        let mut shops = self.shops.lock().map_err(|_| PlayerError::Unavailable)?;
-        // Nobody asks for the news of traders that are gone.
-        let extra = shops.len().saturating_sub(4096);
-        shops.drain(..extra);
-        Ok(shops.extract_if(.., |(trader, _)| ours(*trader)).collect())
+    pub(crate) fn stalls(&self) -> std::sync::MutexGuard<'_, crate::mobs::Stalls> {
+        self.stalls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     fn mutually_visible(&self, mut positions: impl Iterator<Item = (Dimension, Position)>) -> bool {
@@ -2315,7 +2304,7 @@ impl Players {
             ids,
             difficulty: std::sync::atomic::AtomicU8::new(crate::config::Difficulty::Normal.id()),
             ticks: AtomicU64::new(0),
-            shops: Mutex::default(),
+            stalls: Mutex::default(),
         })
     }
     pub fn difficulty(&self) -> crate::config::Difficulty {
