@@ -662,7 +662,12 @@ impl World {
     ) -> Result<()> {
         let loaded = transfer.loaded();
         for (key, slots) in &loaded {
-            item_writes.push(lease.load_hold(*key, slots)?);
+            match lease.load_hold(*key, slots) {
+                Ok(write) => item_writes.push(write),
+                // Nothing moves until there is room for items again.
+                Err(error) if error.is::<crate::item_drops::ItemsFull>() => return Ok(()),
+                Err(error) => return Err(error),
+            }
         }
         self.store_containers(transfer, reads, &item_writes, |revision| {
             for (key, slots) in loaded {

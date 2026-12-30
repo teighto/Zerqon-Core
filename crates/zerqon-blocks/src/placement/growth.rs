@@ -1,5 +1,6 @@
 use super::*;
 use crate::Crop;
+use crate::trees::{Part, Tree};
 
 impl Catalog {
     pub fn growing_plant(key: &str) -> bool {
@@ -53,27 +54,20 @@ impl Catalog {
         view: &impl BlockView,
         bounds: Bounds,
         root: Position,
-        sapling_key: &str,
+        tree: Tree,
         roll: u32,
     ) -> Result<EditPlan, BuildError> {
-        if !bounds.valid() || !bounds.contains(root) || !sapling(sapling_key) {
+        if !bounds.valid() || !bounds.contains(root) {
             return Err(BuildError::Invalid);
         }
         let mut reads = Reads::new(self, view, bounds);
-        let wide = wide_tree(sapling_key);
         let ground = reads.get(root)?;
-        if (ground.is_air() || !ground.has_fluid()) && supported(&mut reads, root, sapling_key)? {
-            crown(&mut reads, root, sapling_key, wide, roll)?;
+        let ground = ground.is_air() || !ground.has_fluid();
+        if ground && supported(&mut reads, root, tree.sapling())? {
+            crown(&mut reads, root, tree, roll)?;
         }
         Ok(reads.finish())
     }
-}
-
-fn wide_tree(sapling: &str) -> bool {
-    matches!(
-        sapling,
-        "minecraft:dark_oak_sapling" | "minecraft:pale_oak_sapling"
-    )
 }
 
 fn sapling(key: &str) -> bool {
@@ -276,98 +270,183 @@ fn meadow<V: BlockView>(
     Ok(())
 }
 
+/// What grows out of one sapling, or out of four of them.
+fn kind(sapling: &str, wide: bool, roll: u32) -> Option<Tree> {
+    let half = roll & 0x100 == 0;
+    Some(match (sapling, wide) {
+        ("minecraft:spruce_sapling", true) if half => Tree::MegaSpruce,
+        ("minecraft:spruce_sapling", true) => Tree::MegaPine,
+        ("minecraft:jungle_sapling", true) => Tree::MegaJungle,
+        ("minecraft:dark_oak_sapling", true) => Tree::DarkOak,
+        ("minecraft:pale_oak_sapling", true) => Tree::PaleOak,
+        (_, true) => return None,
+        ("minecraft:oak_sapling", _) if roll.is_multiple_of(10) => Tree::FancyOak,
+        ("minecraft:oak_sapling", _) => Tree::Oak,
+        ("minecraft:birch_sapling", _) => Tree::Birch,
+        ("minecraft:spruce_sapling", _) => Tree::Spruce,
+        ("minecraft:jungle_sapling", _) => Tree::PlainJungle,
+        ("minecraft:acacia_sapling", _) => Tree::Acacia,
+        ("minecraft:cherry_sapling", _) => Tree::Cherry,
+        ("minecraft:poplar_sapling", _) => match roll % 53 {
+            0..=19 => Tree::RedPoplar,
+            20..=43 => Tree::OrangePoplar,
+            _ => Tree::YellowPoplar,
+        },
+        _ => return None,
+    })
+}
+
 fn tree<V: BlockView>(
     reads: &mut Reads<'_, V>,
     at: Position,
     key: &str,
     roll: u32,
 ) -> Result<(), BuildError> {
-    let wide = wide_tree(key);
-    let mut root = at;
-    if wide {
-        let mut found = None;
-        for dx in [-1, 0] {
-            for dz in [-1, 0] {
+    if let Some(tree) = kind(key, true, roll) {
+        for dx in [0, -1] {
+            for dz in [0, -1] {
+                let root = Position::new(at.x + dx, at.y, at.z + dz);
                 let mut valid = true;
-                for x in 0..=1 {
-                    for z in 0..=1 {
-                        let pos = Position::new(at.x + dx + x, at.y, at.z + dz + z);
-                        valid &= reads.get(pos)?.key() == key && supported(reads, pos, key)?;
-                    }
+                for pos in feet(root, true) {
+                    valid &= reads.get(pos)?.key() == key && supported(reads, pos, key)?;
                 }
                 if valid {
-                    found = Some(Position::new(at.x + dx, at.y, at.z + dz));
+                    return crown(reads, root, tree, roll);
                 }
             }
         }
-        let Some(pos) = found else { return Ok(()) };
-        root = pos;
     }
-    crown(reads, root, key, wide, roll)
+    match kind(key, false, roll) {
+        Some(tree) => crown(reads, at, tree, roll),
+        None => Ok(()),
+    }
+}
+
+/// The blocks where a trunk stands.
+fn feet(root: Position, wide: bool) -> impl Iterator<Item = Position> {
+    let side = i32::from(wide);
+    (0..=side)
+        .flat_map(move |x| (0..=side).map(move |z| Position::new(root.x + x, root.y, root.z + z)))
 }
 
 fn crown<V: BlockView>(
     reads: &mut Reads<'_, V>,
     root: Position,
-    key: &str,
-    wide: bool,
+    tree: Tree,
     roll: u32,
 ) -> Result<(), BuildError> {
-    let species = key.strip_suffix("_sapling").ok_or(BuildError::Invalid)?;
-    let trunk = reads
-        .catalog
-        .resolve(&format!("{species}_log"), &BTreeMap::new())?;
-    let leaf = reads
-        .catalog
-        .resolve(&format!("{species}_leaves"), &BTreeMap::new())?;
-    let height = match species {
-        "minecraft:spruce" | "minecraft:poplar" => 7,
-        "minecraft:birch" | "minecraft:jungle" => 5,
-        _ if wide => 6,
-        _ => 4,
-    } + (roll % 3) as i32;
-    let side = i32::from(wide);
+    let feet: Vec<_> = feet(root, tree.wide()).collect();
     let mut shape = BTreeMap::new();
-    for x in 0..=side {
-        for z in 0..=side {
-            for y in 0..height {
-                shape.insert(Position::new(root.x + x, root.y + y, root.z + z), trunk);
-            }
-        }
-    }
-    let radii: &[i32] = match species {
-        "minecraft:spruce" => &[0, 1, 1, 2, 1, 2],
-        "minecraft:poplar" => &[1, 1, 1, 1, 1, 1],
-        "minecraft:cherry" | "minecraft:acacia" => &[1, 3, 2],
-        _ => &[1, 1, 2, 2],
-    };
-    for (dy, &radius) in radii.iter().enumerate() {
-        for x in -radius..=radius + side {
-            for z in -radius..=radius + side {
-                let dx = (x - x.clamp(0, side)).abs();
-                let dz = (z - z.clamp(0, side)).abs();
-                if radius > 0 && dx == radius && dz == radius {
-                    continue;
-                }
-                let pos = Position::new(root.x + x, root.y + height - dy as i32, root.z + z);
-                let distance = (dx + dz + i32::from(dy == 0)).clamp(1, 6).to_string();
-                shape.entry(pos).or_insert(
-                    reads
-                        .catalog
-                        .with_properties(leaf, [("distance", distance.as_str())])?,
-                );
-            }
-        }
-    }
-    // Validate the entire crown, including other chunks, before changing any
-    // sapling. A non-air block always wins over a proposed trunk or leaf.
-    for &pos in shape.keys() {
-        if !reads.bounds.contains(pos) || (pos.y != root.y && !reads.get(pos)?.is_air()) {
+    for ([x, y, z], part) in tree.shape(u64::from(roll)) {
+        let pos = Position::new(root.x + x, root.y + y, root.z + z);
+        // Wood needs its room, or nothing grows. Leaves go around obstacles.
+        let leaf = matches!(part, Part::Leaves(_) | Part::Vine(_) | Part::Moss(_));
+        let inside = reads.bounds.contains(pos);
+        let free = inside && {
+            let old = reads.get(pos)?;
+            let soft = old.is_air() || old.replaceable() || old.tagged("leaves");
+            soft && !old.has_fluid() || feet.contains(&pos)
+        };
+        if free {
+            let (key, properties) = tree.block(part);
+            let properties = properties
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()));
+            shape.insert(pos, reads.catalog.resolve(key, &properties.collect())?);
+        } else if !leaf && tree != Tree::Mangrove {
             return Ok(());
+        }
+    }
+    for pos in feet {
+        // A foot that the trunk does not use must not stay a sapling.
+        let air = reads.catalog.air();
+        shape.entry(pos).or_insert(air);
+        let ground = step(pos, Direction::Down)?;
+        if reads.get(ground)?.key() == "minecraft:grass_block" {
+            shape.insert(
+                ground,
+                reads.catalog.resolve("minecraft:dirt", &BTreeMap::new())?,
+            );
         }
     }
     for (pos, id) in shape {
         reads.set(pos, id)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn grown(sapling: &str, four: bool, wall: Option<i32>, roll: u32) -> BTreeMap<String, usize> {
+        let catalog = Catalog::embedded().unwrap();
+        let id = |key: &str| catalog.resolve(key, &BTreeMap::new()).unwrap();
+        let mut blocks = HashMap::new();
+        for x in -12..=13 {
+            for z in -12..=13 {
+                blocks.insert((x, 63, z), id("minecraft:grass_block"));
+            }
+        }
+        if let Some(y) = wall {
+            blocks.insert((0, y, 0), id("minecraft:stone"));
+        }
+        let ripe = [("stage", "1")];
+        let sapling = catalog.with_properties(id(sapling), ripe).unwrap();
+        for (x, z) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            if four || (x, z) == (0, 0) {
+                blocks.insert((x, 64, z), sapling);
+            }
+        }
+        let air = catalog.air();
+        let view = |at: Position| Some(*blocks.get(&(at.x, at.y, at.z)).unwrap_or(&air));
+        let bounds = Bounds {
+            min: Position::new(-100, -64, -100),
+            max: Position::new(100, 319, 100),
+        };
+        // Each of the four can be the one that grows.
+        let at = Position::new(i32::from(four), 64, i32::from(four));
+        let plan = catalog.plan_plant_growth(&view, bounds, at, roll).unwrap();
+        let mut counts = BTreeMap::new();
+        for change in plan.changes() {
+            let key = catalog.state(change.replacement).unwrap().key();
+            *counts.entry(key.to_owned()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    #[test]
+    fn saplings_become_the_trees_of_their_kind() {
+        for (sapling, four, log, leaves, least) in [
+            ("oak", false, "oak", "oak_leaves", 4),
+            ("birch", false, "birch", "birch_leaves", 5),
+            ("spruce", false, "spruce", "spruce_leaves", 5),
+            ("spruce", true, "spruce", "spruce_leaves", 52),
+            ("jungle", false, "jungle", "jungle_leaves", 4),
+            ("jungle", true, "jungle", "jungle_leaves", 40),
+            ("acacia", false, "acacia", "acacia_leaves", 5),
+            ("cherry", false, "cherry", "cherry_leaves", 6),
+            ("dark_oak", true, "dark_oak", "dark_oak_leaves", 24),
+            ("pale_oak", true, "pale_oak", "pale_oak_leaves", 24),
+            ("poplar", false, "poplar", "poplar_leaves", 7),
+        ] {
+            for roll in (0..2000).step_by(97) {
+                let sapling = format!("minecraft:{sapling}_sapling");
+                let counts = grown(&sapling, four, None, roll);
+                let log = counts.get(&format!("minecraft:{log}_log"));
+                assert!(log >= Some(&least), "{sapling} {roll}: {counts:?}");
+                assert!(counts.keys().any(|key| key.ends_with(leaves)));
+                assert!(counts.contains_key("minecraft:dirt"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_tree_needs_its_room_and_some_need_four_saplings() {
+        assert!(grown("minecraft:oak_sapling", false, Some(66), 1).is_empty());
+        assert!(grown("minecraft:spruce_sapling", true, Some(70), 1).is_empty());
+        assert!(grown("minecraft:dark_oak_sapling", false, None, 1).is_empty());
+        assert!(grown("minecraft:pale_oak_sapling", false, None, 1).is_empty());
+    }
 }

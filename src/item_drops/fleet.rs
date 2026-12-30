@@ -15,6 +15,8 @@ use zerqon_inventory::Slot;
 const SIGHT: f64 = 96.0;
 /// Clients glide between two positions for this many ticks.
 const STEP: u64 = 3;
+/// The original lets nobody stay in the air for longer.
+const HOVER: u8 = 80;
 /// How often passengers are repeated for those who came later.
 const REMIND: u64 = 40;
 /// How far a player may look into a hold from.
@@ -33,6 +35,8 @@ pub(super) struct Berth {
     reseated: bool,
     /// Where the clients have it.
     told: ([f64; 3], f32),
+    /// For how many ticks its driver has kept it in the air.
+    hovering: u8,
 }
 
 #[derive(Default)]
@@ -60,11 +64,28 @@ impl Fleet {
     }
 }
 
+/// How much of the memory for items a record takes.
+fn cost(data: &zerqon_world::DropData) -> usize {
+    data.data.len().saturating_mul(2).saturating_add(4096)
+}
+
+impl Live {
+    /// Counts a vehicle as it is after this write.
+    fn settle(&mut self, write: &DropWrite) {
+        let new = write.replacement.as_ref().map_or(0, cost);
+        if let Some(berth) = self.fleet.berths.get_mut(&write.key) {
+            self.bytes = self.bytes.saturating_sub(berth.cost).saturating_add(new);
+            berth.cost = new;
+        }
+    }
+}
+
 impl Berth {
     pub(super) fn new(id: i32, vehicle: Vehicle, revision: u64, cost: usize) -> Self {
         Self {
             id,
             told: (vehicle.position, vehicle.yaw),
+            hovering: 0,
             vehicle,
             revision,
             dirty: false,
@@ -404,17 +425,33 @@ impl ItemDrops {
                 berth.dirty = true;
                 continue;
             }
+            let height = berth.vehicle.position[1];
             if let Some(course) = course {
                 self.steer(berth, course, &ground, &mut scratch)?;
             }
+            let falls = berth.vehicle.position[1] < height - 0.03125;
             let before = (berth.vehicle.position, berth.vehicle.fuel > 0);
             let ridden = !berth.riders.is_empty();
             steering.driven &= berth.driver().is_some();
-            let Some(event) = berth
-                .vehicle
-                .step(&ground, steering, ridden, &mut scratch)?
-            else {
-                continue;
+            let event = match berth.vehicle.step(&ground, steering, ridden, &mut scratch) {
+                Ok(Some(event)) => event,
+                Ok(None) => continue,
+                // One broken vehicle must not stop all the others.
+                Err(error) => {
+                    tracing::warn!(id = berth.id, %error, "A vehicle could not move");
+                    berth.vehicle.velocity = [0.0; 3];
+                    continue;
+                }
+            };
+            // A boat cannot fly. Its driver falls out of one that does.
+            berth.hovering = if steering.driven && berth.vehicle.airborne() && !falls {
+                berth.hovering.saturating_add(1)
+            } else {
+                0
+            };
+            let event = Event {
+                ejects: event.ejects || berth.hovering > HOVER,
+                ..event
             };
             berth.dirty |= before.0 != berth.vehicle.position || berth.vehicle.fuse >= 0;
             berth.shaken |= before.1 != (berth.vehicle.fuel > 0);
@@ -569,13 +606,20 @@ impl ItemDrops {
         let way: [f64; 3] = std::array::from_fn(|axis| to[axis] - from[axis]);
         let far = way.iter().map(|step| step * step).sum::<f64>();
         let old = vehicle.bounds();
-        let allowed = far <= 100.0 && ground.loaded(to) && {
+        let inside = crate::drop_record::position_chunk(to).is_ok();
+        let allowed = inside && far <= 100.0 && ground.loaded(to) && {
             let free = ground.free(old, scratch);
             let mut trial = vehicle.clone();
             let known = trial.probe(ground, way, scratch)?;
-            let left = [0, 2].map(|axis| to[axis] - trial.position[axis]);
-            let reached = left[0].powi(2) + left[1].powi(2) <= 0.0625;
-            known && (reached || !free) && (!free || ground.free(vehicle.bounds_at(to), scratch))
+            let left: [f64; 3] = std::array::from_fn(|axis| to[axis] - trial.position[axis]);
+            let reached = left[0].powi(2) + left[2].powi(2) <= 0.0625 && left[1].abs() <= 0.5;
+            // A boat that is stuck in a block may only wriggle out of it.
+            known
+                && if free {
+                    reached && ground.free(vehicle.bounds_at(to), scratch)
+                } else {
+                    far <= 1.0
+                }
         };
         if allowed {
             vehicle.position = to;
@@ -826,13 +870,15 @@ impl ItemDrops {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let revision = self.commit_fleet(live, &writes)?;
-            for (key, vehicle) in batch {
-                if vehicle.is_some() {
-                    let berth = live.fleet.berths.get_mut(key).ok_or("vehicle missing")?;
+            for write in &writes {
+                live.settle(write);
+                if write.replacement.is_some() {
+                    let berth = live.fleet.berths.get_mut(&write.key);
+                    let berth = berth.ok_or("vehicle missing")?;
                     berth.revision = revision;
                     berth.dirty = false;
                 } else {
-                    live.fleet.forget(&self.players, *key)?;
+                    live.fleet.forget(&self.players, write.key)?;
                 }
             }
         }
@@ -1072,8 +1118,14 @@ impl ItemDrops {
         let mut vehicle = berth.vehicle.clone();
         change(&mut vehicle)?;
         crate::drop_record::position_chunk(vehicle.position)?;
-        vehicle.velocity = vehicle.velocity.map(|v| v.clamp(-3.9, 3.9));
+        vehicle.tame();
         vehicle.weigh(&self.catalog)?;
+        let data = vehicle.encode(self.world_id, key, &self.catalog)?;
+        let grown = cost(&data).saturating_sub(berth.cost);
+        if grown > 0 && live.bytes.saturating_add(grown) > self.memory {
+            return Err(ItemsFull.into());
+        }
+        let berth = live.fleet.berths.get_mut(&key).ok_or("vehicle missing")?;
         let moved = vehicle.position != berth.vehicle.position;
         // The client at the oars would put the boat back.
         if moved
@@ -1242,7 +1294,14 @@ impl DropLease {
         let (vehicle, _) = self.vehicle(key).ok_or("This vehicle is gone")?;
         let mut vehicle = vehicle.clone();
         vehicle.slots = slots.to_vec();
-        self.write_vehicle(key, &vehicle)
+        let write = self.write_vehicle(key, &vehicle)?;
+        let old = self.live.fleet.berths.get(&key).map_or(0, |it| it.cost);
+        let new = write.replacement.as_ref().map_or(0, cost);
+        // Cargo counts like lying items. Taking something out is always possible.
+        if new > old && self.live.bytes.saturating_add(new - old) > self.service.memory {
+            return Err(ItemsFull.into());
+        }
+        Ok(write)
     }
 
     pub(crate) fn write_vehicle(&self, key: DropKey, vehicle: &Vehicle) -> Result<DropWrite> {
@@ -1270,6 +1329,9 @@ impl DropLease {
         berth.vehicle.weigh(&self.service.catalog)?;
         berth.revision = revision;
         berth.dirty = false;
+        let vehicle = berth.vehicle.clone();
+        let write = self.write_vehicle(key, &vehicle)?;
+        self.live.settle(&write);
         Ok(())
     }
 
@@ -1312,8 +1374,7 @@ impl DropLease {
     ) -> Result<DropWrite> {
         vehicle.weigh(&self.service.catalog)?;
         let write = self.write_vehicle(key, &vehicle)?;
-        let size = write.replacement.as_ref().map_or(0, |data| data.data.len());
-        let cost = size.saturating_mul(2).saturating_add(4096);
+        let cost = write.replacement.as_ref().map_or(0, cost);
         if self.full(cost) {
             return Err(ItemsFull.into());
         }
@@ -1338,7 +1399,7 @@ impl DropLease {
         let leaves = service.players.rules().enabled(Rule::EntityDrops);
         for &(key, whole) in broken {
             let berth = &self.live.fleet.berths[&key];
-            let (vehicle, cost) = (berth.vehicle.clone(), berth.cost);
+            let vehicle = berth.vehicle.clone();
             let mut stacks: Vec<_> = vehicle.slots.iter().flatten().cloned().collect();
             if whole && leaves {
                 let id = service
@@ -1367,8 +1428,8 @@ impl DropLease {
                 }
             }
             let revision = service.commit_fleet(&self.live, &writes)?;
+            self.live.settle(&writes[0]);
             self.live.fleet.forget(&service.players, key)?;
-            self.live.bytes = self.live.bytes.saturating_sub(cost);
             self.publish_new(revision)?;
         }
         Ok(())

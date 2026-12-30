@@ -159,3 +159,27 @@ fn boats_rise_to_the_surface_and_float() {
     assert!((63.2..64.0).contains(&y), "{y}");
     assert!(!boat.on_ground);
 }
+
+#[test]
+fn a_long_fall_and_strange_numbers_do_no_harm() {
+    let ground = ground(&[]);
+    let boat = Kind::named("minecraft:oak_boat").unwrap();
+    let mut scratch = Vec::new();
+    for kind in [boat, Kind::named("minecraft:minecart").unwrap()] {
+        let mut vehicle = Vehicle::new(kind, [8.5, 100_000.0, 8.5], 0.0);
+        for _ in 0..3000 {
+            let event = vehicle.step(&ground, Steering::default(), false, &mut scratch);
+            assert_eq!(event.unwrap(), Some(Event::default()));
+            assert!(vehicle.velocity[1].abs() <= FASTEST);
+        }
+        assert!(vehicle.position[1] < 99_000.0);
+    }
+    let mut vehicle = Vehicle::new(boat, [0.0; 3], f32::INFINITY);
+    vehicle.pitch = 725.0;
+    vehicle.velocity = [f64::NAN, 80.0, -1.0];
+    vehicle.push = [f64::INFINITY, 2.0];
+    vehicle.tame();
+    assert_eq!((vehicle.yaw, vehicle.pitch), (0.0, 5.0));
+    assert_eq!(vehicle.velocity, [0.0, FASTEST, -1.0]);
+    assert_eq!(vehicle.push, [0.0, 2.0]);
+}

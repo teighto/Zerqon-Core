@@ -4,6 +4,7 @@ pub use crops::Crop;
 mod geometry;
 mod placement;
 mod redstone;
+pub mod trees;
 pub use redstone::RedstonePart;
 
 pub use catalog::{BlockKind, Catalog, Item, State, StateId};

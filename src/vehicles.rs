@@ -27,6 +27,8 @@ const MARK: &[u8] = b"{\"vehicle\":";
 const STRENGTH: f32 = 40.0;
 /// A boat under water throws its passengers out after this many ticks.
 const DROWNED: u8 = 60;
+/// Nothing falls or rolls faster, in blocks per tick.
+const FASTEST: f64 = 3.9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Body {
@@ -331,18 +333,12 @@ impl Vehicle {
         vehicle.load = vehicle.signal(catalog)?;
         vehicle.velocity = stored.velocity_bits.map(f64::from_bits);
         vehicle.push = stored.push_bits.map(f64::from_bits);
-        let numbers = [yaw, pitch].map(f64::from);
-        if !vehicle
-            .velocity
-            .iter()
-            .chain(&vehicle.push)
-            .chain(&numbers)
-            .all(|value| value.is_finite())
-            || position_chunk(position)? != data.chunk
-        {
-            return Err("Vehicle record has an invalid place or motion".into());
+        if position_chunk(position)? != data.chunk {
+            return Err("Vehicle record has an invalid place".into());
         }
         vehicle.pitch = pitch;
+        // A world must open even if a number in it is not one.
+        vehicle.tame();
         vehicle.on_ground = stored.on_ground;
         vehicle.flipped = stored.flipped;
         vehicle.name = stored.name;
@@ -404,6 +400,28 @@ impl Vehicle {
         scratch: &mut Vec<Aabb>,
     ) -> Result<bool> {
         self.shift(ground, way, scratch)
+    }
+
+    /// Brings numbers from outside into a range that the simulation can take.
+    pub(crate) fn tame(&mut self) {
+        let known = |value: f64, limit: f64| {
+            if value.is_finite() {
+                value.clamp(-limit, limit)
+            } else {
+                0.0
+            }
+        };
+        self.velocity = self.velocity.map(|speed| known(speed, FASTEST));
+        self.push = self.push.map(|way| known(way, 1000.0));
+        let turned = |angle: f32| {
+            if angle.is_finite() {
+                angle % 360.0
+            } else {
+                0.0
+            }
+        };
+        self.yaw = turned(self.yaw);
+        self.pitch = turned(self.pitch);
     }
 
     /// Nobody gets into a boat that has been under water for so long.

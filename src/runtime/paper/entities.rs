@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{entity_packets, players::Position};
 use bytes::Bytes;
+use zerqon_blocks::trees::Tree;
 use zerqon_entities::MobEdit;
 use zerqon_protocol::codec::put_varint;
 use zerqon_world::Dimension;
@@ -181,23 +182,36 @@ impl State {
 
 impl State {
     pub(super) async fn paper_tree(&self, action: &Value) -> Result<()> {
-        let sapling = match text(action, "tree")? {
-            "tree" | "big_tree" => "minecraft:oak_sapling",
-            "redwood" | "tall_redwood" => "minecraft:spruce_sapling",
-            "birch" | "tall_birch" => "minecraft:birch_sapling",
-            "small_jungle" | "jungle" | "cocoa_tree" => "minecraft:jungle_sapling",
-            "acacia" => "minecraft:acacia_sapling",
-            "dark_oak" => "minecraft:dark_oak_sapling",
-            "pale_oak" => "minecraft:pale_oak_sapling",
-            "cherry" => "minecraft:cherry_sapling",
+        let tree = match text(action, "tree")? {
+            "tree" => Tree::Oak,
+            "big_tree" => Tree::FancyOak,
+            "swamp" => Tree::SwampOak,
+            "redwood" => Tree::Spruce,
+            "tall_redwood" => Tree::Pine,
+            "mega_redwood" => Tree::MegaSpruce,
+            "mega_pine" => Tree::MegaPine,
+            "birch" => Tree::Birch,
+            "tall_birch" => Tree::TallBirch,
+            "jungle" => Tree::MegaJungle,
+            "small_jungle" => Tree::PlainJungle,
+            "cocoa_tree" => Tree::Jungle,
+            "jungle_bush" => Tree::JungleBush,
+            "red_mushroom" => Tree::RedMushroom,
+            "brown_mushroom" => Tree::BrownMushroom,
+            "acacia" => Tree::Acacia,
+            "dark_oak" => Tree::DarkOak,
+            "pale_oak" | "pale_oak_creaking" => Tree::PaleOak,
+            "mangrove" | "tall_mangrove" => Tree::Mangrove,
+            "cherry" => Tree::Cherry,
             other => return Err(format!("The server cannot grow {other} yet").into()),
         };
+        const REACH: i32 = Tree::REACH;
         let world = self.paper_world(action)?;
         let blocks = self.blocks.as_ref().ok_or("Blocks are unavailable")?;
         let [x, y, z] = block_position(action)?;
         let mut chunks = std::collections::BTreeMap::new();
-        for cx in (x - 6).div_euclid(16)..=(x + 6).div_euclid(16) {
-            for cz in (z - 6).div_euclid(16)..=(z + 6).div_euclid(16) {
+        for cx in (x - REACH).div_euclid(16)..=(x + REACH + 1).div_euclid(16) {
+            for cz in (z - REACH).div_euclid(16)..=(z + REACH + 1).div_euclid(16) {
                 chunks.insert((cx, cz), world.chunk(cx, cz).await?);
             }
         }
@@ -215,7 +229,7 @@ impl State {
         };
         let roll = Uuid::new_v4().as_u128() as u32;
         let root = zerqon_blocks::Position::new(x, y, z);
-        let plan = blocks.plan_tree(&view, bounds, root, sapling, roll)?;
+        let plan = blocks.plan_tree(&view, bounds, root, tree, roll)?;
         let edits: Vec<_> = plan
             .changes()
             .iter()

@@ -635,7 +635,11 @@ impl World {
         }
         let loaded = transfer.loaded();
         for (key, slots) in &loaded {
-            writes.push(lease.load_hold(*key, slots)?);
+            match lease.load_hold(*key, slots) {
+                Ok(write) => writes.push(write),
+                Err(error) if error.is::<crate::item_drops::ItemsFull>() => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            }
         }
         self.store_containers(transfer, &reads, &writes, |revision| {
             for (key, slots) in loaded {

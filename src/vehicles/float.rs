@@ -131,6 +131,10 @@ impl Vehicle {
         f64::from(last + 1)
     }
 
+    pub(crate) fn airborne(&self) -> bool {
+        self.kind.boat() && self.float.status == Status::InAir
+    }
+
     pub(super) fn sail(
         &mut self,
         ground: &Ground,

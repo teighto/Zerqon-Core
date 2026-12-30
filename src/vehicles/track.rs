@@ -78,6 +78,9 @@ impl Vehicle {
         scratch: &mut Vec<Aabb>,
     ) -> Result<bool> {
         let bounds = self.bounds();
+        // A long fall must not get faster and faster without end.
+        let by = by.map(|step| step.clamp(-10.0, 10.0));
+        self.velocity = self.velocity.map(|speed| speed.clamp(-FASTEST, FASTEST));
         if !ground.collect(bounds, by, scratch) {
             return Ok(false);
         }
