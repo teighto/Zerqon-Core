@@ -23,6 +23,22 @@ impl State {
                 }
             }
         }
+        if let Some(world) = self.world_in(dimension) {
+            for hung in world.take_frames(4)? {
+                let items = self.items.as_ref().ok_or("Items are unavailable")?;
+                let item = items.item_id(hung.item).ok_or("an unknown framed item")?;
+                let mut frame =
+                    crate::props::Prop::hung(crate::props::Body::Frame, hung.at, hung.facing);
+                frame.slots[0] = Some(zerqon_inventory::ItemStack::new(
+                    item,
+                    1,
+                    Default::default(),
+                )?);
+                if let Err(error) = drops.exhibit_new(frame).await {
+                    tracing::debug!(%error, at = ?hung.at, "A frame of a structure is missing");
+                }
+            }
+        }
         if !drops.fleet_awake() {
             return Ok(());
         }

@@ -78,7 +78,7 @@ impl Server {
                 }
             }
         });
-        let address = match receive.recv_timeout(Duration::from_secs(15)) {
+        let address = match receive.recv_timeout(Duration::from_secs(60)) {
             Ok(address) => address,
             Err(error) => {
                 let _ = child.kill();

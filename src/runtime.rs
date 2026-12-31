@@ -10,7 +10,7 @@ use crate::{
     player_inventory::{InventoryHandle, InventoryService},
     players::{EntityIds, Players},
     server::TickStats,
-    structures::{Arrivals, Builder, Newborn, Wagon},
+    structures::{Arrivals, Builder, Hung, Newborn, Wagon},
 };
 use std::{
     collections::HashMap,
@@ -30,8 +30,8 @@ use zerqon_plugins::Limits;
 #[cfg(test)]
 use zerqon_plugins::PluginManager;
 use zerqon_world::{
-    Chunk, ChunkCache, ChunkWorkers, Dimension, EndGenerator, GenerationPolicy, LandGenerator,
-    Layers, NetherGenerator, NormalGenerator, NormalVersion, Overworld, SpawnPoint, WorldStore,
+    Chunk, ChunkCache, ChunkWorkers, Dimension, EndWorld, GenerationPolicy, LandGenerator, Layers,
+    NetherGenerator, NormalGenerator, NormalVersion, Overworld, SpawnPoint, WorldStore,
 };
 
 mod admin;
@@ -86,6 +86,7 @@ pub(crate) mod rules;
 mod settle;
 #[cfg(test)]
 mod startup_tests;
+pub(crate) mod touch;
 #[cfg(test)]
 mod uses_tests;
 mod wild;
@@ -277,6 +278,9 @@ impl State {
     }
 }
 
+/// The food that takes its eater somewhere else.
+pub(crate) const SCATTERING: &str = "minecraft:chorus_fruit";
+
 #[derive(Default)]
 struct PlayerEventReceipt {
     java: Option<u64>,
@@ -293,6 +297,8 @@ impl State {
         expected: zerqon_inventory::ItemStack,
         slot: usize,
     ) -> Result<()> {
+        let items = self.items.as_ref().ok_or("Items are unavailable")?;
+        let scatters = items.item(expected.item())?.key == SCATTERING;
         mixed::edit_item(
             self,
             uuid,
@@ -304,7 +310,11 @@ impl State {
                 slot,
             },
         )
-        .await
+        .await?;
+        if scatters {
+            self.scatter(uuid, id)?;
+        }
+        Ok(())
     }
     pub async fn tick_furnaces(&self, tick: u64) -> Result<()> {
         cooking::tick(self, tick).await?;
@@ -907,7 +917,8 @@ impl State {
                                 Generator::Nether(NetherGenerator::new(seed, palette), natural)
                             }
                             (_, _, Some(palette)) => {
-                                Generator::End(EndGenerator::new(seed, palette), natural)
+                                let end = crate::world_generation::end(&store, seed, palette)?;
+                                Generator::End(end, natural)
                             }
                             _ => return Err("the dimension has no palette".into()),
                         };
@@ -2009,6 +2020,34 @@ impl World {
         Ok(taken)
     }
 
+    /// The framed items of new structures whose chunk is loaded.
+    pub(crate) fn take_frames(&self, most: usize) -> Result<Vec<Hung>> {
+        let list = self.new_chunks.born.lock();
+        let mut list = list.map_err(|_| "chunk list lock poisoned")?;
+        if list.frames.is_empty() {
+            return Ok(Vec::new());
+        }
+        let loaded = self.chunk_index()?;
+        let mut taken = Vec::new();
+        list.frames.retain(|hung| {
+            let [x, _, z] = hung.at.map(|axis| axis.div_euclid(16));
+            let ready = taken.len() < most && loaded.contains_key(&(x, z));
+            if ready {
+                taken.push(*hung);
+            }
+            !ready
+        });
+        Ok(taken)
+    }
+
+    /// Whether the land itself put a gateway here, which leads back to the middle.
+    pub(crate) fn natural_gateway(&self, at: [i32; 3]) -> bool {
+        let Generator::End(end, _) = &self.generator else {
+            return false;
+        };
+        end.gateway_in(at[0].div_euclid(16), at[2].div_euclid(16)) == Some(at)
+    }
+
     pub(crate) fn has_newborn(&self) -> bool {
         self.new_chunks
             .born
@@ -2440,7 +2479,7 @@ pub(crate) enum Generator {
     Flat,
     Normal(Overworld, Option<Arc<Builder>>),
     Nether(NetherGenerator, Option<Arc<Builder>>),
-    End(EndGenerator, Option<Arc<Builder>>),
+    End(EndWorld, Option<Arc<Builder>>),
 }
 
 /// The bare land, as structures ask for it.
@@ -2524,7 +2563,12 @@ impl Generator {
             }
             Self::Normal(generator, _) => generator.generate(x, z),
             Self::Nether(generator, _) => generator.generate(x, z),
-            Self::End(generator, _) => generator.generate(x, z),
+            Self::End(generator, builder) => generator.generate_beside(x, z, &|x, z| {
+                builder.as_ref().is_some_and(|builder| {
+                    let sites = builder.near(x.div_euclid(16), z.div_euclid(16), &land);
+                    sites.iter().any(|site| site.covers(x, z))
+                })
+            }),
         };
         let rooms = match self {
             Self::Normal(generator, Some(_)) => generator.dungeons(x, z),
@@ -2679,6 +2723,9 @@ fn enqueue(list: &mut Arrivals, newborn: Arrivals) {
     list.mobs.drain(..excess);
     let excess = list.carts.len().saturating_sub(MAX_NEWBORN);
     list.carts.drain(..excess);
+    list.frames.extend(newborn.frames);
+    let excess = list.frames.len().saturating_sub(MAX_NEWBORN);
+    list.frames.drain(..excess);
 }
 
 /// What is known of chunks since they were loaded or made.

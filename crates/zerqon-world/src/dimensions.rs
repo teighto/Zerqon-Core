@@ -112,8 +112,16 @@ pub struct EndPalette {
     pub end_stone: u32,
     pub obsidian: u32,
     pub end_portal: u32,
+    pub end_gateway: u32,
+    /// By the sides it reaches to: down, east, north, south, up and west.
+    pub chorus_plant: [u32; 64],
+    /// A chorus flower that grows no more.
+    pub dead_flower: u32,
     pub the_end: i32,
     pub end_highlands: i32,
+    pub end_midlands: i32,
+    pub end_barrens: i32,
+    pub small_end_islands: i32,
 }
 
 pub const NETHER_LAVA_LEVEL: i32 = 31;
@@ -742,7 +750,7 @@ impl EndGenerator {
     }
 }
 
-fn finish(chunk_x: i32, chunk_z: i32, blocks: &[u32], air: u32) -> Chunk {
+pub(crate) fn finish(chunk_x: i32, chunk_z: i32, blocks: &[u32], air: u32) -> Chunk {
     let sections = std::array::from_fn(|section| {
         let offset = section * SECTION_VOLUME;
         let states = &blocks[offset..offset + SECTION_VOLUME];
@@ -762,7 +770,7 @@ fn finish(chunk_x: i32, chunk_z: i32, blocks: &[u32], air: u32) -> Chunk {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn nether() -> NetherPalette {
@@ -800,15 +808,21 @@ mod tests {
         }
     }
 
-    fn end() -> EndPalette {
+    pub(crate) fn end() -> EndPalette {
         EndPalette {
             air: 0,
             bedrock: 1,
             end_stone: 2,
             obsidian: 3,
             end_portal: 4,
+            end_gateway: 5,
+            chorus_plant: std::array::from_fn(|sides| 100 + sides as u32),
+            dead_flower: 6,
             the_end: 0,
             end_highlands: 1,
+            end_midlands: 2,
+            end_barrens: 3,
+            small_end_islands: 4,
         }
     }
 

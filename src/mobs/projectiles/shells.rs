@@ -1,6 +1,7 @@
 //! What mobs shoot besides arrows: fireballs, skulls, spit, bullets, tridents
 //! and the fangs that come out of the ground.
 use super::*;
+use crate::runtime::touch::{Thrower, Touch};
 use zerqon_entities::Shot;
 
 /// Fangs hurt so many ticks after they appear, and then stay a while.
@@ -34,6 +35,8 @@ pub(crate) struct Tasks {
     pub rammed: Vec<[i32; 3]>,
     /// Vehicles, frames, stands and crystals that got hit.
     pub struck: Vec<Struck>,
+    /// Blocks that something flew against.
+    pub touched: Vec<Touch>,
 }
 
 /// Something that is no mob and stops a projectile.
@@ -112,6 +115,19 @@ impl Shell {
 }
 
 impl Arrow {
+    /// A small fireball that nobody threw.
+    pub(super) fn fireball(id: i32, from: Point, way: Point) -> Self {
+        let push = towards([0.0; 3], way).map(|axis| axis * 0.1);
+        let mut arrow = Self::dispensed(id, from, push);
+        arrow.shell = Some(Shell {
+            shot: Shot::SmallFireball,
+            push,
+            target: 0,
+            delay: 0,
+        });
+        arrow
+    }
+
     fn shell(id: i32, shooter: (i32, MobKind), from: Point, velocity: Point, shell: Shell) -> Self {
         let mut arrow = Self::mob(id, shooter.0, shooter.1, from, velocity);
         arrow.shell = Some(shell);
@@ -156,11 +172,15 @@ impl Arrow {
                     (self.owner, display_name(*kind), true),
                     Some(*kind),
                 )?,
-                Source::Player { uuid, name, .. } => {
+                Source::Player { .. } | Source::Dispenser => {
+                    let (uuid, name) = match &self.source {
+                        Source::Player { uuid, name, .. } => (*uuid, name.as_str()),
+                        _ => (Uuid::nil(), "Small Fireball"),
+                    };
                     players.arrow_hit(
                         id,
                         ArrowHit {
-                            shooter: (*uuid, self.owner),
+                            shooter: (uuid, self.owner),
                             name,
                             source: origin,
                             velocity: self.velocity,
@@ -172,7 +192,6 @@ impl Arrow {
                         },
                     )?;
                 }
-                Source::Dispenser => {}
             }
             return Ok(true);
         }
@@ -199,7 +218,7 @@ impl Arrow {
                 });
                 hit
             }
-            Source::Dispenser => Vec::new(),
+            Source::Dispenser => engine.attacked(id, damage, origin, DamageCause::Arrow)?,
         };
         let landed = !hit.is_empty();
         changes.extend(hit);
@@ -212,6 +231,20 @@ impl Arrow {
             }
         }
         Ok(landed)
+    }
+
+    pub(super) fn touch(&self, cell: [i32; 3], burning: bool, breaks: bool) -> Touch {
+        let by = match &self.source {
+            Source::Player { uuid, .. } => Thrower::Player(*uuid),
+            Source::Mob(_) => Thrower::Mob,
+            Source::Dispenser => Thrower::Nobody,
+        };
+        Touch {
+            cell,
+            burning,
+            breaks,
+            by,
+        }
     }
 
     fn burst(&self, shell: &Shell, against: Option<Position>, tasks: &mut Tasks) {
@@ -287,6 +320,10 @@ impl Arrow {
             } else if let Some((t, cell)) = block {
                 self.position =
                     std::array::from_fn(|axis| self.position[axis] + t * self.velocity[axis]);
+                let hot = shell.shot != Shot::Bullet;
+                tasks
+                    .touched
+                    .push(self.touch([cell.x, cell.y, cell.z], hot, hot));
                 self.burst(&shell, Some(cell), tasks);
                 false
             } else if lost {

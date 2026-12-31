@@ -124,6 +124,11 @@ impl State {
                 }
             }
         }
+        for touch in tasks.touched {
+            if let Err(error) = self.touch_block(dimension, touch).await {
+                tracing::debug!(%error, "A block did not notice a projectile");
+            }
+        }
         for at in tasks.fallen {
             self.dragon_falls(dimension, at)?;
         }

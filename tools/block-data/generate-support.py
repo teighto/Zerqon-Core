@@ -34,7 +34,8 @@ def tags(server):
                                    "mineable/", "incorrect_for_", "sword_", "shears_"))
                   or name in ("walls", "fences", "wool", "wooden_fences", "leaves", "logs", "all_hanging_signs",
                               "wall_hanging_signs", "unstable_bottom_center", "wall_post_override",
-                              "shulker_boxes", "overrides_mushroom_light_requirement", "rails")]
+                              "shulker_boxes", "overrides_mushroom_light_requirement", "rails")
+                  or name.endswith("_teleport_to")]
         return {name: sorted(members(name)) for name in sorted(wanted)}
 
 

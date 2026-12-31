@@ -20,8 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zerqon_world::{
-    Chunk, ChunkKey, ChunkWorkers, Dimension, EndGenerator, LandGenerator, NetherGenerator,
-    WorldStore,
+    Chunk, ChunkKey, ChunkWorkers, Dimension, LandGenerator, NetherGenerator, WorldStore,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -67,13 +66,13 @@ fn run_area(root: &Path, data: &GameData, dimension: Dimension, side: i32) -> Re
     let land = data.land.clone().ok_or("missing land palette")?;
     let land = LandGenerator::new(SEED, land);
     let nether = NetherGenerator::new(SEED, data.nether.ok_or("missing nether palette")?);
-    let end = EndGenerator::new(SEED, data.end.ok_or("missing end palette")?);
+    let store = open(root, dimension)?;
+    let end = world_generation::end(&store, SEED, data.end.ok_or("missing end palette")?)?;
     let generate = move |key: ChunkKey| match dimension {
         Dimension::Overworld => land.generate(key.x, key.z),
         Dimension::Nether => nether.generate(key.x, key.z),
-        Dimension::End => end.generate(key.x, key.z),
+        Dimension::End => end.generate_beside(key.x, key.z, &|_, _| false),
     };
-    let store = open(root, dimension)?;
     let id = store.uuid()?;
     store.set_deferred_sync(true);
     let empty_bytes = directory_bytes(root)?;

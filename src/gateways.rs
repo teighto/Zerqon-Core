@@ -266,7 +266,15 @@ pub(crate) async fn passage(
     let Some(gate) = gate else {
         return Ok(None);
     };
-    let exit = match world.gates.exit(gate)? {
+    let known = world.gates.exit(gate)?;
+    if known.is_none() && world.natural_gateway(gate) {
+        // It leads exactly there, as in the original.
+        return Ok(Some(Position {
+            xyz: [100.5, 50.0, 0.5],
+            ..from
+        }));
+    }
+    let exit = match known {
         Some(exit) => exit,
         None if dimension == Dimension::End => other_end(state, world, blocks, gate).await?,
         None => return Ok(None),

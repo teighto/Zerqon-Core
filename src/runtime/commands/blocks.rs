@@ -183,6 +183,26 @@ impl State {
         world: &Arc<World>,
         edits: Vec<(Pos, u32, u32)>,
     ) -> Result<usize> {
+        self.destroy_like(world, edits, None).await
+    }
+
+    /// Something that flies breaks blocks of one kind, which leave what another
+    /// state of them would.
+    pub(in crate::runtime) async fn destroy_as(
+        &self,
+        world: &Arc<World>,
+        edits: Vec<(Pos, u32, u32)>,
+        state: u32,
+    ) -> Result<usize> {
+        self.destroy_like(world, edits, Some(state)).await
+    }
+
+    async fn destroy_like(
+        &self,
+        world: &Arc<World>,
+        edits: Vec<(Pos, u32, u32)>,
+        like: Option<u32>,
+    ) -> Result<usize> {
         let blocks = self.blocks.as_ref().ok_or("Blocks are unavailable")?;
         let items = self.items.as_ref().ok_or("Items are unavailable")?;
         let mut changed = 0;
@@ -203,11 +223,11 @@ impl State {
                 }
                 let cause = crate::loot::Cause {
                     items,
-                    block: Some(blocks.state(StateId(old))?),
+                    block: Some(blocks.state(StateId(like.unwrap_or(old)))?),
                     beside: &|_| None,
                     tool: &None,
                     explosion: None,
-                    by_entity: false,
+                    by_entity: like.is_some(),
                     scene: Default::default(),
                 };
                 let mut dice = crate::loot::Dice::random();
@@ -236,6 +256,7 @@ impl State {
                 lease,
                 writes,
                 spill: Some(Arc::clone(items)),
+                lossy: false,
             };
             changed += world.edit_blocks_with_drops_if(part, Some(drops)).await?;
         }

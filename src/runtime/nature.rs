@@ -607,6 +607,7 @@ impl State {
                 lease,
                 writes,
                 spill: None,
+                lossy: true,
             });
         }
         let mut ignition = None;

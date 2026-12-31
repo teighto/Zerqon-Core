@@ -103,6 +103,7 @@ impl State {
                 lease,
                 writes,
                 spill: Some(Arc::clone(items)),
+                lossy: true,
             });
         }
         world.edit_blocks_with_drops_if(edits, drops).await?;

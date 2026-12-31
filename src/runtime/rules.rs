@@ -46,6 +46,7 @@ impl Rule {
     pub(crate) const MobDecay: Self = Self::named("mob_explosion_drop_decay");
     pub(crate) const MobGriefing: Self = Self::named("mob_griefing");
     pub(crate) const GlobalSounds: Self = Self::named("global_sound_events");
+    pub(crate) const ProjectilesBreak: Self = Self::named("projectiles_can_break_blocks");
     pub(crate) const Regen: Self = Self::named("natural_health_regeneration");
     pub(crate) const MovementCheck: Self = Self::named("player_movement_check");
     pub(crate) const CreativeDelay: Self = Self::named("players_nether_portal_creative_delay");

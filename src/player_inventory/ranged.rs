@@ -284,30 +284,34 @@ pub(crate) enum DrawState {
     Cancel,
 }
 
+/// What clients need to know about the rocket that flies.
+pub(crate) fn rocket_metadata(
+    catalog: &zerqon_inventory::ItemCatalog,
+    id: i32,
+    data: &zerqon_inventory::Fireworks,
+) -> crate::Result<Vec<u8>> {
+    let item = catalog
+        .item_id("minecraft:firework_rocket")
+        .ok_or("missing rocket item")?;
+    let key = catalog
+        .component_id("minecraft:fireworks")
+        .ok_or("missing fireworks component")?;
+    let patch = ValidatedPatch::new(
+        [(key, ComponentValue::Fireworks(data.clone()))].into(),
+        Default::default(),
+        catalog,
+    )?;
+    let rocket = ItemStack::new(item, 1, patch)?;
+    Ok(crate::entity_packets::item_metadata(
+        id,
+        &Some(rocket),
+        catalog,
+    )?)
+}
+
 impl InventoryHandle {
-    pub(crate) fn rocket_metadata(
-        &self,
-        id: i32,
-        data: &zerqon_inventory::Fireworks,
-    ) -> crate::Result<Vec<u8>> {
-        let catalog = &self.service.catalog;
-        let item = catalog
-            .item_id("minecraft:firework_rocket")
-            .ok_or("missing rocket item")?;
-        let key = catalog
-            .component_id("minecraft:fireworks")
-            .ok_or("missing fireworks component")?;
-        let patch = ValidatedPatch::new(
-            [(key, ComponentValue::Fireworks(data.clone()))].into(),
-            Default::default(),
-            catalog,
-        )?;
-        let rocket = ItemStack::new(item, 1, patch)?;
-        Ok(crate::entity_packets::item_metadata(
-            id,
-            &Some(rocket),
-            catalog,
-        )?)
+    pub(crate) fn items(&self) -> &zerqon_inventory::ItemCatalog {
+        &self.service.catalog
     }
 
     pub(crate) async fn spend_rocket(

@@ -800,8 +800,31 @@ fn dimension_palettes(
             end_stone: state("end_stone")?,
             obsidian: state("obsidian")?,
             end_portal: state("end_portal")?,
+            end_gateway: state("end_gateway")?,
+            chorus_plant: {
+                let sides = ["down", "east", "north", "south", "up", "west"];
+                let mut plants = [0; 64];
+                for plant in &blocks.get("minecraft:chorus_plant")?.states {
+                    let bits = sides.iter().enumerate();
+                    let bits = bits.filter(|(_, side)| {
+                        plant.properties.get(**side).is_some_and(|on| on == "true")
+                    });
+                    plants[bits.fold(0, |sum, (bit, _)| sum | 1 << bit)] = plant.id;
+                }
+                plants
+            },
+            dead_flower: {
+                let flowers = &blocks.get("minecraft:chorus_flower")?.states;
+                let dead = flowers
+                    .iter()
+                    .find(|state| state.properties.get("age").is_some_and(|age| age == "5"));
+                dead?.id
+            },
             the_end: biome("the_end")?,
             end_highlands: biome("end_highlands")?,
+            end_midlands: biome("end_midlands")?,
+            end_barrens: biome("end_barrens")?,
+            small_end_islands: biome("small_end_islands")?,
         })
     })();
     (nether, end)

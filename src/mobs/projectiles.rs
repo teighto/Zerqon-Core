@@ -107,7 +107,13 @@ impl Mobs {
         let mut live = self.live.lock().map_err(|_| "mob lock poisoned")?;
         for (index, (id, ammo)) in ids.into_iter().zip(ammo).enumerate() {
             let rocket = if let ArrowAmmo::Rocket(data) = &ammo {
-                Some(fireworks::Flight::new(inventory, id, data, None, true)?)
+                Some(fireworks::Flight::new(
+                    inventory.items(),
+                    id,
+                    data,
+                    None,
+                    true,
+                )?)
             } else {
                 None
             };
@@ -183,16 +189,37 @@ impl Mobs {
         position: Point,
         velocity: Point,
     ) -> Result<()> {
+        let mut arrow = Arrow::dispensed(self.ids.next()?, position, velocity);
+        arrow.ammo = ammo;
+        arrow.recovery = Some(recovery);
+        self.release(arrow).await
+    }
+
+    pub(crate) async fn dispense_fireball(&self, from: Point, way: Point) -> Result<()> {
+        let fireball = Arrow::fireball(self.ids.next()?, from, way);
+        self.release(fireball).await
+    }
+
+    pub(crate) async fn dispense_rocket(
+        &self,
+        items: &zerqon_inventory::ItemCatalog,
+        stack: &zerqon_inventory::ItemStack,
+        from: Point,
+        velocity: Point,
+    ) -> Result<()> {
+        let mut rocket = Arrow::dispensed(self.ids.next()?, from, velocity);
+        let data = crate::player_inventory::ranged::firework_data(stack);
+        rocket.rocket = Some(fireworks::Flight::new(items, rocket.id, &data, None, true)?);
+        rocket.ammo = ArrowAmmo::Rocket(data);
+        self.release(rocket).await
+    }
+
+    async fn release(&self, arrow: Arrow) -> Result<()> {
         let _serial = self.serial.lock().await;
         let mut live = self.live.lock().map_err(|_| "mob lock poisoned")?;
         if live.arrows.len() >= MAX_ARROWS {
             return Err("Too many arrows in flight".into());
         }
-        // The kind of a mob arrow is only read from its source, replaced here.
-        let mut arrow = Arrow::mob(self.ids.next()?, 0, MobKind::Skeleton, position, velocity);
-        arrow.source = Source::Dispenser;
-        arrow.ammo = ammo;
-        arrow.recovery = Some(recovery);
         live.arrows.push(arrow);
         Ok(())
     }
@@ -264,6 +291,14 @@ impl Arrow {
     /// The team of the shooter does not hurt its own.
     fn spares(&self, players: &WorldPlayers, target: i32) -> bool {
         matches!(&self.source, Source::Player { uuid, .. } if players.allies(*uuid, target))
+    }
+
+    /// Something that a block shot.
+    fn dispensed(id: i32, position: Point, velocity: Point) -> Self {
+        // The kind of a mob is only read from the source, replaced here.
+        let mut arrow = Self::mob(id, 0, MobKind::Skeleton, position, velocity);
+        arrow.source = Source::Dispenser;
+        arrow
     }
 
     pub(super) fn mob(
@@ -610,6 +645,9 @@ impl Arrow {
                 std::array::from_fn(|axis| self.position[axis] + t * self.velocity[axis]);
             let [yaw, pitch] = angles(self.velocity);
             self.velocity = [0.; 3];
+            tasks
+                .touched
+                .push(self.touch([cell.x, cell.y, cell.z], self.flame, true));
             self.stuck = Some(cell);
             self.critical = false;
             self.age = 0;

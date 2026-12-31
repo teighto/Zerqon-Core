@@ -4,13 +4,17 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::Path,
+    sync::Arc,
 };
 use zerqon_world::{
-    NORMAL_GENERATION_GUARD, NORMAL_GENERATION_GUARD_V2, NORMAL_GENERATION_GUARD_V3, NormalVersion,
-    WorldStore,
+    EndGenerator, EndLand, EndPalette, EndWorld, NORMAL_GENERATION_GUARD,
+    NORMAL_GENERATION_GUARD_V2, NORMAL_GENERATION_GUARD_V3, NormalVersion, WorldStore,
 };
 
 const BINDING: &str = "normal-generator.json";
+/// It says that the End is the one of the official server. Ends that are older
+/// than this file keep their first land.
+const END_BINDING: &str = "end-generator.json";
 const GUARD: &str = "IMPORT_INCOMPLETE";
 
 #[derive(Deserialize, Serialize)]
@@ -26,6 +30,36 @@ struct Binding {
 pub struct PreparedWorld {
     pub seed: u64,
     pub normal_version: Option<NormalVersion>,
+}
+
+/// The land of the End, which stays the same as long as the world exists.
+pub fn end(store: &WorldStore, seed: u64, palette: EndPalette) -> Result<EndWorld> {
+    let path = store.root().join(END_BINDING);
+    let mut seed = seed;
+    if let Some(binding) = read_optional(&path)? {
+        let binding: Binding = serde_json::from_slice(&binding)?;
+        if binding.version != 2 {
+            return Err("the End was made by a newer generator".into());
+        }
+        // A flat world may have got another seed since then.
+        seed = binding.seed;
+    } else {
+        if store.has_chunks()? {
+            return Ok(EndWorld::Simple(Box::new(EndGenerator::new(seed, palette))));
+        }
+        let binding = Binding {
+            version: 2,
+            minecraft: "26.3".into(),
+            protocol: 777,
+            seed,
+        };
+        let temporary = path.with_extension("json.tmp");
+        let mut file = File::create(&temporary)?;
+        file.write_all(&serde_json::to_vec(&binding)?)?;
+        file.sync_all()?;
+        fs::rename(&temporary, &path)?;
+    }
+    Ok(EndWorld::Land(Arc::new(EndLand::new(seed, palette))))
 }
 
 pub fn prepare(path: &Path, normal: bool, configured: Option<u64>) -> Result<PreparedWorld> {

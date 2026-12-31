@@ -35,7 +35,7 @@ pub(crate) trait Terrain {
 const SEA: i32 = zerqon_world::NORMAL_SEA_LEVEL + 1;
 
 /// Java's generator of chance, which decides about the grid.
-struct Chance(i64);
+pub(super) struct Chance(i64);
 
 const MASK: i64 = (1 << 48) - 1;
 
@@ -52,19 +52,19 @@ impl Chance {
                 .wrapping_add(i64::from(salt)),
         )
     }
-    fn chunk(seed: u64, x: i32, z: i32) -> Self {
+    pub(super) fn chunk(seed: u64, x: i32, z: i32) -> Self {
         let mut first = Self::new(seed as i64);
         let (a, b) = (first.long(), first.long());
         Self::new(i64::from(x).wrapping_mul(a) ^ i64::from(z).wrapping_mul(b) ^ seed as i64)
     }
-    fn bits(&mut self, count: u32) -> i32 {
+    pub(super) fn bits(&mut self, count: u32) -> i32 {
         self.0 = (self.0.wrapping_mul(0x5_DEEC_E66D).wrapping_add(0xB)) & MASK;
         (self.0 >> (48 - count)) as i32
     }
     fn long(&mut self) -> i64 {
         (i64::from(self.bits(32)) << 32).wrapping_add(i64::from(self.bits(32)))
     }
-    fn below(&mut self, bound: i32) -> i32 {
+    pub(super) fn below(&mut self, bound: i32) -> i32 {
         if bound <= 1 {
             return 0;
         }
@@ -215,6 +215,12 @@ impl Site {
         Some(self)
     }
 
+    /// Whether one of its pieces stands in this column.
+    pub(crate) fn covers(&self, x: i32, z: i32) -> bool {
+        let mut pieces = self.pieces.iter();
+        pieces.any(|piece| super::aside(&piece.bounds, x, z) == [0, 0])
+    }
+
     /// The chunks that it covers.
     pub(crate) fn chunks(&self) -> impl Iterator<Item = (i32, i32)> + use<> {
         let [x0, _, z0] = self.bounds.min.map(|axis| axis.div_euclid(16));
@@ -265,15 +271,15 @@ fn mixed(seed: u64, [x, z]: [i32; 2], salt: u64) -> u64 {
 }
 
 /// How a building of its own kind is put down, before its height is known.
-struct Block<'a> {
-    name: String,
-    processors: &'a Arc<[Processor]>,
-    turn: Turn,
-    mirror: Mirror,
-    pivot: [i32; 2],
-    look: usize,
-    waterlog: bool,
-    legacy: bool,
+pub(super) struct Block<'a> {
+    pub name: String,
+    pub processors: &'a Arc<[Processor]>,
+    pub turn: Turn,
+    pub mirror: Mirror,
+    pub pivot: [i32; 2],
+    pub look: usize,
+    pub waterlog: bool,
+    pub legacy: bool,
 }
 
 impl Library {
@@ -297,6 +303,7 @@ impl Library {
                         | "jungle_temple"
                         | "swamp_hut"
                         | "buried_treasure"
+                        | "end_city"
                 ),
             })
     }
@@ -326,7 +333,7 @@ impl Library {
             Some(match &self.structures.get(name)?.plan {
                 Plan::Own(kind, _) => match kind.as_str() {
                     "fortress" | "stronghold" => 9,
-                    "mineshaft" => 8,
+                    "mineshaft" | "end_city" => 8,
                     "nether_fossil" | "swamp_hut" | "jungle_temple" | "desert_pyramid" => 2,
                     "buried_treasure" => 1,
                     _ => 3,
@@ -393,7 +400,11 @@ impl Library {
             if !self.lives(structure, biome, data) {
                 continue;
             }
-            let own = mixed(seed, chunk, set.placement.salt as u32 as u64);
+            let own = match name.trim_start_matches("minecraft:") {
+                // It is the same as in the official game.
+                "end_city" => seed,
+                _ => mixed(seed, chunk, set.placement.salt as u32 as u64),
+            };
             if let Some(site) = self.build(structure, chunk, None, own, terrain)? {
                 return Ok(Some(site));
             }
@@ -414,6 +425,7 @@ impl Library {
         let corner = chunk.map(|axis| axis * 16);
         let pieces = match &structure.plan {
             Plan::Jigsaw(plan) => self.assemble(plan, corner, place, terrain, &mut dice)?,
+            Plan::Own(kind, _) if kind == "end_city" => self.end_city(chunk, seed, terrain)?,
             Plan::Own(kind, value) => self.own(kind, value, corner, terrain, &mut dice)?,
         };
         Ok(Site::new(structure, chunk, pieces, seed))
@@ -477,7 +489,7 @@ impl Library {
         Ok(Site::of(name, vec![piece], seed).ok_or("an empty template")?)
     }
 
-    fn put(&self, block: Block<'_>, at: Point) -> Result<Piece> {
+    pub(super) fn put(&self, block: Block<'_>, at: Point) -> Result<Piece> {
         let size = self.template(&block.name)?.size;
         Ok(Piece {
             element: Arc::new(Element::Single {

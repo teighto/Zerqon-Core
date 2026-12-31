@@ -2,6 +2,7 @@ pub mod anvil;
 mod cache;
 mod chunk;
 mod dimensions;
+mod end;
 mod file_lock;
 mod land;
 pub mod metadata;
@@ -19,6 +20,7 @@ pub use dimensions::{
     Dimension, END_SPAWN, EndGenerator, EndPalette, NETHER_CEILING, NETHER_LAVA_LEVEL,
     NetherGenerator, NetherPalette,
 };
+pub use end::{EndBiome, EndLand, EndWorld, Spike};
 pub use file_lock::ExclusiveFileLock;
 pub use land::{Dungeon, LandBiome, LandGenerator, LandPalette, Layers, Material, Overworld};
 pub use metadata::{GenerationPolicy, SpawnPoint, WorldMetadata};

@@ -24,6 +24,29 @@ pub(crate) struct BulkDrops {
     pub writes: Vec<zerqon_world::DropWrite>,
     /// Containers that this edit takes away leave what they hold.
     pub spill: Option<Arc<zerqon_inventory::ItemCatalog>>,
+    /// What finds no room is lost, as the game itself must not stop for it.
+    pub lossy: bool,
+}
+
+/// So many items may fall out of one edit that must not fail.
+const MAX_SPILL: usize = 256;
+
+impl BulkDrops {
+    fn leave(
+        &mut self,
+        key: zerqon_world::DropKey,
+        item: crate::drop_record::DropRecord,
+    ) -> Result<()> {
+        if self.lossy && self.writes.len() >= MAX_SPILL {
+            return Ok(());
+        }
+        match self.lease.stage(key, item) {
+            Ok(write) => self.writes.push(write),
+            Err(error) if self.lossy && error.is::<crate::item_drops::ItemsFull>() => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
 }
 
 impl super::State {
@@ -69,6 +92,7 @@ impl super::State {
                         lease: service.reserve().await?,
                         writes: Vec::new(),
                         spill: Some(Arc::clone(items)),
+                        lossy: true,
                     }),
                     _ => None,
                 };
@@ -224,7 +248,7 @@ impl World {
                                     let key = zerqon_world::DropKey::new(uuid::Uuid::new_v4());
                                     let item =
                                         crate::item_drops::mined_record(key, stack, [x, y, z]);
-                                    batch.writes.push(batch.lease.stage(key, item)?);
+                                    batch.leave(key, item)?;
                                 }
                             }
                             if data.container_key(replacement) == kind {
@@ -250,7 +274,7 @@ impl World {
                                 )?;
                                 let key = zerqon_world::DropKey::new(uuid::Uuid::new_v4());
                                 let item = crate::item_drops::mined_record(key, stack, [x, y, z]);
-                                batch.writes.push(batch.lease.stage(key, item)?);
+                                batch.leave(key, item)?;
                                 continue;
                             }
                             let (stacks, _) = crate::menus::decode_container_state(
@@ -263,7 +287,7 @@ impl World {
                             for stack in stacks.into_iter().flatten() {
                                 let key = zerqon_world::DropKey::new(uuid::Uuid::new_v4());
                                 let item = crate::item_drops::mined_record(key, stack, [x, y, z]);
-                                batch.writes.push(batch.lease.stage(key, item)?);
+                                batch.leave(key, item)?;
                             }
                         }
                     }

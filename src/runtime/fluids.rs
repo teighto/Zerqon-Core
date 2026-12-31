@@ -414,6 +414,7 @@ async fn washed_drops(
                         .await?,
                     writes: Vec::new(),
                     spill: None,
+                    lossy: true,
                 });
             }
             let batch = batch.as_mut().expect("reserved item drops");

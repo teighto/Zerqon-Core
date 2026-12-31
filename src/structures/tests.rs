@@ -2,7 +2,9 @@ use super::*;
 use crate::runtime::Generator;
 use std::collections::BTreeMap;
 use zerqon_blocks::StateId;
-use zerqon_world::{LandGenerator, NetherGenerator, NormalGenerator, NormalVersion, Overworld};
+use zerqon_world::{
+    EndLand, EndWorld, LandGenerator, NetherGenerator, NormalGenerator, NormalVersion, Overworld,
+};
 
 const SEED: u64 = 12345;
 
@@ -34,6 +36,11 @@ fn wide(shelf: &Arc<Shelf>) -> Generator {
 fn nether(shelf: &Arc<Shelf>) -> Generator {
     let palette = shelf.data.nether.unwrap();
     Generator::Nether(NetherGenerator::new(SEED, palette), builder(shelf))
+}
+
+fn end(shelf: &Arc<Shelf>) -> Generator {
+    let land = EndLand::new(SEED, shelf.data.end.unwrap());
+    Generator::End(EndWorld::Land(Arc::new(land)), builder(shelf))
 }
 
 /// Where the nearest one of a kind stands.
@@ -130,7 +137,7 @@ fn inspect_new_land(chosen: impl Fn(&str) -> bool) -> usize {
     let shelf = shelf();
     let land = wide(&shelf);
     let library = shelf.library().unwrap();
-    let elsewhere = ["bastion_remnant", "fortress", "nether_fossil"];
+    let elsewhere = ["bastion_remnant", "fortress", "nether_fossil", "end_city"];
     let mut kinds = 0;
     for name in library.names().filter(|name| library.known(name)) {
         if !chosen(name) || name.contains("nether") || elsewhere.contains(&name) {
@@ -645,4 +652,100 @@ fn nothing_is_built_upon_the_spawn() {
 #[test]
 fn a_world_without_the_files_has_no_structures() {
     assert!(Builder::on(None, Uuid::nil(), SEED, None).is_none());
+}
+
+/// The nearest city with a ship behind some rings of cells.
+fn ship(land: &Generator, shelf: &Shelf) -> Arc<Site> {
+    let builder = land.builder().unwrap();
+    let mut sets = shelf.library().unwrap().sets.iter();
+    let set = sets.position(|set| set.name.contains("end_cities"));
+    let set = set.unwrap();
+    let terrain = land.land(&shelf.data);
+    let cells = (3..9).flat_map(|ring| (-ring..=ring).map(move |z| [ring, z]));
+    cells
+        .filter_map(|cell| builder.site(set, cell, &terrain))
+        .find(|site| {
+            let mut pieces = site.pieces.iter();
+            pieces.any(|piece| format!("{:?}", piece.element).contains("end_city/ship"))
+        })
+        .expect("no city has a ship")
+}
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn a_city_of_the_end_matches_the_official_one() {
+    // Everything expected here comes from an official world with this seed.
+    let shelf = shelf();
+    let land = end(&shelf);
+    let small = land
+        .builder()
+        .unwrap()
+        .near(62, 24, &land.land(&shelf.data));
+    assert_eq!(small.first().map(|site| site.pieces.len()), Some(11));
+
+    let site = ship(&land, &shelf);
+    assert_eq!((site.chunk, site.pieces.len()), ([127, -17], 99));
+    let (mut chunks, mut guards, mut frames) = (BTreeMap::new(), Vec::new(), Vec::new());
+    for (x, z) in site.chunks() {
+        let (chunk, born) = land.generate(x, z, &shelf.data);
+        chunks.insert((x, z), chunk);
+        guards.extend(born.mobs);
+        frames.extend(born.frames);
+    }
+    assert_eq!(guards.len(), 35);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].item, "minecraft:elytra");
+    assert_eq!(frames[0].at, [2037, 138, -320]);
+
+    let key = |at| shelf.blocks.state(block(&chunks, at).unwrap()).unwrap();
+    for (at, expected) in [
+        ([2037, 141, -327], "minecraft:dragon_wall_head"),
+        ([2037, 140, -302], "minecraft:brewing_stand"),
+        ([2035, 103, -216], "minecraft:ender_chest"),
+        ([2033, 90, -266], "minecraft:magenta_wall_banner"),
+        ([2007, 111, -261], "minecraft:purpur_pillar"),
+    ] {
+        assert_eq!(key(at).key(), expected, "{at:?}");
+    }
+    for [x, y, z] in [
+        [2010_i32, 127, -259],
+        [2008, 127, -257],
+        [2036, 137, -320],
+        [2038, 137, -320],
+        [2036, 103, -216],
+        [2075, 127, -220],
+    ] {
+        let chunk = &chunks[&(x.div_euclid(16), z.div_euclid(16))];
+        let [dx, dz] = [x, z].map(|axis| axis.rem_euclid(16) as u8);
+        assert_eq!(key([x, y, z]).key(), "minecraft:chest");
+        assert!(chunk.block_entity(dx, y, dz).is_some(), "{x} {y} {z}");
+    }
+}
+
+#[test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+fn an_old_end_keeps_its_islands_and_a_new_one_its_seed() {
+    use crate::world_generation::end;
+    let palette = shelf().data.end.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let store = zerqon_world::WorldStore::open(root.path().join("new")).unwrap();
+    let shown = |end: EndWorld| match end {
+        EndWorld::Simple(_) => String::from("simple"),
+        EndWorld::Land(land) => format!("{land:?}"),
+    };
+    assert_eq!(shown(end(&store, 7, palette).unwrap()), "EndLand(7)");
+    assert_eq!(shown(end(&store, 8, palette).unwrap()), "EndLand(7)");
+    let path = store.root().join("end-generator.json");
+    let binding = std::fs::read_to_string(&path).unwrap();
+    let newer = binding.replace("\"version\":2", "\"version\":3");
+    assert_ne!(newer, binding);
+    std::fs::write(&path, newer).unwrap();
+    assert!(end(&store, 7, palette).is_err());
+
+    let store = zerqon_world::WorldStore::open(root.path().join("old")).unwrap();
+    store
+        .save(&EndLand::new(7, palette).generate(0, 0))
+        .unwrap();
+    assert_eq!(shown(end(&store, 7, palette).unwrap()), "simple");
+    assert!(!store.root().join("end-generator.json").exists());
 }

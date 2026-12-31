@@ -39,6 +39,7 @@ pub(crate) fn from_components(
                 | "minecraft:poisonous_potato"
                 | "minecraft:pufferfish"
                 | "minecraft:spider_eye"
+                | "minecraft:chorus_fruit"
         )
     {
         return Ok(None);

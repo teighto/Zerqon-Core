@@ -15,7 +15,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
-use zerqon_blocks::StateId;
+use zerqon_blocks::{Direction, StateId};
 use zerqon_entities::MobKind;
 use zerqon_inventory::{ItemCatalog, ItemStack, Slot};
 use zerqon_world::{Chunk, MIN_Y, WORLD_HEIGHT};
@@ -39,16 +39,25 @@ pub(crate) struct Wagon {
     pub seed: u64,
 }
 
+/// An item in a frame on a wall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Hung {
+    pub at: Point,
+    pub facing: Direction,
+    pub item: &'static str,
+}
+
 /// Everything that comes with structures and is no block.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Arrivals {
     pub mobs: Vec<Newborn>,
     pub carts: Vec<Wagon>,
+    pub frames: Vec<Hung>,
 }
 
 impl Arrivals {
     pub(crate) fn is_empty(&self) -> bool {
-        self.mobs.is_empty() && self.carts.is_empty()
+        self.mobs.is_empty() && self.carts.is_empty() && self.frames.is_empty()
     }
 }
 
@@ -340,7 +349,7 @@ impl<'a> Canvas<'a> {
                 )?;
                 for (at, word) in &template.marks {
                     let at = place(piece, *at);
-                    self.mark(location, word, at, seed)?;
+                    self.mark(location, word, at, piece.turn, seed)?;
                 }
                 if *rigid {
                     self.bear(&template, piece);
@@ -546,7 +555,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Does what a structure block says.
-    fn mark(&mut self, template: &str, word: &str, at: Point, seed: u64) -> Result<()> {
+    fn mark(&mut self, template: &str, word: &str, at: Point, turn: Turn, seed: u64) -> Result<()> {
         if !self.has(at) {
             return Ok(());
         }
@@ -577,6 +586,27 @@ impl<'a> Canvas<'a> {
             }
             ("underwater_ruin", "drowned") => {
                 self.inhabit(MobKind::Drowned, at);
+                Ok(())
+            }
+            ("end_city", word) if word.starts_with("Chest") => {
+                self.stock(below, "chests/end_city_treasure", seed)
+            }
+            ("end_city", word) if word.starts_with("Sentry") => {
+                self.inhabit(MobKind::Shulker, at);
+                Ok(())
+            }
+            ("end_city", word) if word.starts_with("Elytra") => {
+                let facing = [
+                    Direction::South,
+                    Direction::West,
+                    Direction::North,
+                    Direction::East,
+                ][usize::from(turn.0 % 4)];
+                self.born.frames.push(Hung {
+                    at,
+                    facing,
+                    item: "minecraft:elytra",
+                });
                 Ok(())
             }
             _ => Ok(()),

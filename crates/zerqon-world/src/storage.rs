@@ -193,6 +193,13 @@ impl WorldStore {
         })
     }
 
+    /// Whether anything of this dimension was ever stored.
+    pub fn has_chunks(&self) -> Result<bool, WorldError> {
+        self.transactions
+            .as_ref()
+            .map_or(Ok(true), |transactions| transactions.has_chunks())
+    }
+
     pub fn load(&self, x: i32, z: i32) -> Result<Option<Chunk>, WorldError> {
         if let Some(transactions) = &self.transactions {
             let chunk = transactions

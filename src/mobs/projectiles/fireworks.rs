@@ -7,17 +7,19 @@ pub(super) struct Flight {
     metadata: Bytes,
     lifetime: u16,
     rider: Option<u64>,
+    /// It flies straight on, not up.
+    angled: bool,
 }
 
 impl Flight {
     pub(super) fn new(
-        inventory: &InventoryHandle,
+        items: &zerqon_inventory::ItemCatalog,
         id: i32,
         data: &Fireworks,
         rider: Option<(i32, u64)>,
         angled: bool,
     ) -> Result<Self> {
-        let mut metadata = inventory.rocket_metadata(id, data)?;
+        let mut metadata = crate::player_inventory::ranged::rocket_metadata(items, id, data)?;
         metadata.pop(); // Append the remaining 26.3 FireworkRocketEntity fields.
         if let Some((entity, _)) = rider {
             metadata.extend_from_slice(&[9, 19]);
@@ -32,6 +34,7 @@ impl Flight {
             metadata: metadata.into(),
             lifetime,
             rider: rider.map(|(_, revision)| revision),
+            angled,
         })
     }
 
@@ -145,7 +148,7 @@ impl Mobs {
         let id = self.ids.next()?;
         let data = crate::player_inventory::ranged::firework_data(&stack);
         let flight = Flight::new(
-            inventory,
+            inventory.items(),
             id,
             &data,
             source.gliding.then_some((owner.1, source.revision)),
@@ -226,7 +229,7 @@ impl Arrow {
                 let motion = Bytes::from(entity_packets::entity_motion(self.owner, self.velocity)?);
                 players.dispatch_batches(vec![(*uuid, self.owner, vec![motion])])?;
             }
-        } else if self.crossbow.is_none() {
+        } else if self.crossbow.is_none() && !flight.angled {
             for axis in [0, 2] {
                 self.velocity[axis] = (self.velocity[axis] * 1.15).clamp(-4., 4.);
             }

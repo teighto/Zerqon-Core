@@ -11,7 +11,7 @@ const FILE: &str = "border.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct Border {
+pub(crate) struct Border {
     x: f64,
     z: f64,
     /// The width right now. It moves to `target` within `ticks`.
@@ -103,7 +103,7 @@ impl Border {
         self.size / 2.0 - (x - self.x).abs().max((z - self.z).abs())
     }
 
-    pub(super) fn contains(&self, [x, _, z]: [i32; 3]) -> bool {
+    pub(crate) fn contains(&self, [x, _, z]: [i32; 3]) -> bool {
         self.distance(f64::from(x) + 0.5, f64::from(z) + 0.5) >= 0.0
     }
 
@@ -135,7 +135,7 @@ impl Border {
 }
 
 impl World {
-    pub(super) fn border(&self) -> Border {
+    pub(crate) fn border(&self) -> Border {
         *self
             .border
             .lock()

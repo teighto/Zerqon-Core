@@ -61,7 +61,7 @@ async fn stand(client: &mut Client) {
     client.send(30, &body).await;
 }
 
-async fn travel(server: &mut Server, client: &mut Client, at: [f64; 3]) {
+pub(super) async fn travel(server: &mut Server, client: &mut Client, at: [f64; 3]) {
     let [x, y, z] = at;
     server.command(&format!(
         "execute in the_end run tp Hunter {x:?} {y:?} {z:?}"

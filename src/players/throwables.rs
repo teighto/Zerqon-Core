@@ -3,6 +3,7 @@
 mod eyes;
 mod impacts;
 mod orbs;
+mod scatter;
 use super::*;
 use impacts::Impact;
 pub(crate) use impacts::{event as level_event, global_event};
@@ -138,6 +139,8 @@ struct Flight {
     age: u16,
     /// Where an eye of ender flies to.
     target: Point,
+    /// The block that stopped it.
+    struck: Option<[i32; 3]>,
 }
 
 pub(crate) struct Throwables {
@@ -200,6 +203,7 @@ impl Throwables {
                 velocity,
                 age: 0,
                 viewers: HashSet::new(),
+                struck: None,
                 target: position,
             });
         Ok(())
@@ -283,6 +287,7 @@ impl Throwables {
             velocity,
             age: 0,
             viewers: HashSet::new(),
+            struck: None,
             target,
         });
         drop(pending);
@@ -582,7 +587,11 @@ impl Flight {
                 min: p.map(|a| a - 0.00001),
                 max: p.map(|a| a + 0.00001),
             };
-            if !terrain.clear(point) || bodies.iter().any(|&a| inside(p, a)) {
+            let blocked = !terrain.clear(point);
+            if blocked {
+                self.struck = Some(cell);
+            }
+            if blocked || bodies.iter().any(|&a| inside(p, a)) {
                 if self.object == Kind::Pearl {
                     if let Some(target) = terrain.landing(self.position, self.velocity) {
                         self.land(state, target)?;

@@ -88,6 +88,8 @@ struct Live {
     loaded: bool,
     /// The dragon died, but the portal is not open yet.
     beaten: bool,
+    /// When a victory that could not be finished is tried again.
+    again: u64,
     /// Ticks since the dragon was there.
     missing: u32,
 }
@@ -108,6 +110,7 @@ impl Default for Lair {
                 awake: false,
                 loaded: false,
                 beaten: false,
+                again: 0,
                 missing: 0,
             }),
             news: Mutex::default(),
@@ -121,6 +124,9 @@ fn title(name: Option<&str>) -> serde_json::Value {
         None => serde_json::json!({"translate": "entity.minecraft.ender_dragon"}),
     }
 }
+
+/// Ticks between two attempts to finish a victory.
+const RETRY: u64 = 40;
 
 /// Where a tower stands.
 fn tower(index: usize) -> [i32; 2] {
@@ -392,12 +398,19 @@ impl Scene<'_> {
         let own = live.fight.as_ref().and_then(|fight| fight.dragon);
         live.beaten |= own.is_some_and(|dragon| slain.contains(&dragon));
         if live.beaten
+            && tick >= live.again
             && let Some(fight) = &mut live.fight
         {
-            // What fails is tried again in the next tick.
-            self.won(fight).await?;
-            live.beaten = false;
-            self.save(fight)?;
+            match self.won(fight).await {
+                Ok(()) => {
+                    live.beaten = false;
+                    self.save(fight)?;
+                }
+                Err(error) => {
+                    live.again = tick + RETRY;
+                    tracing::warn!(%error, "Could not open the portal of the dragon yet");
+                }
+            }
         }
         let quiet = live.fight.as_ref().is_some_and(|fight| fight.killed);
         self.show(live, !quiet)?;
@@ -439,6 +452,7 @@ impl Scene<'_> {
             fight: Some(fight),
             bar,
             missing,
+            beaten,
             ..
         } = live
         else {
@@ -465,7 +479,7 @@ impl Scene<'_> {
         if fight.revival.is_some() {
             self.advance(fight, &gems, &bar.players).await?;
         }
-        if !fight.killed {
+        if !fight.killed && !*beaten {
             self.mind(fight, bar, missing).await?;
         }
         if tick.is_multiple_of(20) {
@@ -695,9 +709,9 @@ impl Scene<'_> {
         let paint = self.paint()?;
         if let Some(&index) = fight.gateways.last() {
             let at = gateway(index);
-            self.world.make_noise(&[Noise::effect(at, 3000, 0, None)])?;
             let frame = crate::gateways::frame(at, paint.gateway, paint.bedrock, paint.air);
             self.build(frame).await?;
+            self.world.make_noise(&[Noise::effect(at, 3000, 0, None)])?;
         }
         if !fight.before
             && let Some([x, y, z]) = fight.exit

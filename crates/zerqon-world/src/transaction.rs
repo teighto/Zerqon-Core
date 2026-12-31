@@ -470,6 +470,12 @@ impl Transactions {
         })
     }
 
+    pub(crate) fn has_chunks(&self) -> Result<bool, WorldError> {
+        let read = self.db.begin_read().map_err(error)?;
+        let table = read.open_table(self.tables.chunks).map_err(error)?;
+        Ok(!table.is_empty().map_err(error)?)
+    }
+
     /// Another dimension stored in the same database, so domain commits stay atomic
     /// with the shared player records.
     pub(crate) fn view(&self, dimension: crate::Dimension) -> Result<Self, WorldError> {

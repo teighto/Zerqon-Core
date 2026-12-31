@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::touch::{Thrower, Touch};
 use zerqon_inventory::ComponentValue;
 
 pub(super) struct Impact {
@@ -10,6 +11,8 @@ pub(super) struct Impact {
     viewers: HashSet<Session>,
     /// A pearl that flew into a gateway.
     pearl: Option<Box<Flight>>,
+    /// The block that stopped it.
+    struck: Option<[i32; 3]>,
 }
 type EffectsList = Vec<(u8, u8, i32)>;
 
@@ -58,6 +61,8 @@ pub(super) enum Action {
     Extinguish(Dimension, Point),
     /// Takes the owner of this pearl through a gateway.
     Gateway(Box<Flight>),
+    /// A block that something hit.
+    Touch(Dimension, Touch),
     /// An item that falls down.
     Drop(Dimension, Point, ItemStack),
 }
@@ -74,6 +79,7 @@ impl Action {
                     pearl.land(state, exit.xyz)?;
                 }
             }
+            Self::Touch(dim, touch) => state.touch_block(dim, touch).await?,
             Self::Drop(dim, at, stack) => {
                 let key = zerqon_world::DropKey::new(Uuid::new_v4());
                 let cell = at.map(|axis| axis.floor() as i32);
@@ -148,6 +154,7 @@ impl Impact {
             item: f.item.clone(),
             viewers: f.viewers.clone(),
             pearl: (f.object == Kind::Pearl).then(|| Box::new(f.clone())),
+            struck: f.struck,
         }
     }
     fn send(&self, state: &State, packet: Bytes) -> Result<()> {
@@ -169,6 +176,19 @@ impl Impact {
         width: f64,
         actions: &mut Vec<Action>,
     ) -> Result<()> {
+        if let Some(cell) = self.struck {
+            let touch = Touch {
+                cell,
+                burning: false,
+                breaks: matches!(self.kind, Kind::Egg | Kind::Snowball | Kind::Wind),
+                by: match self.owner {
+                    MOB => Thrower::Mob,
+                    NOBODY => Thrower::Nobody,
+                    (uuid, _) => Thrower::Player(uuid),
+                },
+            };
+            actions.push(Action::Touch(self.dim, touch));
+        }
         match self.kind {
             Kind::Eye => {
                 let at = self.at.map(|axis| axis.floor() as i32);

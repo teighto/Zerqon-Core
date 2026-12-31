@@ -31,6 +31,8 @@ enum Effect {
     None,
     Arrow(ArrowAmmo),
     Throw(Thrown),
+    Fireball,
+    Rocket,
     Tnt,
     Mob(MobKind),
     Vehicle(Box<Vehicle>),
@@ -73,9 +75,9 @@ fn vector(face: Direction) -> [f64; 3] {
     step([0; 3], face).map(f64::from)
 }
 
-fn muzzle(pos: Pos, face: Direction) -> [f64; 3] {
+fn muzzle(pos: Pos, face: Direction, distance: f64) -> [f64; 3] {
     let direction = vector(face);
-    std::array::from_fn(|i| f64::from(pos[i]) + 0.5 + direction[i] * 0.7)
+    std::array::from_fn(|i| f64::from(pos[i]) + 0.5 + direction[i] * distance)
 }
 
 fn ammo(items: &ItemCatalog, stack: &ItemStack, key: &str) -> Option<ArrowAmmo> {
@@ -130,6 +132,11 @@ impl<'a> Planner<'a> {
             Thrown::from_key(key).filter(|kind| !matches!(kind, Thrown::Pearl | Thrown::Eye))
         {
             return used(Effect::Throw(kind));
+        }
+        match key {
+            "minecraft:fire_charge" => return used(Effect::Fireball),
+            "minecraft:firework_rocket" => return used(Effect::Rocket),
+            _ => {}
         }
         if let Some(kind) = MobKind::from_spawn_egg(key) {
             return used(Effect::Mob(kind));
@@ -382,7 +389,7 @@ pub(super) fn ejected(
 ) -> crate::drop_record::DropRecord {
     let direction = vector(face);
     let mut record = mined_record(key, stack, pos);
-    record.position = muzzle(pos, face);
+    record.position = muzzle(pos, face, 0.7);
     record.position[1] -= if face.horizontal() { 0.15625 } else { 0.125 };
     let speed = random() * 0.1 + 0.2;
     let spread = 0.0172275 * 6.0;
@@ -498,20 +505,19 @@ impl World {
             })
             .await?;
         for shot in fired {
-            let launched = !matches!(
-                shot.effect,
-                Effect::None | Effect::Tnt | Effect::Mob(_) | Effect::Box(_) | Effect::Vehicle(_)
-            );
+            let sound = match shot.effect {
+                Effect::Arrow(_) => SOUND_LAUNCH,
+                Effect::Throw(Thrown::Wind) => 1051,
+                Effect::Throw(_) => SOUND_LAUNCH,
+                Effect::Fireball => 1018,
+                Effect::Rocket => 1004,
+                _ => SOUND_DISPENSE,
+            };
             let (pos, face) = (shot.pos, shot.face);
             // The item is already spent, so a full world only loses the entity.
             if let Err(error) = self.release(state, shot).await {
                 tracing::debug!(%error, "Dispensed entity could not appear");
             }
-            let sound = if launched {
-                SOUND_LAUNCH
-            } else {
-                SOUND_DISPENSE
-            };
             let direction = Direction::ALL
                 .iter()
                 .position(|d| *d == face)
@@ -667,7 +673,7 @@ impl World {
     }
 
     async fn release(self: &Arc<Self>, state: &State, shot: Shot) -> Result<()> {
-        let mut position = muzzle(shot.pos, shot.face);
+        let mut position = muzzle(shot.pos, shot.face, 0.7);
         position[1] += 0.1;
         let aim = |power: f64, uncertainty: f64| {
             vector(shot.face).map(|v| triangle(v, 0.0172275 * uncertainty) * power)
@@ -690,8 +696,12 @@ impl World {
             Effect::Throw(kind) => {
                 let velocity = match kind {
                     Thrown::Splash | Thrown::Lingering | Thrown::Experience => aim(1.375, 3.0),
+                    Thrown::Wind => aim(1.0, 6.666_666_5),
                     _ => aim(1.1, 6.0),
                 };
+                if kind == Thrown::Wind {
+                    position = muzzle(shot.pos, shot.face, 1.0);
+                }
                 let item = shot.stack.with_count(1)?;
                 state.throwables.dispense(
                     state,
@@ -701,6 +711,18 @@ impl World {
                     [position, velocity],
                     false,
                 )
+            }
+            Effect::Fireball => {
+                let mobs = state.mobs_in(self.dimension).ok_or("missing mobs")?;
+                let from = muzzle(shot.pos, shot.face, 1.0);
+                mobs.dispense_fireball(from, aim(1.0, 6.666_666_5)).await
+            }
+            Effect::Rocket => {
+                let mobs = state.mobs_in(self.dimension).ok_or("missing mobs")?;
+                let items = state.items.as_ref().ok_or("missing items")?;
+                let from = muzzle(shot.pos, shot.face, 0.500_01);
+                mobs.dispense_rocket(items, &shot.stack, from, aim(0.5, 1.0))
+                    .await
             }
             Effect::Tnt => {
                 let tnt = state.tnt_in(self.dimension).ok_or("missing TNT service")?;

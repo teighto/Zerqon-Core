@@ -680,6 +680,7 @@ impl World {
                     lease,
                     writes,
                     spill: Some(Arc::clone(items)),
+                    lossy: true,
                 });
             }
             // Reserve after the item drops, in the order that players use.

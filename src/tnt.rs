@@ -770,6 +770,7 @@ impl TntService {
             lease,
             writes,
             spill: self.drops.as_ref().map(|(_, items)| Arc::clone(items)),
+            lossy: true,
         })
     }
 

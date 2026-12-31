@@ -1113,7 +1113,7 @@ async fn play(
     let mut last_rocket_use = None;
     let mut last_hit: Option<Instant> = None;
     let mut elytra_wear = None;
-    let mut throw_cooldowns = [0u64; 3];
+    let mut throw_cooldowns = [0u64; 4];
     // An eye does not fly away when its owner looks at a portal frame.
     let mut frame_click = None;
     let boundary_notice = false;
@@ -1253,6 +1253,8 @@ async fn play(
                 if !valid || state.tick.load(std::sync::atomic::Ordering::Acquire)>=pending.finish_tick{
                     let pending=meal.take().expect("active meal");
                     if valid{
+                        let rest=state.rest_after(profile.uuid,registration.id(),&pending.stack)?;
+                        throw_cooldowns[3]=throw_cooldowns[3].max(rest);
                         let result=state.finish_eating(profile.uuid,registration.id(),inventory,pending.hand,pending.stack,pending.slot).await;
                         item_response(result,&state,inventory,&mut writer).await?;
                     }
@@ -2336,9 +2338,12 @@ async fn play(
                     let location = state
                         .players
                         .saved_location(profile.uuid, registration.id())?;
-                    if location.hunger.level < 20
-                        || food.always_edible
-                        || mode == crate::game_mode::GameMode::Creative
+                    let tick = state.tick.load(std::sync::atomic::Ordering::Acquire);
+                    let rested = tick >= throw_cooldowns[3] || !state.scatters(&stack);
+                    if rested
+                        && (location.hunger.level < 20
+                            || food.always_edible
+                            || mode == crate::game_mode::GameMode::Creative)
                     {
                         let finish_tick = state
                             .tick
@@ -3010,6 +3015,9 @@ async fn play(
                         && state.tick.load(std::sync::atomic::Ordering::Acquire)
                             >= pending.finish_tick
                     {
+                        let rest =
+                            state.rest_after(profile.uuid, registration.id(), &pending.stack)?;
+                        throw_cooldowns[3] = throw_cooldowns[3].max(rest);
                         let result = state
                             .finish_eating(
                                 profile.uuid,

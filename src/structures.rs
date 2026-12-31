@@ -1,5 +1,6 @@
 //! Villages, ruins and other buildings of a new world. The buildings come from
 //! the files of the official server, which every installation has.
+mod city;
 mod draw;
 mod dungeon;
 mod halls;
@@ -14,7 +15,7 @@ mod template;
 mod tests;
 
 use library::Library;
-pub(crate) use raise::{Arrivals, Built, Canvas, FEATURES, Newborn, Wagon};
+pub(crate) use raise::{Arrivals, Built, Canvas, FEATURES, Hung, Newborn, Wagon};
 use sites::Spot;
 pub(crate) use sites::{Site, Terrain};
 pub(crate) use template::{Mirror, Turn};

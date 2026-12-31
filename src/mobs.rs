@@ -1050,6 +1050,7 @@ impl Mobs {
             known.breaths.extend(tasks.breaths);
             known.rammed.extend(tasks.rammed);
             known.fallen.extend(tasks.fallen);
+            known.touched.extend(tasks.touched);
         }
         if !landings.is_empty() {
             let mut known = self.landings.lock().map_err(|_| "mob lock poisoned")?;
