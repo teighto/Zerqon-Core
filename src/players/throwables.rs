@@ -74,7 +74,10 @@ use zerqon_protocol::codec::{put_string, put_varint};
 
 type Point = [f64; 3];
 type Session = (Uuid, i32);
+/// What a dispenser throws belongs to no one.
 const NOBODY: Session = (Uuid::nil(), 0);
+/// A mob threw it, so the rules between players do not matter.
+const MOB: Session = (Uuid::from_u128(1), 0);
 type Cell = (Dimension, i32, i32);
 type Nearby = HashMap<Cell, Vec<(Session, Point)>>;
 
@@ -170,8 +173,8 @@ impl Throwables {
         object: Kind,
         item: ItemStack,
         dimension: Dimension,
-        position: Point,
-        velocity: Point,
+        [position, velocity]: [Point; 2],
+        by_mob: bool,
     ) -> Result<()> {
         let kind = state
             .data
@@ -184,7 +187,7 @@ impl Throwables {
             .push(Flight {
                 object,
                 item,
-                owner: NOBODY,
+                owner: if by_mob { MOB } else { NOBODY },
                 origin: Source {
                     revision: 0,
                     dimension,
@@ -456,7 +459,7 @@ impl Flight {
         let (uuid, owner) = self.owner;
         let dimension = self.origin.dimension;
         if self.age >= 200
-            || (self.owner != NOBODY
+            || (!matches!(self.owner, NOBODY | MOB)
                 && self.object != Kind::Eye
                 && !state.players.throw_source(uuid, owner)?.is_some_and(|s| {
                     s.revision == self.origin.revision && s.dimension == dimension

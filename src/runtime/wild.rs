@@ -131,12 +131,21 @@ impl State {
             self.dragon_breath(mobs, at, fireball)?;
         }
         if !tasks.rammed.is_empty() {
-            self.ram_blocks(mobs.world(), tasks.rammed).await?;
+            let result = self.ram_blocks(mobs.world(), tasks.rammed).await;
+            if let Err(error) = result {
+                tracing::debug!(%error, "The dragon broke nothing");
+            }
         }
         for throw in tasks.throws {
             let (kind, stack) = self.thrown(&throw, items)?;
-            self.throwables
-                .dispense(self, kind, stack, dimension, throw.from, throw.velocity)?;
+            self.throwables.dispense(
+                self,
+                kind,
+                stack,
+                dimension,
+                [throw.from, throw.velocity],
+                true,
+            )?;
         }
         if self.players.rules.enabled(rules::Rule::MobDrops) {
             let mut records = Vec::new();
@@ -203,23 +212,8 @@ impl State {
         };
         let air = blocks.resolve("minecraft:air", &BTreeMap::new())?.0;
         let first = cells[0];
-        for cells in cells.chunks(16_384) {
-            let states = world.read_blocks(cells.to_vec()).await?;
-            let edits = cells.iter().zip(states);
-            let edits: Vec<_> = edits
-                .filter(|(_, id)| *id != air)
-                .map(|(cell, id)| (*cell, id, air))
-                .collect();
-            if edits.is_empty() {
-                continue;
-            }
-            match world.edit_blocks_if(edits).await {
-                Err(error) if error.is::<BulkEditConflict>() => {}
-                result => {
-                    result?;
-                }
-            }
-        }
+        let edits = cells.into_iter().map(|cell| (cell, air)).collect();
+        self.build(world, edits).await?;
         world.make_noise(&[Noise::effect(first, 2008, 0, None)])
     }
 

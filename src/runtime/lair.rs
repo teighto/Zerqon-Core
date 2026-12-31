@@ -86,6 +86,8 @@ struct Live {
     shown: bool,
     awake: bool,
     loaded: bool,
+    /// The dragon died, but the portal is not open yet.
+    beaten: bool,
     /// Ticks since the dragon was there.
     missing: u32,
 }
@@ -105,6 +107,7 @@ impl Default for Lair {
                 shown: false,
                 awake: false,
                 loaded: false,
+                beaten: false,
                 missing: 0,
             }),
             news: Mutex::default(),
@@ -386,10 +389,14 @@ impl Scene<'_> {
             live.opened = true;
         }
         let slain = self.mobs.take_slain()?;
-        if let Some(fight) = &mut live.fight
-            && fight.dragon.is_some_and(|dragon| slain.contains(&dragon))
+        let own = live.fight.as_ref().and_then(|fight| fight.dragon);
+        live.beaten |= own.is_some_and(|dragon| slain.contains(&dragon));
+        if live.beaten
+            && let Some(fight) = &mut live.fight
         {
+            // What fails is tried again in the next tick.
             self.won(fight).await?;
+            live.beaten = false;
             self.save(fight)?;
         }
         let quiet = live.fight.as_ref().is_some_and(|fight| fight.killed);
@@ -561,6 +568,10 @@ impl Scene<'_> {
         Ok(())
     }
 
+    async fn build(&self, edits: Vec<(Cell, u32)>) -> Result<usize> {
+        self.state.build(self.world, edits).await
+    }
+
     fn paint(&self) -> Result<Paint> {
         Paint::mix(self.blocks()?)
     }
@@ -633,10 +644,12 @@ impl Scene<'_> {
             self.open(&mut fight, false).await?;
         }
         let gems = self.drops.gems().await;
+        if fresh {
+            let towers = fight.towers.iter().enumerate();
+            let edits = towers.flat_map(|(index, &height)| spike(index, height, &paint));
+            self.build(edits.collect()).await?;
+        }
         for (index, &height) in fight.towers.iter().enumerate() {
-            if fresh {
-                self.world.edit_blocks(spike(index, height, &paint)).await?;
-            }
             if !gems.iter().any(|gem| crowns(gem, index, height)) {
                 self.crown(index, height, None).await?;
             }
@@ -673,25 +686,26 @@ impl Scene<'_> {
             }
         };
         let edits = podium(exit, active, &self.paint()?);
-        self.world.edit_blocks(edits).await?;
+        self.build(edits).await?;
         Ok(())
     }
 
     async fn won(&self, fight: &mut Fight) -> Result<()> {
         self.open(fight, true).await?;
         let paint = self.paint()?;
-        if let Some(index) = fight.gateways.pop() {
+        if let Some(&index) = fight.gateways.last() {
             let at = gateway(index);
             self.world.make_noise(&[Noise::effect(at, 3000, 0, None)])?;
             let frame = crate::gateways::frame(at, paint.gateway, paint.bedrock, paint.air);
-            self.world.edit_blocks(frame).await?;
+            self.build(frame).await?;
         }
         if !fight.before
             && let Some([x, y, z]) = fight.exit
         {
             let egg = vec![([x, y + 4, z], paint.egg)];
-            self.world.edit_blocks(egg).await?;
+            self.build(egg).await?;
         }
+        fight.gateways.pop();
         fight.before = true;
         fight.killed = true;
         fight.dragon = None;
@@ -917,14 +931,11 @@ impl Scene<'_> {
                 }
             }
         }
-        let states = self.world.read_blocks(cells.clone()).await?;
-        let edits = cells.into_iter().zip(states);
-        let edits = edits.filter(|(_, id)| *id != paint.air);
-        let edits = edits.map(|(cell, _)| (cell, paint.air)).collect();
-        self.world.edit_blocks(edits).await?;
+        let edits = cells.into_iter().map(|cell| (cell, paint.air)).collect();
+        self.build(edits).await?;
         let at = [f64::from(x) + 0.5, f64::from(height), f64::from(z) + 0.5];
         self.burst(at, 5.0, true).await?;
-        self.world.edit_blocks(spike(index, height, &paint)).await?;
+        self.build(spike(index, height, &paint)).await?;
         self.crown(index, height, Some(MIDDLE)).await
     }
 }

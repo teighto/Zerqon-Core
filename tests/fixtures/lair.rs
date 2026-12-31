@@ -114,6 +114,17 @@ async fn scenario() {
                 (&there(heart, "air", "closed"), "closed"),
                 (&there(rim, "bedrock", "framed"), "framed"),
                 ("kill @e[type=end_crystal]", "Killed 10 entities"),
+                (
+                    &format!("{end}run setblock 1 {} 1 chest", y + 1),
+                    "Changed the block",
+                ),
+                (
+                    &format!(
+                        "{end}run item replace block 1 {} 1 container.0 with diamond 3",
+                        y + 1
+                    ),
+                    "Replaced a slot",
+                ),
             ],
         )
         .await;
@@ -123,6 +134,9 @@ async fn scenario() {
     bar(&mut client, 1).await;
     answering(&mut client, async {
         until(&mut server, &there(heart, "end_portal", "open"), "open").await;
+        // What stood in the way drops what it held.
+        let spilled = format!("{end}if entity @e[type=item] run say it spilled");
+        until(&mut server, &spilled, "it spilled").await;
         until(
             &mut server,
             &there([0, y + 4, 0], "dragon_egg", "egg"),

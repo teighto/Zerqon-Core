@@ -693,9 +693,14 @@ impl World {
                     _ => aim(1.1, 6.0),
                 };
                 let item = shot.stack.with_count(1)?;
-                state
-                    .throwables
-                    .dispense(state, kind, item, self.dimension, position, velocity)
+                state.throwables.dispense(
+                    state,
+                    kind,
+                    item,
+                    self.dimension,
+                    [position, velocity],
+                    false,
+                )
             }
             Effect::Tnt => {
                 let tnt = state.tnt_in(self.dimension).ok_or("missing TNT service")?;

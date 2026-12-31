@@ -318,7 +318,7 @@ fn apply(
     let mut applied = vec![];
     for &(id, level, ticks) in effects {
         if player != owner
-            && owner != NOBODY
+            && owner != MOB
             && (!state.properties.pvp
                 || !state
                     .players
@@ -413,7 +413,7 @@ impl Clouds {
         self.add(Cloud {
             at,
             dim,
-            owner: NOBODY,
+            owner: MOB,
             age: 0,
             radius: if fireball { 3. } else { 5. },
             kind: if fireball {

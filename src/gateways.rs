@@ -188,7 +188,12 @@ async fn land_around(world: &World, [x, _, z]: Cell, radius: i32) -> Result<Land
 }
 
 /// Finds the other end of a gateway, or builds it.
-async fn other_end(world: &World, blocks: &Arc<Catalog>, gate: Cell) -> Result<Cell> {
+async fn other_end(
+    state: &State,
+    world: &Arc<World>,
+    blocks: &Arc<Catalog>,
+    gate: Cell,
+) -> Result<Cell> {
     let length = f64::from(gate[0]).hypot(f64::from(gate[2])).max(1e-4);
     let way = [f64::from(gate[0]) / length, f64::from(gate[2]) / length];
     let column = |step: f64| way.map(|axis| ((axis * step) / 16.0).floor() as i32);
@@ -212,7 +217,7 @@ async fn other_end(world: &World, blocks: &Arc<Catalog>, gate: Cell) -> Result<C
         step += 16.0;
         chunk = look(step).await?;
     }
-    let state = |name: &str| -> Result<u32> {
+    let block = |name: &str| -> Result<u32> {
         Ok(blocks
             .resolve(&format!("minecraft:{name}"), &BTreeMap::new())?
             .0)
@@ -222,7 +227,7 @@ async fn other_end(world: &World, blocks: &Arc<Catalog>, gate: Cell) -> Result<C
         None => {
             let [x, z] = way.map(|axis| (axis * step + 0.5).floor() as i32);
             let at = [x, 75, z];
-            world.edit_blocks(island(at, state("end_stone")?)).await?;
+            state.build(world, island(at, block("end_stone")?)).await?;
             at
         }
     };
@@ -231,11 +236,11 @@ async fn other_end(world: &World, blocks: &Arc<Catalog>, gate: Cell) -> Result<C
     let there = [x, y + 10, z];
     let edits = frame(
         there,
-        state("end_gateway")?,
-        state("bedrock")?,
-        state("air")?,
+        block("end_gateway")?,
+        block("bedrock")?,
+        block("air")?,
     );
-    world.edit_blocks(edits).await?;
+    state.build(world, edits).await?;
     world.gates.join(gate, there)?;
     Ok(there)
 }
@@ -263,7 +268,7 @@ pub(crate) async fn passage(
     };
     let exit = match world.gates.exit(gate)? {
         Some(exit) => exit,
-        None if dimension == Dimension::End => other_end(world, blocks, gate).await?,
+        None if dimension == Dimension::End => other_end(state, world, blocks, gate).await?,
         None => return Ok(None),
     };
     let kind = state

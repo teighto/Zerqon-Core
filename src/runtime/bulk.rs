@@ -26,6 +26,65 @@ pub(crate) struct BulkDrops {
     pub spill: Option<Arc<zerqon_inventory::ItemCatalog>>,
 }
 
+impl super::State {
+    /// Puts blocks into the world as the game itself does: whatever has to
+    /// make room for them drops what it holds. A later edit of the same place
+    /// wins.
+    pub(crate) async fn build(
+        &self,
+        world: &Arc<World>,
+        edits: Vec<([i32; 3], u32)>,
+    ) -> Result<usize> {
+        let mut parts = BTreeMap::<ChunkKey, BTreeMap<[i32; 3], u32>>::new();
+        for (at, block) in edits {
+            validate_position(at)?;
+            parts.entry(key(at)).or_default().insert(at, block);
+        }
+        // As few transactions as the limits allow.
+        let mut batches: Vec<(usize, BTreeMap<[i32; 3], u32>)> = Vec::new();
+        for part in parts.into_values() {
+            match batches.last_mut() {
+                Some((chunks, cells))
+                    if *chunks < MAX_EDIT_CHUNKS && cells.len() + part.len() <= MAX_EDIT_BLOCKS =>
+                {
+                    *chunks += 1;
+                    cells.extend(part);
+                }
+                _ => batches.push((1, part)),
+            }
+        }
+        let mut changed = 0;
+        for (_, cells) in batches {
+            // Somebody may build here at the same time.
+            for attempt in 0.. {
+                let places: Vec<_> = cells.keys().copied().collect();
+                let old = world.read_blocks(places).await?;
+                let edits = cells.iter().zip(old);
+                let edits: Vec<_> = edits
+                    .filter(|((_, new), old)| *new != old)
+                    .map(|((at, new), old)| (*at, old, *new))
+                    .collect();
+                let drops = match (self.drops_in(world.dimension), &self.items) {
+                    (Some(service), Some(items)) => Some(BulkDrops {
+                        lease: service.reserve().await?,
+                        writes: Vec::new(),
+                        spill: Some(Arc::clone(items)),
+                    }),
+                    _ => None,
+                };
+                match world.edit_blocks_with_drops_if(edits, drops).await {
+                    Err(error) if error.is::<BulkEditConflict>() && attempt < 4 => {}
+                    result => {
+                        changed += result?;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(changed)
+    }
+}
+
 impl World {
     pub async fn edit_blocks(&self, edits: Vec<([i32; 3], u32)>) -> Result<usize> {
         if edits.len() > MAX_EDIT_BLOCKS {
