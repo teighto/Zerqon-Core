@@ -462,6 +462,7 @@ impl Arrow {
         engine: &mut EntityWorld,
         changes: &mut Vec<EntityChange>,
     ) -> Result<bool> {
+        let id = aimed(engine, id);
         engine.set_weapon(zerqon_entities::Weapon {
             by_player: matches!(self.source, Source::Player { .. }),
             skeleton: matches!(self.source, Source::Mob(_)),
@@ -565,14 +566,15 @@ impl Arrow {
         let end = std::array::from_fn(|axis| self.position[axis] + self.velocity[axis]);
         let block = first_block(view, self.position, end);
         let distance = self.velocity.iter().map(|v| v * v).sum::<f64>().sqrt();
-        for mob in engine.nearby(self.position, (distance + 5.).min(128.))? {
-            if !mob.alive() || mob.id == self.owner || self.hit.contains(&mob.id) {
-                continue;
-            }
-            if let Some(t) = body_hit(self.position, end, mob.position, mob.dimensions()) {
-                hits.push((t, mob.id, false));
-            }
-        }
+        let spared = |id: i32| id == self.owner || self.hit.contains(&id);
+        mobs_hit(
+            engine,
+            self.position,
+            end,
+            (distance + 5.).min(128.),
+            spared,
+            &mut hits,
+        )?;
         hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let thing = self.first_thing(things, end, block.map(|(t, _)| t));
         for (t, id, player) in hits {
@@ -773,6 +775,50 @@ fn angles([x, y, z]: Point) -> [f32; 2] {
         x.atan2(z).to_degrees() as f32,
         y.atan2(x.hypot(z)).to_degrees() as f32,
     ]
+}
+
+/// Every mob on the way, the dragon by its parts.
+fn mobs_hit(
+    engine: &EntityWorld,
+    start: Point,
+    end: Point,
+    reach: f64,
+    spared: impl Fn(i32) -> bool,
+    hits: &mut Vec<(f64, i32, bool)>,
+) -> Result<()> {
+    for mob in engine.nearby(start, reach)? {
+        if mob.alive()
+            && mob.kind != MobKind::EnderDragon
+            && !spared(mob.id)
+            && let Some(t) = body_hit(start, end, mob.position, mob.dimensions())
+        {
+            hits.push((t, mob.id, false));
+        }
+    }
+    for dragon in engine.dragons() {
+        if !dragon.alive() || spared(dragon.id) {
+            continue;
+        }
+        for (part, feet, size) in engine.parts(dragon.id).into_iter().flatten() {
+            if !spared(part)
+                && let Some(t) = body_hit(start, end, feet, size)
+            {
+                hits.push((t, part, false));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The mob that this number belongs to. The next hit meets the right part.
+fn aimed(engine: &mut EntityWorld, id: i32) -> i32 {
+    match engine.dragon_of(id) {
+        Some(dragon) => {
+            engine.aim_at(dragon, id);
+            dragon
+        }
+        None => id,
+    }
 }
 
 fn body_hit(start: Point, end: Point, feet: Point, [width, height]: [f64; 2]) -> Option<f64> {

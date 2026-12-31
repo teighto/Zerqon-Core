@@ -4363,6 +4363,8 @@ mod attributes;
 #[path = "fixtures/falls.rs"]
 mod falls;
 
+#[path = "fixtures/lair.rs"]
+mod lair;
 #[path = "fixtures/props.rs"]
 mod props;
 #[path = "fixtures/vehicles.rs"]

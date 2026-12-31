@@ -58,6 +58,7 @@ fn trigger(deed: &Deed) -> Option<&'static str> {
         Deed::Filled(_) => "filled_bucket",
         Deed::Bred { .. } => "bred_animals",
         Deed::Tamed(_) => "tame_animal",
+        Deed::Summoned(_) => "summoned_entity",
         Deed::Cured { .. } => "cured_zombie_villager",
         Deed::Traded { .. } => "villager_trade",
         Deed::Interacted { .. } => "player_interacted_with_entity",
@@ -171,7 +172,7 @@ fn meets(judge: &Judge<'_>, wanted: &Value, deed: &Deed) -> bool {
                 .into_iter()
                 .all(|wanted| judge.holds(wanted, of(child)))
         }
-        Deed::Tamed(pet) => judge.holds(&wanted["entity"], of(pet)),
+        Deed::Tamed(being) | Deed::Summoned(being) => judge.holds(&wanted["entity"], of(being)),
         Deed::Cured { zombie, villager } => {
             judge.holds(&wanted["zombie"], of(zombie))
                 && judge.holds(&wanted["villager"], of(villager))

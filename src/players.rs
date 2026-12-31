@@ -220,8 +220,14 @@ impl EntityIds {
         Ok(())
     }
     pub fn next(&self) -> Result<i32, PlayerError> {
+        self.next_of(1)
+    }
+    /// The first of several numbers in a row.
+    pub fn next_of(&self, count: i32) -> Result<i32, PlayerError> {
         self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                id.checked_add(count)
+            })
             .map_err(|_| PlayerError::Capacity)
     }
 }
@@ -1518,6 +1524,18 @@ impl Players {
     ) -> Result<(), PlayerError> {
         let damage = self.difficulty().scale_mob_damage(damage);
         self.mob_hit(id, origin, (damage, None), attacker, kind)
+    }
+
+    /// Something throws a player away without hurting.
+    pub(crate) fn shove(&self, id: i32, push: [f64; 3]) -> Result<(), PlayerError> {
+        let inner = self.inner.lock().map_err(|_| PlayerError::Unavailable)?;
+        let mut players = inner.values();
+        let Some(player) = players.find(|player| player.active && player.id == id) else {
+            return Ok(());
+        };
+        let packet = entity_packets::entity_motion(id, push).map_err(|_| PlayerError::Invalid)?;
+        enqueue(player, vec![packet.into()]);
+        Ok(())
     }
 
     /// Lands a mob's hit. The second amount is what the plugins settled on.

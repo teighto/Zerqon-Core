@@ -5,7 +5,7 @@ mod impacts;
 mod orbs;
 use super::*;
 use impacts::Impact;
-pub(crate) use impacts::event as level_event;
+pub(crate) use impacts::{event as level_event, global_event};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -95,6 +95,7 @@ fn distance2(a: Point, b: Point) -> f64 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
 }
 
+#[derive(Clone)]
 pub(crate) struct Source {
     pub revision: u64,
     dimension: Dimension,
@@ -119,6 +120,7 @@ impl Players {
     }
 }
 
+#[derive(Clone)]
 struct Flight {
     object: Kind,
     item: ItemStack,
@@ -561,6 +563,16 @@ impl Flight {
                 return Ok(false);
             }
             if dimension.contains_y(cell[1]) && terrain.state(cell).is_none() {
+                return Ok(false);
+            }
+            if self.object == Kind::Pearl
+                && terrain
+                    .state(cell)
+                    .and_then(|id| terrain.blocks.state(id).ok())
+                    .is_some_and(|block| block.key() == "minecraft:end_gateway")
+            {
+                self.position = p;
+                hits.push(Impact::new(self));
                 return Ok(false);
             }
             let point = Aabb {

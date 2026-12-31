@@ -40,6 +40,7 @@ mod beacons;
 mod biomes;
 mod books;
 mod border;
+mod bottling;
 pub(crate) mod bulk;
 mod chunk_frames;
 mod commands;
@@ -55,6 +56,7 @@ mod hearths;
 pub mod java_host;
 mod journal;
 pub(crate) use journal::LOOK_TICKS;
+mod lair;
 mod landing;
 mod lightning;
 mod redstone;
@@ -197,6 +199,7 @@ pub struct State {
     memory: commands::functions::Memory,
     pub(crate) pace: commands::pace::Pace,
     pub throwables: crate::players::throwables::Throwables,
+    pub(crate) lair: lair::Lair,
     pub queries: Arc<crate::server_queries::ServerQueries>,
     pub native_read_budget: crate::native_query_runtime::NativeReadBudget,
     pub player_control_budget: crate::player_control::ControlBudget,
@@ -927,6 +930,23 @@ impl State {
                     })
                     .await?,
                 );
+                // Saved mobs keep their numbers, so they come before all that get
+                // new ones.
+                let realm_mobs = Mobs::open(
+                    MobConfig {
+                        path: mob_path,
+                        capacity: settings.max_entities,
+                        natural_spawning: settings.spawn_mobs,
+                        visibility_radius: f64::from(properties.view_distance) * 16.0,
+                    },
+                    Arc::clone(&realm_world),
+                    realm_world.players.clone(),
+                    Arc::clone(data),
+                    Arc::clone(blocks),
+                    Arc::clone(&entity_ids),
+                    Arc::clone(&gameplay),
+                )
+                .await?;
                 let drops = if data.entity_type("minecraft:item").is_some() {
                     Some(
                         crate::item_drops::ItemDrops::open(
@@ -947,21 +967,6 @@ impl State {
                 } else {
                     None
                 };
-                let realm_mobs = Mobs::open(
-                    MobConfig {
-                        path: mob_path,
-                        capacity: settings.max_entities,
-                        natural_spawning: settings.spawn_mobs,
-                        visibility_radius: f64::from(properties.view_distance) * 16.0,
-                    },
-                    Arc::clone(&realm_world),
-                    realm_world.players.clone(),
-                    Arc::clone(data),
-                    Arc::clone(blocks),
-                    Arc::clone(&entity_ids),
-                    Arc::clone(&gameplay),
-                )
-                .await?;
                 let tnt = if data.default_block_state("minecraft:tnt").is_some() {
                     let damage = Arc::new(crate::blast_damage::BlastDamage::new(
                         Arc::clone(&realm_world),
@@ -1127,6 +1132,7 @@ impl State {
             auth,
             players,
             throwables: crate::players::throwables::Throwables::new(Arc::clone(&entity_ids)),
+            lair: lair::Lair::default(),
             fishing: crate::fishing::Fishing::new(entity_ids),
             digs: noise::Digs::default(),
             readers: books::Readers::default(),
@@ -1718,6 +1724,7 @@ impl Drop for PreparedChunkCompletion {
 pub struct World {
     pub(crate) seed: u64,
     pub(crate) portals: crate::portals::PortalIndex,
+    pub(crate) gates: crate::gateways::Gates,
     daylight: Mutex<daylight::Daylight>,
     border: Mutex<border::Border>,
     forced: Mutex<forced::Forced>,
@@ -2105,6 +2112,7 @@ impl World {
         Ok(Self {
             seed,
             portals: crate::portals::PortalIndex::open(path),
+            gates: crate::gateways::Gates::open(path),
             fluids: Arc::new(fluids::Queue::open(path, store.uuid()?, dimension)?),
             gravity: Arc::default(),
             redstone: Arc::new(redstone::Queue::open(path, store.uuid()?, dimension)?),

@@ -108,6 +108,12 @@ pub(super) enum ItemAction {
         hand: zerqon_inventory::Hand,
         expected: zerqon_inventory::ItemStack,
     },
+    /// Fills the bottle in a hand.
+    Bottle {
+        hand: zerqon_inventory::Hand,
+        expected: zerqon_inventory::ItemStack,
+        result: zerqon_inventory::ItemStack,
+    },
     /// Dresses a stand, or fills or turns a frame.
     Furnish {
         prop: DropKey,

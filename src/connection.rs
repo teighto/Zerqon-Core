@@ -2088,6 +2088,34 @@ async fn play(
                     && play.inventory_count <= 64
                     && meal.is_none()
                     && let Some(stack) = inventory.held_stack(hand)?
+                    && inventory.item_key(&stack)? == "minecraft:glass_bottle"
+                {
+                    let actor = (profile.uuid, registration.id());
+                    let result = output
+                        .wait(
+                            &mut play,
+                            state.fill_bottle(actor, inventory, hand, [yaw, pitch]),
+                        )
+                        .await?;
+                    if matches!(result, Ok(true)) {
+                        state
+                            .players
+                            .swing(profile.uuid, registration.id(), hand, false)?;
+                    }
+                    item_response(result.map(|_| ()), &state, inventory, &mut writer).await?;
+                    block_response(
+                        &state,
+                        profile.uuid,
+                        registration.id(),
+                        sequence as u32,
+                        Ok(()),
+                    )?;
+                    continue;
+                }
+                if can_interact
+                    && play.inventory_count <= 64
+                    && meal.is_none()
+                    && let Some(stack) = inventory.held_stack(hand)?
                     && zerqon_entities::MobKind::from_spawn_egg(&inventory.item_key(&stack)?)
                         .is_some()
                     && let Some(mobs) = state.mobs_in(dimension)
@@ -2829,6 +2857,11 @@ async fn play(
                             portal_check(&state, world, dimension, &mut play, &mut output).await?
                             && let Some(target) = state.world_in(to)
                         {
+                            if to == dimension {
+                                // A gateway leads to another place of the same world.
+                                state.players.teleport_in(profile.uuid, None, arrival)?;
+                                continue;
+                            }
                             leave_dimension(&state, profile.uuid, registration.id(), inventory)
                                 .await;
                             let location = state

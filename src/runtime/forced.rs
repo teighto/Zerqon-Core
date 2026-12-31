@@ -122,7 +122,7 @@ impl World {
     }
 
     /// Plugins hold a chunk, each on its own account.
-    fn ticket(&self, plugin: &str, columns: &[Column], add: bool) -> Result<()> {
+    pub(super) fn ticket(&self, plugin: &str, columns: &[Column], add: bool) -> Result<()> {
         self.with_forced(|forced| {
             for column in columns {
                 if add {

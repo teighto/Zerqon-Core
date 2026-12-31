@@ -27,6 +27,7 @@ mod environment;
 mod fishing;
 mod game_data;
 mod game_mode;
+mod gateways;
 mod holder;
 mod hunger;
 mod ignition_item;

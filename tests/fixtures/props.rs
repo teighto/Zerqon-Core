@@ -12,7 +12,7 @@ fn place_on(block: [i32; 3], side: u8, sequence: i32) -> Vec<u8> {
 
 /// Clicks until something appears. Right after a teleport the land around is
 /// still on its way, and the server takes no clicks on it.
-async fn places(client: &mut Client, block: [i32; 3], kind: i32) -> i32 {
+pub(super) async fn places(client: &mut Client, block: [i32; 3], kind: i32) -> i32 {
     for sequence in 10..30 {
         client.send(66, &place_on(block, 1, sequence)).await;
         let pause = tokio::time::Instant::now() + Duration::from_millis(500);

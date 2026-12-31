@@ -264,20 +264,13 @@ impl Arrow {
             let end = std::array::from_fn(|i| start[i] + self.velocity[i]);
             let block = first_block(view, start, end);
             let mut travel = block.map_or(1., |(t, _)| t);
+            let mut hits = hits;
+            mobs_hit(engine, start, end, 12., |_| false, &mut hits)?;
             if block.is_some() && !data.explosions.is_empty() {
                 explode = true;
             }
             for (t, _, _) in hits {
                 if t < travel {
-                    travel = t;
-                    explode = true;
-                }
-            }
-            for mob in engine.nearby(start, 12.)? {
-                if mob.alive()
-                    && let Some(t) = body_hit(start, end, mob.position, mob.dimensions())
-                    && t < travel
-                {
                     travel = t;
                     explode = true;
                 }

@@ -454,6 +454,34 @@ impl ItemEdit {
                 let name = inventory.catalog().item(expected.item())?.key.clone();
                 deeds.push(Deed::Count("minecraft:used", name, 1));
             }
+            ItemAction::Bottle {
+                hand,
+                expected,
+                result,
+            } => {
+                let index = hand_slot(&next, *hand);
+                if next.inventory.slots()[index].as_ref() != Some(expected) {
+                    return Err("The item in this hand has changed".into());
+                }
+                let catalog = inventory.catalog();
+                let mut gift = Some(result.clone());
+                if policy.creative {
+                    let mut owned = next.inventory.slots()[5..].iter().flatten();
+                    gift = gift.filter(|_| !owned.any(|stack| stack.same_kind(result)));
+                } else {
+                    use_up(&mut next, index, expected, catalog)?;
+                    if expected.count() == 1 {
+                        next.inventory
+                            .set_slot(catalog, index as i16, gift.take())?;
+                    }
+                }
+                if let Some(gift) = gift {
+                    let inserted = next.inventory.insert_pickup(catalog, &gift, policy)?;
+                    new_stacks.extend(inserted.remainder);
+                }
+                let name = catalog.item(expected.item())?.key.clone();
+                deeds.push(Deed::Count("minecraft:used", name, 1));
+            }
             ItemAction::Furnish {
                 prop: key,
                 hand,

@@ -142,7 +142,7 @@ impl EntityWorld {
         strength: f64,
     ) -> Result<Vec<EntityChange>, EntityError> {
         let mob = self.entities.get_mut(&id).ok_or(EntityError::Missing)?;
-        if !mob.alive() || !(0.0..=1.0).contains(&strength) {
+        if !mob.alive() || mob.kind == MobKind::EnderDragon || !(0.0..=1.0).contains(&strength) {
             return Ok(Vec::new());
         }
         let mut changes = Vec::new();

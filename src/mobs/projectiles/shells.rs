@@ -26,6 +26,12 @@ pub(crate) struct Tasks {
     /// Places where a small fireball may start a fire.
     pub sparks: Vec<[i32; 3]>,
     pub gifts: Vec<zerqon_entities::Gift>,
+    /// Where the breath of a dragon burns, and whether it was a fireball.
+    pub breaths: Vec<(Point, bool)>,
+    /// Where a dragon began to die.
+    pub fallen: Vec<Point>,
+    /// The blocks that a dragon flew through.
+    pub rammed: Vec<[i32; 3]>,
     /// Vehicles, frames, stands and crystals that got hit.
     pub struck: Vec<Struck>,
 }
@@ -170,6 +176,7 @@ impl Arrow {
             }
             return Ok(true);
         }
+        let id = aimed(engine, id);
         let Some(old) = engine.get(id).cloned() else {
             return Ok(false);
         };
@@ -222,12 +229,7 @@ impl Arrow {
         match shell.shot {
             Shot::LargeFireball => explode(true),
             Shot::Skull => explode(false),
-            Shot::DragonFireball => tasks.throws.push(Throw {
-                shot: Shot::DragonFireball,
-                from: self.position,
-                velocity: [0.0, -0.5, 0.0],
-                potion: 26,
-            }),
+            Shot::DragonFireball => tasks.breaths.push((self.position, true)),
             // The fire goes where the fireball was before it hit the block.
             Shot::SmallFireball if against.is_some() => {
                 let back = towards(self.velocity, [0.0; 3]);
@@ -257,14 +259,9 @@ impl Arrow {
             let end = std::array::from_fn(|axis| self.position[axis] + self.velocity[axis]);
             let block = first_block(view, self.position, end);
             let distance = length(self.velocity);
-            for mob in engine.nearby(self.position, (distance + 5.0).min(128.0))? {
-                if mob.alive()
-                    && mob.id != self.owner
-                    && let Some(t) = body_hit(self.position, end, mob.position, mob.dimensions())
-                {
-                    hits.push((t, mob.id, false));
-                }
-            }
+            let reach = (distance + 5.0).min(128.0);
+            let spared = |id| id == self.owner;
+            mobs_hit(engine, self.position, end, reach, spared, &mut hits)?;
             hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             let first = hits
                 .first()

@@ -1635,6 +1635,8 @@ async fn a_guest_fuel_fault_disables_only_that_plugin_and_releases_the_cpu_permi
         ActorLimits {
             cpu_jobs: 1,
             quantum: 32,
+            // On a busy computer the clock must not run out before the fuel.
+            callback_timeout: Duration::from_secs(3),
             ..ActorLimits::default()
         },
     );

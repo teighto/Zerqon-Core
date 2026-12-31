@@ -183,3 +183,40 @@ async fn restart_resumes_a_lava_fall_and_water_solidifies_its_source() {
     .await
     .expect("lava restart scenario timed out");
 }
+
+/// Every bottle takes water from a source and leaves the source there.
+#[tokio::test]
+#[ignore = "requires prepared official Minecraft 26.3 data"]
+async fn glass_bottles_fill_from_a_source() {
+    timeout(Duration::from_secs(60), async {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = Server::start_in_mode(directory.path(), "survival");
+        let mut client = Client::join(&server.address, "River").await;
+        let blocks = Catalog::embedded().unwrap();
+        let held = |key, count| item_stack(blocks.item_id(key).unwrap() as i32, count);
+        server.command("give River glass_bottle 3");
+        client.sync().await;
+        bucket(&mut client, 61).await;
+        assert_eq!(client.snapshot.hands[0], held("minecraft:glass_bottle", 3));
+        server
+            .confirmed("setblock 2 64 0 water", "Changed the block at")
+            .await;
+        client.ordered_snapshot().await;
+        bucket(&mut client, 62).await;
+        assert_eq!(client.snapshot.hands[0], held("minecraft:glass_bottle", 2));
+        for sequence in [63, 64] {
+            bucket(&mut client, sequence).await;
+        }
+        let potion = blocks.item_id("minecraft:potion").unwrap() as i32;
+        let slots = client.snapshot.slots.iter().flatten();
+        let filled = slots.filter(|stack| stack.item == potion).count();
+        assert_eq!(filled, 3, "each bottle of water has its own slot");
+        server
+            .confirmed("execute if block 2 64 0 water run say it stays", "it stays")
+            .await;
+        drop(client);
+        server.stop().await;
+    })
+    .await
+    .expect("the bottles timed out");
+}

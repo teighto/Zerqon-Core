@@ -23,7 +23,7 @@ use zerqon_world::{DropKey, DropWrite};
 mod fleet;
 mod gallery;
 pub(crate) use fleet::{Presence, REACH};
-pub(crate) use gallery::{Blow, Toll, hangs};
+pub(crate) use gallery::{Blow, Gem, Toll, hangs};
 
 struct Item {
     id: i32,

@@ -24,7 +24,15 @@ impl State {
     }
 
     /// Blows up the crystal that somebody hit.
-    pub(crate) async fn finish_toll(&self, dimension: Dimension, toll: Toll) -> Result<()> {
+    pub(crate) async fn finish_toll(
+        &self,
+        dimension: Dimension,
+        toll: Toll,
+        by: Option<Uuid>,
+    ) -> Result<()> {
+        if let Some(crystal) = toll.crystal.filter(|_| dimension == Dimension::End) {
+            self.crystal_struck(crystal, by);
+        }
         let (Some(at), Some(tnt)) = (toll.burst, self.tnt_in(dimension)) else {
             return Ok(());
         };
@@ -125,7 +133,7 @@ impl State {
         let creative = mode == crate::game_mode::GameMode::Creative;
         let toll = drops.knock(target, Blow::Hand { creative }).await?;
         let toll = toll.unwrap_or_default();
-        self.finish_toll(dimension, toll).await?;
+        self.finish_toll(dimension, toll, Some(uuid)).await?;
         Ok(Some(toll.hurt && !creative))
     }
 
@@ -262,6 +270,9 @@ impl State {
             expected: stack,
         };
         mixed::edit_item(self, uuid, session, Some(inventory), action).await?;
+        if body == Body::Crystal && dimension == Dimension::End {
+            self.crystal_placed();
+        }
         let (sound, how) = match body {
             Body::Frame => ("minecraft:entity.item_frame.place", [1.0, 1.0]),
             Body::GlowFrame => ("minecraft:entity.glow_item_frame.place", [1.0, 1.0]),

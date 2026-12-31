@@ -45,6 +45,9 @@ pub struct Extra {
     /// Ticks until something of its own happens, as the next egg of a hen.
     #[serde(skip_serializing_if = "is_default")]
     pub timer: i32,
+    /// What the dragon does.
+    #[serde(skip_serializing_if = "is_default")]
+    pub phase: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -246,6 +249,7 @@ impl Mob {
     pub(super) fn valid_extra(&self) -> bool {
         let extra = &self.extra;
         (extra.size == 0 || self.kind.sized() && extra.size <= 127)
+            && extra.phase <= 10
             && extra.vigor.is_none_or(|vigor| (1..=1024).contains(&vigor))
             && extra.name.as_ref().is_none_or(|name| name.len() <= 4096)
             && extra.held.as_ref().is_none_or(|item| item.len() <= 256)

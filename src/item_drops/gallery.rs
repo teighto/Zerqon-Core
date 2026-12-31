@@ -38,6 +38,8 @@ pub(super) struct Gallery {
     signals: bool,
     /// Stands in the air.
     loose: BTreeSet<DropKey>,
+    /// Crystals that went out since somebody last asked.
+    lost: Vec<i32>,
 }
 
 /// What one player sees, and where that player was then.
@@ -123,6 +125,13 @@ pub(crate) enum Blow {
     Loss,
 }
 
+/// An end crystal and where it stands.
+pub(crate) struct Gem {
+    pub id: i32,
+    pub uuid: Uuid,
+    pub at: [f64; 3],
+}
+
 /// What came of a blow.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Toll {
@@ -130,6 +139,8 @@ pub(crate) struct Toll {
     pub hurt: bool,
     /// A crystal bursts here.
     pub burst: Option<[f64; 3]>,
+    /// The number of that crystal.
+    pub crystal: Option<i32>,
 }
 
 fn overlap(a: &Aabb, b: &Aabb) -> bool {
@@ -460,6 +471,33 @@ impl ItemDrops {
         pieces.map(|piece| (piece.id, piece.prop.clone())).collect()
     }
 
+    /// Every end crystal.
+    pub(crate) async fn gems(&self) -> Vec<Gem> {
+        if !self.has_props() {
+            return Vec::new();
+        }
+        let live = self.live.lock().await;
+        let pieces = live.gallery.pieces.iter();
+        pieces
+            .filter(|(_, piece)| piece.prop.body == Body::Crystal)
+            .map(|(key, piece)| Gem {
+                id: piece.id,
+                uuid: key.uuid,
+                at: piece.prop.position,
+            })
+            .collect()
+    }
+
+    /// The crystals that went out since the last call.
+    pub(crate) async fn take_lost_gems(&self) -> Vec<i32> {
+        std::mem::take(&mut self.live.lock().await.gallery.lost)
+    }
+
+    /// Takes entities out of the world without a trace.
+    pub(crate) async fn discard_props(self: &Arc<Self>, ids: &BTreeSet<i32>) -> Result<usize> {
+        self.reserve().await?.vanish_props(ids)
+    }
+
     /// Puts a new entity into the world, outside of any inventory.
     pub(crate) async fn exhibit_new(self: &Arc<Self>, prop: Prop) -> Result<(i32, Uuid)> {
         let mut lease = self.reserve().await?;
@@ -667,6 +705,9 @@ impl DropLease {
                 if let Some(piece) = live.gallery.pieces.remove(&key) {
                     live.bytes = live.bytes.saturating_sub(piece.cost);
                     live.gallery.signals |= piece.prop.body.frame();
+                    if piece.prop.body == Body::Crystal && live.gallery.lost.len() < 1024 {
+                        live.gallery.lost.push(piece.id);
+                    }
                 }
                 live.gallery.loose.remove(&key);
                 live.gallery.turn += 1;
@@ -794,6 +835,7 @@ impl DropLease {
                 service.world.make_noise(&noises)?;
             }
             Body::Crystal => {
+                toll.crystal = Some(id);
                 self.change_prop(key, None, Vec::new())?;
                 if blow != Blow::Blast && !lost {
                     toll.burst = Some(prop.position);

@@ -134,6 +134,9 @@ pub fn system_chat(text: &str) -> Vec<u8> {
     out
 }
 
+/// The number of `minecraft:end_gateway` among the block entities.
+const GATEWAY: i32 = 22;
+
 fn boss_packet(id: Uuid, operation: u8) -> Vec<u8> {
     let mut out = vec![9];
     out.extend_from_slice(id.as_bytes());
@@ -160,9 +163,13 @@ pub fn bossbar_add(id: Uuid, text: &str, value: f32) -> Vec<u8> {
 pub fn bossbar_update(id: Uuid, text: &str, value: f32) -> Vec<Vec<u8>> {
     let mut title = boss_packet(id, 3);
     text_component(text, &mut title);
+    vec![title, bossbar_progress(id, value)]
+}
+
+pub fn bossbar_progress(id: Uuid, value: f32) -> Vec<u8> {
     let mut health = boss_packet(id, 2);
     health.extend_from_slice(&progress(value).to_be_bytes());
-    vec![title, health]
+    health
 }
 
 pub fn bossbar_remove(id: Uuid) -> Vec<u8> {
@@ -246,6 +253,14 @@ pub fn chunk_in<'a>(
         out.push((x << 4) | z);
         out.extend_from_slice(&(y as i16).to_be_bytes());
         put_varint(kind, &mut out);
+        if kind == GATEWAY {
+            // An old gateway does not light up as if it were new.
+            out.extend_from_slice(&[10, 4, 0, 3]);
+            out.extend_from_slice(b"Age");
+            out.extend_from_slice(&1000_i64.to_be_bytes());
+            out.push(0);
+            continue;
+        }
         crate::decor::compound(chunk.block_entity(x, y, z), &mut out);
     }
     match light {

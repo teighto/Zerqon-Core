@@ -18,6 +18,9 @@ pub(crate) struct Bar {
     pub max: i32,
     pub visible: bool,
     pub players: BTreeSet<Uuid>,
+    /// One darkens the sky, two plays the music of a boss, four brings fog.
+    #[serde(default)]
+    pub flags: u8,
 }
 
 impl Bar {
@@ -31,6 +34,7 @@ impl Bar {
             max: 100,
             visible: true,
             players: BTreeSet::new(),
+            flags: 0,
         }
     }
 
@@ -40,10 +44,19 @@ impl Bar {
         out.extend_from_slice(self.id.as_bytes());
         out.push(0);
         rich_text::encode(&self.title, &mut out)?;
-        let progress = self.value.clamp(0, self.max) as f32 / self.max.max(1) as f32;
+        let progress = self.share();
         out.extend_from_slice(&progress.to_be_bytes());
-        out.extend_from_slice(&[self.color, self.style, 0]);
+        out.extend_from_slice(&[self.color, self.style, self.flags]);
         Ok(out.into())
+    }
+
+    fn share(&self) -> f32 {
+        self.value.clamp(0, self.max) as f32 / self.max.max(1) as f32
+    }
+
+    /// Only how full it is.
+    pub(crate) fn progress(&self) -> Bytes {
+        crate::packets::bossbar_progress(self.id, self.share()).into()
     }
 
     pub(crate) fn gone(&self) -> Bytes {

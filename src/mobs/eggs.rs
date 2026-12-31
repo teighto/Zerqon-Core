@@ -152,7 +152,7 @@ impl Mobs {
             pos
         };
         let habitat = super::husbandry::habitat(&self.world, &self.data, cell.x, cell.z);
-        let id = self.ids.next()?;
+        let id = self.ids.next_of(super::room(kind))?;
         let trade = inventory.consume_hand(hand, stack).await?;
         self.commit_interaction(inventory, trade, move |engine| {
             let Some((pos, view)) = aim()? else {

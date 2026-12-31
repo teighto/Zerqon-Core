@@ -225,6 +225,9 @@ pub(super) fn details(mob: &Mob, data: &GameData) -> Result<Option<Vec<u8>>> {
         MobKind::SnowGolem => {
             meta.byte(fields::SNOW_GOLEM_PUMPKIN, u8::from(!mob.sheared) << 4);
         }
+        MobKind::EnderDragon => {
+            meta.number(fields::ENDER_DRAGON_PHASE, i32::from(extra.phase));
+        }
         MobKind::Bogged => meta.flag(fields::BOGGED_SHEARED, mob.sheared),
         MobKind::Villager | MobKind::ZombieVillager => {
             let field = if mob.kind == MobKind::Villager {

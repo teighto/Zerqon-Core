@@ -5,6 +5,7 @@ use std::{
 };
 use uuid::Uuid;
 mod care;
+pub mod dragon;
 mod effects;
 mod extra;
 mod husbandry;
@@ -370,6 +371,11 @@ pub trait WorldQuery {
         false
     }
     fn block_solid(&self, x: i32, y: i32, z: i32) -> bool;
+    /// Whether the dragon breaks this block. Nothing means that it flies
+    /// through without noticing.
+    fn breakable(&self, x: i32, y: i32, z: i32) -> Option<bool> {
+        self.block_solid(x, y, z).then_some(true)
+    }
     fn block_collision(&self, x: i32, y: i32, z: i32) -> BlockCollision<'_> {
         if self.block_solid(x, y, z) {
             BlockCollision::Full
@@ -468,6 +474,21 @@ pub enum EntityChange {
     },
     AteGrass {
         id: i32,
+    },
+    /// The dragon leaves a burning cloud on the ground.
+    Breath {
+        id: i32,
+        at: [f64; 3],
+    },
+    /// The dragon flew through these blocks.
+    Rammed {
+        id: i32,
+        blocks: Vec<[i32; 3]>,
+    },
+    /// Something throws a player away.
+    Shove {
+        player: i32,
+        push: [f64; 3],
     },
     /// Something heavy came down on this block from that high.
     Landed {
@@ -613,6 +634,11 @@ pub struct EntityWorld {
     gifts: Vec<Gift>,
     busy: BTreeMap<i32, [f64; 3]>,
     seats: BTreeMap<i32, [f64; 3]>,
+    flights: BTreeMap<i32, dragon::Flight>,
+    den: dragon::Den,
+    /// The part of the dragon that the next hit meets.
+    part: Option<usize>,
+    slain: Vec<Uuid>,
 }
 impl EntityWorld {
     /// Those that sit in something which moves them.
@@ -699,6 +725,10 @@ impl EntityWorld {
             gifts: Vec::new(),
             busy: BTreeMap::new(),
             seats: BTreeMap::new(),
+            flights: BTreeMap::new(),
+            den: dragon::Den::default(),
+            part: None,
+            slain: Vec::new(),
         })
     }
     pub fn spawn(
@@ -738,6 +768,9 @@ impl EntityWorld {
         mob.choose_coat(habitat, &mut self.random_state);
         mob.dress(&mut self.random_state);
         mob.velocity[1] = -0.0784;
+        if kind == MobKind::EnderDragon {
+            mob.extra.phase = dragon::Phase::Hovering as u8;
+        }
         self.insert(mob.clone());
         Ok(EntityChange::Spawned(mob))
     }
@@ -867,6 +900,7 @@ impl EntityWorld {
                 }
             }
         }
+        let bodies = self.near_dragons(players);
         // Rotate the first opportunity to spend the path budget. Deriving the
         // cursor from the persisted tick keeps snapshot replay deterministic.
         let offset = if self.entities.len() > ROUTES_PER_TICK {
@@ -897,6 +931,54 @@ impl EntityWorld {
             );
             mob.hurt_ticks = mob.hurt_ticks.saturating_sub(1);
             mob.credit = mob.credit.saturating_sub(1);
+            if mob.kind == MobKind::EnderDragon {
+                let flight = self.flights.entry(mob.id).or_default();
+                let mut deeds = dragon::Deeds::default();
+                if mob.death_ticks > 0 {
+                    mob.death_ticks += 1;
+                    if flight.die(mob, &self.den, &mut deeds) {
+                        finished.push(mob.id);
+                    }
+                } else {
+                    let sky = dragon::Sky {
+                        den: &self.den,
+                        world,
+                        players,
+                        bodies: &bodies,
+                    };
+                    flight.live(mob, &sky, &mut self.random_state, &mut deeds);
+                }
+                changes.append(&mut deeds.changes);
+                self.rewards.append(&mut deeds.rewards);
+                for (body, damage) in deeds.hits {
+                    if body.player {
+                        changes.push(EntityChange::AttackPlayer {
+                            attacker: mob.id,
+                            player: body.id,
+                            damage,
+                        });
+                    } else {
+                        strikes.push((mob.id, body.id, damage));
+                    }
+                }
+                if !valid_position(mob.position) {
+                    void.push(mob.id);
+                    continue;
+                }
+                if bucket(old.0) != bucket(mob.position) {
+                    moved_buckets.push((mob.id, bucket(old.0), bucket(mob.position)));
+                }
+                if (old.0, old.1) != (mob.position, mob.yaw.to_bits()) {
+                    changes.push(EntityChange::Moved {
+                        id: mob.id,
+                        position: mob.position,
+                        yaw: mob.yaw,
+                        pitch: mob.pitch,
+                        on_ground: false,
+                    });
+                }
+                continue;
+            }
             let dying = mob.death_ticks > 0;
             if dying {
                 mob.death_ticks += 1;
@@ -2076,6 +2158,119 @@ impl EntityWorld {
         }
         Ok(changes)
     }
+    /// What the dragon has to know about its world, before each tick.
+    pub fn set_den(&mut self, den: dragon::Den) {
+        self.den = den;
+    }
+
+    fn near_dragons(&self, players: &[PlayerTarget]) -> Vec<dragon::Body> {
+        let mut dragons = self.entities.values();
+        if !dragons.any(|mob| mob.kind == MobKind::EnderDragon) {
+            return Vec::new();
+        }
+        let people = players.iter().filter(|player| player.attackable);
+        let people = people.map(|player| dragon::Body {
+            id: player.id,
+            player: true,
+            position: player.position,
+            size: [0.6, 1.8],
+        });
+        let mobs = self.entities.values();
+        let mobs = mobs.filter(|mob| mob.alive() && mob.kind != MobKind::EnderDragon);
+        let mobs = mobs.map(|mob| dragon::Body {
+            id: mob.id,
+            player: false,
+            position: mob.position,
+            size: mob.dimensions(),
+        });
+        people.chain(mobs).collect()
+    }
+
+    /// The parts of a dragon by their numbers, with their feet, width and
+    /// height.
+    pub fn parts(&self, dragon: i32) -> Option<[dragon::Part; 8]> {
+        let mob = self.entities.get(&dragon)?;
+        if mob.kind != MobKind::EnderDragon {
+            return None;
+        }
+        let parts = match self.flights.get(&dragon) {
+            Some(flight) => flight.parts(mob),
+            None => dragon::Flight::default().parts(mob),
+        };
+        Some(std::array::from_fn(|part| {
+            let (at, size) = parts[part];
+            (dragon + 1 + part as i32, at, size)
+        }))
+    }
+
+    /// The dragon that this number is a part of.
+    pub fn dragon_of(&self, part: i32) -> Option<i32> {
+        if self.entities.contains_key(&part) {
+            return None;
+        }
+        let mut before = self.entities.range(..part).rev();
+        let (id, mob) = before.next()?;
+        let part = dragon::part_of(part.checked_sub(*id)?);
+        (mob.kind == MobKind::EnderDragon && part.is_some()).then_some(*id)
+    }
+
+    /// Every dragon that has already flown.
+    pub fn dragons(&self) -> impl Iterator<Item = &Mob> {
+        self.flights.keys().filter_map(|id| self.entities.get(id))
+    }
+
+    /// The dragons that died since the last call.
+    pub fn take_slain(&mut self) -> Vec<Uuid> {
+        std::mem::take(&mut self.slain)
+    }
+
+    /// The next hit meets this part of the dragon.
+    pub fn aim_at(&mut self, dragon: i32, part: i32) {
+        self.part = part.checked_sub(dragon).and_then(dragon::part_of);
+    }
+
+    pub fn set_dragon_phase(&mut self, id: i32, phase: dragon::Phase) -> Option<EntityChange> {
+        let mob = self.entities.get_mut(&id)?;
+        if mob.kind != MobKind::EnderDragon || !mob.alive() {
+            return None;
+        }
+        let flight = self.flights.entry(id).or_default();
+        dragon::new_phase(mob, flight, phase).then_some(EntityChange::Look { id })
+    }
+
+    /// Somebody destroyed a crystal, which the dragon of the fight feels.
+    pub fn crystal_lost(
+        &mut self,
+        crystal: i32,
+        by: Option<PlayerTarget>,
+        world: &impl WorldQuery,
+    ) -> Result<Vec<EntityChange>, EntityError> {
+        let master = self.den.master;
+        let mut dragons = self.entities.values_mut();
+        let Some(mob) = dragons.find(|mob| Some(mob.uuid) == master && mob.alive()) else {
+            return Ok(Vec::new());
+        };
+        let id = mob.id;
+        let flight = self.flights.entry(id).or_default();
+        let sky = dragon::Sky {
+            den: &self.den,
+            world,
+            players: &[],
+            bodies: &[],
+        };
+        let phase = mob.extra.phase;
+        let hurts = flight.bereft(mob, crystal, by.as_ref(), &sky, &mut self.random_state);
+        let mut changes = Vec::new();
+        if mob.extra.phase != phase {
+            changes.push(EntityChange::Look { id });
+        }
+        if hurts {
+            self.part = Some(dragon::SKULL);
+            changes.extend(self.hurt(id, 10.0, DamageCause::Explosion)?.0);
+        }
+        Ok(changes)
+    }
+
     pub fn damage(&mut self, id: i32, amount: f32) -> Result<Vec<EntityChange>, EntityError> {
         self.hurt(id, amount, DamageCause::Generic)
             .map(|(changes, _)| changes)
@@ -2090,13 +2285,21 @@ impl EntityWorld {
             return Err(EntityError::Invalid("damage must be finite and positive"));
         }
         let weapon = std::mem::take(&mut self.weapon);
+        let part = self.part.take().unwrap_or(dragon::WHOLE);
         let mob = self.entities.get_mut(&id).ok_or(EntityError::Missing)?;
+        let dragon = mob.kind == MobKind::EnderDragon;
         if !mob.alive()
             || (matches!(cause, DamageCause::Fire | DamageCause::Lava) && mob.fire_immune())
         {
             return Ok((Vec::new(), false));
         }
-        let amount = amount * (1.0 - 0.2 * mob.effect_level(10)).max(0.0);
+        let amount = if dragon {
+            let ours = weapon.by_player
+                || matches!(cause, DamageCause::Player(_) | DamageCause::Explosion);
+            dragon::feels(mob, part, amount, (ours, cause == DamageCause::Arrow))
+        } else {
+            amount * (1.0 - 0.2 * mob.effect_level(10)).max(0.0)
+        };
         if amount <= 0.0 {
             return Ok((Vec::new(), false));
         }
@@ -2137,7 +2340,7 @@ impl EntityWorld {
         if fresh {
             mob.hurt_ticks = 20;
         }
-        if applied >= mob.health && !mob.is_baby() {
+        if applied >= mob.health && !mob.is_baby() && !dragon {
             if self.pending_loot.len() >= MAX_ENTITIES {
                 return Err(EntityError::Capacity);
             }
@@ -2170,12 +2373,20 @@ impl EntityWorld {
                 }
             }
         }
+        let health = mob.health;
         mob.health = (mob.health - applied).max(0.0);
         mob.love_ticks = 0;
-        let mut changes = vec![EntityChange::Health {
+        let mut changes = Vec::new();
+        if dragon {
+            let flight = self.flights.entry(id).or_default();
+            if dragon::endure(mob, flight, health) {
+                changes.push(EntityChange::Look { id });
+            }
+        }
+        changes.push(EntityChange::Health {
             id,
             health: mob.health,
-        }];
+        });
         if fresh && mob.health > 0.0 {
             changes.push(EntityChange::Hurt { id, cause });
         }
@@ -2463,7 +2674,11 @@ impl EntityWorld {
             } else {
                 DIRECTIONS[(random(&mut self.random_state) % 8) as usize]
             };
-            let push = 0.4 * (1.0 - mob.kind.grip());
+            let push = if dragon::sits(mob) {
+                0.0
+            } else {
+                0.4 * (1.0 - mob.kind.grip())
+            };
             mob.velocity[0] = mob.velocity[0] * 0.5 + away_x * push;
             mob.velocity[2] = mob.velocity[2] * 0.5 + away_z * push;
             if mob.on_ground && push > 0.0 {
@@ -2472,6 +2687,7 @@ impl EntityWorld {
         }
         if weapon.push > 0.0
             && let Some(mob) = self.entities.get_mut(&id)
+            && !dragon::sits(mob)
         {
             let push = weapon.push.min(3.0);
             let (sin, cos) = f64::from(weapon.yaw).to_radians().sin_cos();
@@ -2700,6 +2916,12 @@ impl EntityWorld {
         }
         let after = mob.position;
         let mut deadly = edit.damage;
+        let end = edit.damage == Some(f32::MAX) || edit.health.is_some_and(|it| it <= 0.0);
+        if mob.kind == MobKind::EnderDragon && end {
+            // A command ends a dragon at once.
+            changes.push(self.remove_with_reason(id, RemovalReason::Killed)?);
+            return Ok(changes);
+        }
         match edit.health {
             // Dying has consequences that only damage has.
             Some(health) if health <= 0.0 => deadly = Some(f32::MAX),
@@ -2848,7 +3070,12 @@ impl EntityWorld {
                 || !mob.health.is_finite()
                 || mob.health < 0.0
                 || (mob.health == 0.0) != (mob.death_ticks > 0)
-                || mob.death_ticks >= 20
+                || mob.death_ticks
+                    >= if mob.kind == MobKind::EnderDragon {
+                        dragon::DEATH
+                    } else {
+                        20
+                    }
                 || mob.health > mob.maximum_health()
                 || !mob.valid_extra()
                 || !mob.head_yaw.is_finite()
@@ -3125,6 +3352,10 @@ impl EntityWorld {
         world: &impl WorldQuery,
         except: i32,
     ) -> Result<bool, EntityError> {
+        // Nothing stops a dragon.
+        if kind == MobKind::EnderDragon {
+            return Ok(true);
+        }
         if physics::try_overlaps(position, kind, world)? {
             return Ok(false);
         }
@@ -3157,9 +3388,15 @@ impl EntityWorld {
         let mob = self.entities.remove(&id).ok_or(EntityError::Missing)?;
         self.blocked.remove(&id);
         self.brains.remove(&id);
+        self.flights.remove(&id);
         self.teleports.remove(&id);
         self.identities.remove(&mob.uuid);
         self.unindex(id, bucket(mob.position));
+        if mob.kind == MobKind::EnderDragon && reason == RemovalReason::Killed {
+            // Outside of the End nobody asks for them.
+            self.slain.truncate(63);
+            self.slain.push(mob.uuid);
+        }
         Ok(EntityChange::Removed {
             id,
             uuid: mob.uuid,

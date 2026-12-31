@@ -8,6 +8,8 @@ pub(super) struct Impact {
     dim: Dimension,
     item: ItemStack,
     viewers: HashSet<Session>,
+    /// A pearl that flew into a gateway.
+    pearl: Option<Box<Flight>>,
 }
 type EffectsList = Vec<(u8, u8, i32)>;
 
@@ -22,7 +24,16 @@ pub(crate) fn event(at: Point, id: i32, value: i32) -> Bytes {
     packet.into()
 }
 
-fn mist(at: Point, radius: f32) -> Bytes {
+/// An event that sounds the same however far away it is.
+pub(crate) fn global_event(at: Point, id: i32) -> Bytes {
+    let mut packet = event(at, id, 0).to_vec();
+    if let Some(global) = packet.last_mut() {
+        *global = 1;
+    }
+    packet.into()
+}
+
+fn mist(at: Point, radius: f32, breath: bool) -> Bytes {
     let mut packet = vec![48, 0, 0];
     for x in at {
         packet.extend_from_slice(&x.to_be_bytes());
@@ -30,8 +41,14 @@ fn mist(at: Point, radius: f32) -> Bytes {
     for size in [radius * 0.5, 0.12, radius * 0.5, 0.02] {
         packet.extend_from_slice(&size.to_be_bytes());
     }
-    packet.extend_from_slice(&12_i32.to_be_bytes());
-    put_varint(69, &mut packet); // minecraft:poof
+    let count = if breath { radius * radius * 4.0 } else { 12.0 };
+    packet.extend_from_slice(&(count as i32).to_be_bytes());
+    if breath {
+        put_varint(15, &mut packet); // minecraft:dragon_breath
+        packet.extend_from_slice(&1.0_f32.to_be_bytes());
+    } else {
+        put_varint(69, &mut packet); // minecraft:poof
+    }
     packet.into()
 }
 
@@ -39,12 +56,24 @@ pub(super) enum Action {
     Hatch(Dimension, Point, u8),
     Potion(Dimension, Point, EffectsList, bool),
     Extinguish(Dimension, Point),
+    /// Takes the owner of this pearl through a gateway.
+    Gateway(Box<Flight>),
     /// An item that falls down.
     Drop(Dimension, Point, ItemStack),
 }
 impl Action {
     pub(super) async fn run(self, state: &State) -> Result<()> {
         match self {
+            Self::Gateway(pearl) => {
+                let at = Position {
+                    xyz: pearl.position,
+                    ..Position::default()
+                };
+                let dimension = pearl.origin.dimension;
+                if let Some(exit) = crate::gateways::passage(state, dimension, at).await? {
+                    pearl.land(state, exit.xyz)?;
+                }
+            }
             Self::Drop(dim, at, stack) => {
                 let key = zerqon_world::DropKey::new(Uuid::new_v4());
                 let cell = at.map(|axis| axis.floor() as i32);
@@ -118,6 +147,7 @@ impl Impact {
             kind: f.object,
             item: f.item.clone(),
             viewers: f.viewers.clone(),
+            pearl: (f.object == Kind::Pearl).then(|| Box::new(f.clone())),
         }
     }
     fn send(&self, state: &State, packet: Bytes) -> Result<()> {
@@ -214,6 +244,7 @@ impl Impact {
                         owner: self.owner,
                         age: 0,
                         radius: 3.,
+                        kind: Fume::Potion,
                         effects: effects.clone(),
                         affected: HashMap::new(),
                     })?;
@@ -239,7 +270,7 @@ impl Impact {
                 }
             }
             Kind::Wind => {
-                self.send(state, mist(self.at, 1.2))?;
+                self.send(state, mist(self.at, 1.2, false))?;
                 if let Some(sound) = entity_packets::sound_entity(
                     "minecraft:entity.wind_charge.wind_burst",
                     5,
@@ -269,7 +300,8 @@ impl Impact {
                     )?;
                 }
             }
-            Kind::Snowball | Kind::Pearl => {}
+            Kind::Snowball => {}
+            Kind::Pearl => actions.extend(self.pearl.clone().map(Action::Gateway)),
         }
         Ok(())
     }
@@ -286,6 +318,7 @@ fn apply(
     let mut applied = vec![];
     for &(id, level, ticks) in effects {
         if player != owner
+            && owner != NOBODY
             && (!state.properties.pvp
                 || !state
                     .players
@@ -323,12 +356,40 @@ fn apply(
 
 #[derive(Default)]
 pub(super) struct Clouds(Mutex<Vec<Cloud>>);
+/// Where a cloud comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum Fume {
+    Potion,
+    /// The breath of a dragon that sits.
+    Breath,
+    /// What its fireball leaves.
+    Fireball,
+}
+impl Fume {
+    /// When it starts to work and when it is gone.
+    fn span(self) -> (u16, u16) {
+        match self {
+            Self::Potion => (10, 610),
+            Self::Breath => (20, 190),
+            Self::Fireball => (20, 620),
+        }
+    }
+    /// How it grows in a tick.
+    fn growth(self) -> f64 {
+        match self {
+            Self::Potion => -3. / 600.,
+            Self::Breath => 0.,
+            Self::Fireball => 4. / 600.,
+        }
+    }
+}
 struct Cloud {
     at: Point,
     dim: Dimension,
     owner: Session,
     age: u16,
     radius: f64,
+    kind: Fume,
     effects: EffectsList,
     affected: HashMap<Session, u16>,
 }
@@ -347,18 +408,51 @@ impl Clouds {
         }
         Ok(())
     }
+    /// The breath of a dragon burns here.
+    fn breathe(&self, dim: Dimension, at: Point, fireball: bool) -> Result<()> {
+        self.add(Cloud {
+            at,
+            dim,
+            owner: NOBODY,
+            age: 0,
+            radius: if fireball { 3. } else { 5. },
+            kind: if fireball {
+                Fume::Fireball
+            } else {
+                Fume::Breath
+            },
+            effects: vec![(6, u8::from(fireball), 1)],
+            affected: HashMap::new(),
+        })
+    }
+    /// Shrinks the first dragon breath in reach by this much. Returns whether
+    /// there is one.
+    fn sip(&self, dim: Dimension, at: Point, amount: f64) -> Result<bool> {
+        let mut active = self.0.lock().map_err(|_| "cloud queue poisoned")?;
+        let near = |c: &&mut Cloud| {
+            let reach = c.radius + 2.3;
+            c.kind != Fume::Potion
+                && c.dim == dim
+                && (c.at[0] - at[0]).abs() < reach
+                && (c.at[2] - at[2]).abs() < reach
+                && (-2.5..3.8).contains(&(c.at[1] - at[1]))
+        };
+        let found = active.iter_mut().find(near);
+        Ok(found.map(|cloud| cloud.radius -= amount).is_some())
+    }
     pub(super) fn tick(&self, state: &State, grid: &Nearby, width: f64) -> Result<()> {
         let mut active = self.0.lock().map_err(|_| "cloud queue poisoned")?;
         for c in active.iter_mut() {
             c.age += 1;
-            if c.age < 10 {
+            let breath = c.kind != Fume::Potion;
+            if c.age < c.kind.span().0 {
                 continue;
             }
-            c.radius -= 3. / 600.;
+            c.radius += c.kind.growth();
             if !c.age.is_multiple_of(5) {
                 continue;
             }
-            let mist = mist(c.at, c.radius as f32);
+            let mist = mist(c.at, c.radius as f32, breath);
             let mut packets = Vec::new();
             c.affected.retain(|_, when| *when > c.age);
             for (key, pos) in around(grid, c.dim, c.at, width) {
@@ -376,11 +470,29 @@ impl Clouds {
                 }
                 apply(state, c.owner, key, &c.effects, 0.5, true)?;
                 c.affected.insert(key, c.age + 20);
-                c.radius -= 0.5;
+                if !breath {
+                    c.radius -= 0.5;
+                }
             }
             state.players.dispatch_batches_in(Some(c.dim), packets)?;
         }
-        active.retain(|c| c.radius >= 0.5 && c.age < 610);
+        active.retain(|c| c.radius >= 0.5 && c.age < c.kind.span().1);
         Ok(())
+    }
+}
+
+impl Throwables {
+    /// A dragon breathed here, or its fireball burst.
+    pub(crate) fn breathe(&self, dimension: Dimension, at: Point, fireball: bool) -> Result<()> {
+        self.clouds.breathe(dimension, at, fireball)
+    }
+
+    /// Whether somebody who stands here could fill a bottle with dragon breath.
+    pub(crate) fn breath_at(&self, dimension: Dimension, at: Point) -> Result<bool> {
+        self.clouds.sip(dimension, at, 0.0)
+    }
+
+    pub(crate) fn drain_breath(&self, dimension: Dimension, at: Point) -> Result<bool> {
+        self.clouds.sip(dimension, at, 0.5)
     }
 }

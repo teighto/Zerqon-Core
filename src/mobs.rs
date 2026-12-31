@@ -64,8 +64,11 @@ struct LiveMobs {
     tasks: Tasks,
     shops: trading::Shops,
     nests: nests::Nests,
+    /// Dragons that fell and still fade.
+    fallen: HashSet<i32>,
 }
 
+mod dragons;
 mod effects;
 mod eggs;
 mod husbandry;
@@ -118,7 +121,12 @@ fn tell_hit(
         victim: victim.clone(),
         blow: blow.clone(),
     });
-    if !now.is_some_and(Mob::alive) {
+    // A dragon is beaten before it falls.
+    let beaten = |mob: &Mob| {
+        mob.kind == MobKind::EnderDragon
+            && mob.extra.phase == zerqon_entities::dragon::Phase::Dying as u8
+    };
+    if !now.is_some_and(|mob| mob.alive() && beaten(mob) == beaten(old)) {
         tell(Deed::Killed { victim, blow });
     }
 }
@@ -239,6 +247,9 @@ pub(crate) fn dye_id(name: &str) -> Option<u8> {
 }
 
 fn voice_volume(mob: &Mob) -> f32 {
+    if mob.kind == MobKind::EnderDragon {
+        return 5.0;
+    }
     if mob.kind == MobKind::SulfurCube {
         if mob.is_baby() { 0.4 } else { 0.8 }
     } else {
@@ -443,6 +454,12 @@ impl Mobs {
             .engine
             .entities()
             .filter(|mob| {
+                // The wings of a dragon reach far.
+                let reach = if mob.kind == MobKind::EnderDragon {
+                    reach + 12.0
+                } else {
+                    reach
+                };
                 mob.health > 0.0 && crate::blast_damage::within_blast(center, mob.position, reach)
             })
             .map(|mob| (mob.id, mob.uuid))
@@ -480,11 +497,20 @@ impl Mobs {
                     else {
                         continue;
                     };
+                    if let Some(parts) = live.engine.parts(id) {
+                        // It feels a blast where that hurts most.
+                        let effects_on = parts.into_iter().filter_map(|(part, at, size)| {
+                            Some((part, view.effect(center, at, size, size[1] * 0.85)?))
+                        });
+                        let worst = effects_on.max_by(|a, b| a.1.damage.total_cmp(&b.1.damage));
+                        effects.extend(worst.map(|(part, effect)| (id, part, effect)));
+                        continue;
+                    }
                     let dimensions = mob.dimensions();
                     if let Some(effect) =
                         view.effect(center, mob.position, dimensions, dimensions[1] * 0.85)
                     {
-                        effects.push((id, effect));
+                        effects.push((id, id, effect));
                     }
                 }
                 if effects.is_empty() {
@@ -492,7 +518,8 @@ impl Mobs {
                 }
                 let before = live.engine.snapshot();
                 let mut changes = Vec::new();
-                for (id, effect) in effects {
+                for (id, part, effect) in effects {
+                    live.engine.aim_at(id, part);
                     let result = live
                         .engine
                         .damage_with_impulse(id, effect.damage, effect.impulse);
@@ -593,7 +620,9 @@ impl Mobs {
             Dimension::End => zerqon_entities::SpawnRules::End,
             _ => zerqon_entities::SpawnRules::Overworld,
         });
-        if let Some(id) = engine.entities().map(|mob| mob.id).max() {
+        // The parts of a dragon have the next numbers.
+        let last = |mob: &Mob| mob.id + room(mob.kind) - 1;
+        if let Some(id) = engine.entities().map(last).max() {
             ids.advance_past(id)?;
         }
         Ok(Arc::new(Self {
@@ -615,6 +644,7 @@ impl Mobs {
                 shops: Default::default(),
                 nests: Default::default(),
                 tasks: Tasks::default(),
+                fallen: Default::default(),
             })),
             serial: tokio::sync::Mutex::new(()),
             explosions: Mutex::new(Vec::new()),
@@ -812,6 +842,20 @@ impl Mobs {
                     },
                     &mut changes,
                 )?;
+                for change in &changes {
+                    match change {
+                        EntityChange::Breath { at, .. } => live.tasks.breaths.push((*at, false)),
+                        EntityChange::Rammed { blocks, .. } => live.tasks.rammed.extend(blocks),
+                        EntityChange::Died { id } => {
+                            let dragon = live.engine.get(*id);
+                            let dragon = dragon.filter(|mob| mob.kind == MobKind::EnderDragon);
+                            let place = dragon.map(|dragon| dragon.position);
+                            live.tasks.fallen.extend(place);
+                        }
+                        EntityChange::Shove { player, push } => players.shove(*player, *push)?,
+                        _ => {}
+                    }
+                }
                 let before_arrows = changes.len();
                 let arrow_packets =
                     live.tick_arrows(&view, &observers, &data, radius, &players, &mut changes)?;
@@ -1003,6 +1047,9 @@ impl Mobs {
             known.struck.extend(tasks.struck);
             known.sparks.extend(tasks.sparks);
             known.gifts.extend(tasks.gifts);
+            known.breaths.extend(tasks.breaths);
+            known.rammed.extend(tasks.rammed);
+            known.fallen.extend(tasks.fallen);
         }
         if !landings.is_empty() {
             let mut known = self.landings.lock().map_err(|_| "mob lock poisoned")?;
@@ -1092,7 +1139,7 @@ impl Mobs {
         let observers = self.players.snapshots()?;
         let live = Arc::clone(&self.live);
         let data = Arc::clone(&self.data);
-        let id = self.ids.next()?;
+        let id = self.ids.next_of(room(kind))?;
         let blocks = Arc::clone(&self.blocks);
         let path = self.config.path.clone();
         let capacity = self.config.capacity;
@@ -1250,6 +1297,8 @@ impl Mobs {
                 let _gameplay = gameplay;
                 let mut live = live.lock().map_err(|_| "mob state lock poisoned")?;
                 let observer = (uuid, player_id);
+                let part = target;
+                let target = live.engine.dragon_of(part).unwrap_or(part);
                 if live.engine.get(target).is_none() {
                     let look = [attacker_position.yaw, attacker_position.pitch];
                     let by = (uuid, player_id, name.as_str());
@@ -1264,16 +1313,14 @@ impl Mobs {
                     .get(&observer)
                     .is_some_and(|visible| visible.ids.binary_search(&target).is_ok())
                     || live.engine.get(target).is_none_or(|mob| {
-                        let [width, height] = mob.dimensions();
+                        let parts = live.engine.parts(target);
+                        let (at, [width, height]) = parts
+                            .and_then(|parts| parts.into_iter().find(|(id, ..)| *id == part))
+                            .map_or((mob.position, mob.dimensions()), |(_, at, size)| (at, size));
+                        // Nobody hits the dragon itself, only one of its parts.
                         !mob.alive()
-                            || !crate::combat::can_reach(
-                                &view,
-                                reach,
-                                eye,
-                                mob.position,
-                                width,
-                                height,
-                            )
+                            || mob.kind == MobKind::EnderDragon && part == target
+                            || !crate::combat::can_reach(&view, reach, eye, at, width, height)
                     })
                 {
                     return Ok((false, Vec::new()));
@@ -1304,6 +1351,7 @@ impl Mobs {
                     yaw,
                     ..hands
                 });
+                live.engine.aim_at(target, part);
                 let mut changes = live.engine.attacked(target, amount, attacker, cause)?;
                 let sweep = sweep.filter(|_| !changes.is_empty());
                 if let Some(amount) = sweep {
@@ -1908,6 +1956,14 @@ impl LiveMobs {
                         }
                     }
                 }
+                EntityChange::Died { id }
+                    if self
+                        .engine
+                        .get(*id)
+                        .is_some_and(|mob| mob.kind == MobKind::EnderDragon) =>
+                {
+                    self.fallen.insert(*id);
+                }
                 EntityChange::Died { id } => {
                     if self
                         .engine
@@ -1933,7 +1989,12 @@ impl LiveMobs {
                     id,
                     reason: RemovalReason::Killed,
                     ..
-                } => emit(*id, entity_packets::entity_event(*id, 60)),
+                } => {
+                    // Clients let a dragon go up in light themselves.
+                    if !self.fallen.remove(id) {
+                        emit(*id, entity_packets::entity_event(*id, 60));
+                    }
+                }
                 EntityChange::Swing { id } => emit(*id, entity_packets::swing(*id)),
                 EntityChange::Swell { id, active } => {
                     emit(*id, entity_packets::creeper_swell(*id, *active))
@@ -2158,6 +2219,11 @@ impl LiveMobs {
     }
 }
 
+/// How many numbers a mob takes.
+fn room(kind: MobKind) -> i32 {
+    if kind == MobKind::EnderDragon { 9 } else { 1 }
+}
+
 fn head_angle(yaw: f32) -> u8 {
     (yaw * 256.0 / 360.0).floor() as i32 as u8
 }
@@ -2235,6 +2301,37 @@ fn spawn_packets(mob: &Mob, data: &GameData) -> Result<PacketBatch> {
     Ok(packets.into())
 }
 
+fn is_fire(key: &str) -> bool {
+    matches!(key, "minecraft:fire" | "minecraft:soul_fire")
+}
+
+/// The blocks of the tag `dragon_immune`.
+fn dragon_proof(key: &str) -> bool {
+    const PROOF: [&str; 19] = [
+        "barrier",
+        "bedrock",
+        "end_portal",
+        "end_portal_frame",
+        "end_gateway",
+        "command_block",
+        "repeating_command_block",
+        "chain_command_block",
+        "structure_block",
+        "jigsaw",
+        "moving_piston",
+        "obsidian",
+        "crying_obsidian",
+        "end_stone",
+        "iron_bars",
+        "respawn_anchor",
+        "reinforced_deepslate",
+        "test_block",
+        "test_instance_block",
+    ];
+    let name = key.strip_prefix("minecraft:");
+    name.is_some_and(|name| PROOF.contains(&name))
+}
+
 pub(crate) struct ChunkView {
     chunks: zerqon_world::ChunkIndex,
     blocks: Arc<zerqon_blocks::Catalog>,
@@ -2295,6 +2392,49 @@ impl ChunkView {
         Ok(self
             .blocks
             .mob_bucket_target(&block, &interaction, rotation)?)
+    }
+
+    /// The water that this look meets before anything else.
+    pub(crate) fn water_ahead(
+        &self,
+        dimension: Dimension,
+        mode: crate::game_mode::GameMode,
+        eye: [f64; 3],
+        rotation: [f32; 2],
+    ) -> Result<Option<[i32; 3]>> {
+        use zerqon_blocks::{Bounds, Interaction, Position, StateId};
+        let block = |p: Position| {
+            self.chunks
+                .get(&(p.x.div_euclid(16), p.z.div_euclid(16)))?
+                .get_block(p.x.rem_euclid(16) as u8, p.y, p.z.rem_euclid(16) as u8)
+                .map(StateId)
+        };
+        let interaction = Interaction {
+            eye,
+            block_range: if mode == crate::game_mode::GameMode::Creative {
+                5.0
+            } else {
+                4.5
+            },
+            creative: mode == crate::game_mode::GameMode::Creative,
+            operator: false,
+            bounds: Bounds {
+                min: Position::new(-30_000_000, dimension.min_y(), -30_000_000),
+                max: Position::new(
+                    30_000_000,
+                    dimension.min_y() + dimension.height() as i32 - 1,
+                    30_000_000,
+                ),
+            },
+            blockers: &[],
+        };
+        let plan = self
+            .blocks
+            .plan_bucket(&block, &interaction, rotation, "minecraft:bucket")?;
+        Ok(plan
+            .filter(|(_, filled)| *filled == "minecraft:water_bucket")
+            .and_then(|(plan, _)| plan.changes().first().map(|change| change.position))
+            .map(|at| [at.x, at.y, at.z]))
     }
 
     pub(crate) fn new(chunks: Vec<Arc<Chunk>>, blocks: Arc<zerqon_blocks::Catalog>) -> Self {
@@ -2385,6 +2525,17 @@ impl WorldQuery for ChunkView {
             .and_then(|c| c.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8))
             .and_then(|id| self.blocks.state(zerqon_blocks::StateId(id)).ok())
             .is_some_and(|state| state.key() == "minecraft:lava")
+    }
+    fn breakable(&self, x: i32, y: i32, z: i32) -> Option<bool> {
+        let id = self
+            .chunks
+            .get(&(x.div_euclid(16), z.div_euclid(16)))?
+            .get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)?;
+        let block = self.blocks.state(zerqon_blocks::StateId(id)).ok()?;
+        if block.is_air() || matches!(block.key(), "minecraft:light") || is_fire(block.key()) {
+            return None;
+        }
+        Some(!dragon_proof(block.key()))
     }
     fn loaded_at(&self, x: i32, z: i32) -> bool {
         self.chunks
@@ -2609,6 +2760,7 @@ mod tests {
                 engine,
                 visible: HashMap::new(),
                 last_head: BTreeMap::new(),
+                fallen: HashSet::new(),
                 arrows: Vec::new(),
                 things: Vec::new(),
                 dirty: false,
@@ -2665,6 +2817,10 @@ mod tests {
                 if suffix == "hurt" && mob.health <= damage {
                     continue;
                 }
+                // A dragon falls slowly, and the whole server hears it.
+                if suffix == "death" && kind == MobKind::EnderDragon {
+                    continue;
+                }
                 let key = voice_name(mob, suffix);
                 let hit = live
                     .engine
@@ -2694,10 +2850,10 @@ mod tests {
                         if kind.hostile() { 5 } else { 6 }
                     );
                     assert_eq!(get_varint(&mut body).unwrap(), id);
-                    let volume = if kind == MobKind::SulfurCube {
-                        0.8f32
-                    } else {
-                        1.0
+                    let volume = match kind {
+                        MobKind::SulfurCube => 0.8f32,
+                        MobKind::EnderDragon => 5.0,
+                        _ => 1.0,
                     };
                     assert_eq!(take(&mut body, 4).unwrap(), volume.to_be_bytes());
                     let pitch = f32::from_be_bytes(take(&mut body, 4).unwrap().try_into().unwrap());

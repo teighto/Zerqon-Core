@@ -13,6 +13,7 @@ const MAX_PORTALS: usize = 4096;
 pub enum PortalKind {
     Nether,
     End,
+    Gateway,
 }
 
 impl PortalKind {
@@ -20,6 +21,7 @@ impl PortalKind {
         match key {
             "minecraft:nether_portal" => Some(Self::Nether),
             "minecraft:end_portal" => Some(Self::End),
+            "minecraft:end_gateway" => Some(Self::Gateway),
             _ => None,
         }
     }
@@ -188,6 +190,10 @@ pub async fn destination(
     respawn: (Dimension, Position),
 ) -> Result<Option<(Dimension, Position)>> {
     match kind {
+        PortalKind::Gateway => {
+            let exit = crate::gateways::passage(state, from, position).await?;
+            Ok(exit.map(|exit| (from, exit)))
+        }
         PortalKind::End => match from {
             Dimension::End => Ok(Some(respawn)),
             _ => {

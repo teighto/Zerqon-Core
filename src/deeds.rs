@@ -72,6 +72,8 @@ pub(crate) enum Deed {
         child: Being,
     },
     Tamed(Being),
+    /// Something appeared because of the player.
+    Summoned(Being),
     /// A zombie villager that a player healed.
     Cured {
         zombie: Being,

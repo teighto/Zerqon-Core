@@ -533,6 +533,13 @@ async fn run_tick(state: Arc<State>, tick: u64) -> Result<()> {
             ));
         }
     }
+    if running
+        && !*state.shutdown.borrow()
+        && let Err(error) = state.tick_lair(tick).await
+        && !*state.shutdown.borrow()
+    {
+        failures.push(format!("dragon fight: {error}"));
+    }
     if !*state.shutdown.borrow()
         && let Err(error) = state.tick_journals(tick).await
         && !*state.shutdown.borrow()

@@ -116,13 +116,22 @@ impl State {
             let creative = mode == Some(crate::game_mode::GameMode::Creative);
             let blow = crate::item_drops::Blow::Shot { creative };
             match drops.knock(hit.id, blow).await? {
-                Some(toll) => self.finish_toll(dimension, toll).await?,
+                Some(toll) => self.finish_toll(dimension, toll, hit.shooter).await?,
                 None => {
                     drops
                         .strike(hit.id, hit.damage, creative, hit.fiery)
                         .await?;
                 }
             }
+        }
+        for at in tasks.fallen {
+            self.dragon_falls(dimension, at)?;
+        }
+        for (at, fireball) in tasks.breaths {
+            self.dragon_breath(mobs, at, fireball)?;
+        }
+        if !tasks.rammed.is_empty() {
+            self.ram_blocks(mobs.world(), tasks.rammed).await?;
         }
         for throw in tasks.throws {
             let (kind, stack) = self.thrown(&throw, items)?;
@@ -151,6 +160,69 @@ impl State {
         Ok(())
     }
 
+    /// The whole server hears the end of a dragon.
+    fn dragon_falls(&self, dimension: zerqon_world::Dimension, at: [f64; 3]) -> Result<()> {
+        let everywhere = self.players.rules.enabled(rules::Rule::GlobalSounds);
+        for player in self.players.snapshots()? {
+            let feet = player.position.xyz;
+            let here = player.dimension == dimension;
+            let away: f64 = (0..3).map(|axis| (feet[axis] - at[axis]).powi(2)).sum();
+            if !everywhere && (!here || away > 64.0 * 64.0) {
+                continue;
+            }
+            let packet =
+                crate::players::throwables::global_event(if here { at } else { feet }, 1028);
+            self.players.send_to(player.uuid, packet)?;
+        }
+        Ok(())
+    }
+
+    fn dragon_breath(&self, mobs: &Mobs, at: [f64; 3], fireball: bool) -> Result<()> {
+        let dimension = mobs.world().dimension;
+        let mut place = at;
+        if fireball {
+            // It falls at the feet of whoever is close.
+            let near = |feet: &[f64; 3]| {
+                let way: [f64; 3] = std::array::from_fn(|axis| feet[axis] - at[axis]);
+                way.iter().map(|part| part * part).sum::<f64>() < 16.0
+            };
+            let targets = self.players.combat_targets_in(dimension)?;
+            let mut feet = targets.iter().map(|target| target.position);
+            place = feet.find(near).unwrap_or(at);
+            let cell = at.map(|axis| axis.floor() as i32);
+            let splash = Noise::effect(cell, 2006, 1, None);
+            mobs.world().make_noise(&[splash])?;
+        }
+        self.throwables.breathe(dimension, place, fireball)
+    }
+
+    /// Takes away what a dragon flew through.
+    async fn ram_blocks(&self, world: &Arc<World>, cells: Vec<[i32; 3]>) -> Result<()> {
+        let Some(blocks) = &self.blocks else {
+            return Ok(());
+        };
+        let air = blocks.resolve("minecraft:air", &BTreeMap::new())?.0;
+        let first = cells[0];
+        for cells in cells.chunks(16_384) {
+            let states = world.read_blocks(cells.to_vec()).await?;
+            let edits = cells.iter().zip(states);
+            let edits: Vec<_> = edits
+                .filter(|(_, id)| *id != air)
+                .map(|(cell, id)| (*cell, id, air))
+                .collect();
+            if edits.is_empty() {
+                continue;
+            }
+            match world.edit_blocks_if(edits).await {
+                Err(error) if error.is::<BulkEditConflict>() => {}
+                result => {
+                    result?;
+                }
+            }
+        }
+        world.make_noise(&[Noise::effect(first, 2008, 0, None)])
+    }
+
     fn thrown(
         &self,
         throw: &Throw,
@@ -159,7 +231,6 @@ impl State {
         let (kind, item) = match throw.shot {
             Shot::Snowball => (Kind::Snowball, "minecraft:snowball"),
             Shot::WindCharge => (Kind::Wind, "minecraft:wind_charge"),
-            Shot::DragonFireball => (Kind::Lingering, "minecraft:lingering_potion"),
             _ => (Kind::Splash, "minecraft:splash_potion"),
         };
         let id = items.item_id(item).ok_or("Unknown thrown item")?;
