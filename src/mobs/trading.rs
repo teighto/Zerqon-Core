@@ -519,12 +519,15 @@ impl Mobs {
         };
         let middle = |[x, y, z]: [i32; 3]| [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5];
         let llamas = [place([at[0], at[2]], 4), place([at[0], at[2]], 4)];
-        self.summon(MobKind::WanderingTrader, middle(at)).await?;
+        let trader = self.summon(MobKind::WanderingTrader, middle(at)).await?;
+        let mut led = Vec::new();
         for llama in llamas.into_iter().flatten() {
-            if let Err(error) = self.summon(MobKind::TraderLlama, middle(llama)).await {
-                tracing::debug!(%error, "A llama found no room");
+            match self.summon(MobKind::TraderLlama, middle(llama)).await {
+                Ok(llama) => led.push(llama),
+                Err(error) => tracing::debug!(%error, "A llama found no room"),
             }
         }
+        self.tie_to_mob(led, trader).await?;
         Ok(true)
     }
 

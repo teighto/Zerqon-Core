@@ -1,7 +1,7 @@
 //! Habits beyond walking after players: flight, swimming, hunting other mobs
 //! and what some kinds do from time to time.
 use super::{
-    DamageCause, EntityChange, EntityError, EntityWorld, Extra, Mob, MobKind, Motion,
+    DamageCause, EntityChange, EntityError, EntityWorld, Extra, Leash, Mob, MobKind, Motion,
     NavigationState as Brain, PlayerTarget, Shot, WorldQuery, distance_squared, random,
     valid_position,
 };
@@ -14,6 +14,8 @@ pub struct Person {
     pub uuid: Uuid,
     pub id: i32,
     pub position: [f64; 3],
+    /// Alive and able to hold something.
+    pub present: bool,
 }
 
 /// A mob that the simulation wants to exist. Only the owner of the world can
@@ -480,6 +482,17 @@ pub(crate) fn live(
             }
         }
         MobKind::WanderingTrader if mob.extra.timer > 0 => {
+            mob.extra.timer -= 1;
+            if mob.extra.timer == 0 {
+                out.gone.push(mob.id);
+            }
+        }
+        // Those that nobody took leave with their trader.
+        MobKind::TraderLlama
+            if mob.extra.timer > 0
+                && !mob.extra.tame
+                && !matches!(mob.extra.leash, Some(Leash::Player(_) | Leash::Post(_))) =>
+        {
             mob.extra.timer -= 1;
             if mob.extra.timer == 0 {
                 out.gone.push(mob.id);

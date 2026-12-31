@@ -199,6 +199,26 @@ impl ItemDrops {
         self.synchronize(live, &BTreeSet::from([key]), false)?;
         Ok(true)
     }
+    /// Puts a lying item somewhere else. Returns whether it is there.
+    pub(crate) async fn move_item(
+        self: &Arc<Self>,
+        id: i32,
+        position: [f64; 3],
+        rotation: [f32; 2],
+    ) -> Result<bool> {
+        crate::drop_record::position_chunk(position)?;
+        let mut lease = self.reserve().await?;
+        let live = &mut *lease.live;
+        let Some(item) = live.items.values_mut().find(|item| item.id == id) else {
+            return Ok(false);
+        };
+        item.record.position = position;
+        item.record.rotation = rotation;
+        item.record.on_ground = false;
+        item.dirty = true;
+        self.synchronize(live, &BTreeSet::new(), true)?;
+        Ok(true)
+    }
     /// Removes lying items by entity number.
     pub(crate) async fn remove(self: &Arc<Self>, ids: &BTreeSet<i32>) -> Result<usize> {
         let mut lease = self.reserve().await?;

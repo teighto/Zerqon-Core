@@ -23,8 +23,13 @@ pub(super) async fn all(server: &mut Server, steps: &[(&str, &str)]) {
 
 /// Repeats a question whose answer comes with one of the next ticks.
 pub(super) async fn until(server: &mut Server, command: &str, expected: &str) {
+    until_within(server, 60, command, expected).await;
+}
+
+/// The same for something that chance may put off for long.
+pub(super) async fn until_within(server: &mut Server, seconds: u64, command: &str, expected: &str) {
     let mut last = String::new();
-    timeout(Duration::from_secs(60), async {
+    timeout(Duration::from_secs(seconds), async {
         loop {
             server.command(command);
             // A late answer must not pass for that of the next command.

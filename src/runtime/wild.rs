@@ -8,7 +8,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use zerqon_blocks::StateId;
-use zerqon_entities::Shot;
+use zerqon_entities::{Gift, Shot};
 use zerqon_inventory::{ComponentValue, ItemStack, PotionContents};
 
 impl State {
@@ -152,9 +152,24 @@ impl State {
                 true,
             )?;
         }
-        if self.players.rules.enabled(rules::Rule::MobDrops) {
+        let mut gifts = tasks.gifts;
+        if !self.players.rules.enabled(rules::Rule::MobDrops) {
+            gifts.clear();
+        }
+        let leaves = self.players.rules.enabled(rules::Rule::EntityDrops);
+        let leads = tasks.leads.into_iter();
+        gifts.extend(
+            leads
+                .filter(|(_, lost)| leaves || !lost)
+                .map(|(at, _)| Gift {
+                    position: at,
+                    item: "minecraft:lead",
+                    count: 1,
+                }),
+        );
+        if !gifts.is_empty() {
             let mut records = Vec::new();
-            for gift in tasks.gifts {
+            for gift in gifts {
                 let id = items.item_id(gift.item).ok_or("Unknown item of a mob")?;
                 let stack = ItemStack::new(id, gift.count, Default::default())?;
                 let key = zerqon_world::DropKey::new(Uuid::new_v4());

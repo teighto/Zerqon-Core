@@ -6,6 +6,7 @@ use super::{
 use crate::nbt::Nbt;
 use crate::runtime::rules::Rule;
 use std::cell::Cell;
+use zerqon_entities::Leash;
 
 /// The most copies that one command may split into.
 const MAX_FORKS: usize = 10_000;
@@ -332,11 +333,26 @@ impl State {
                         ..frame.clone()
                     });
                 }
-                // Nobody rides, owns or leads anything on this server yet.
+                ("on", "leasher") => {
+                    let led = frame.entity.as_ref();
+                    let holder = match self.mobs_in(frame.dimension).zip(led) {
+                        Some((mobs, led)) => mobs.leasher(led.id)?,
+                        None => None,
+                    };
+                    if let Some(Leash::Player(uuid) | Leash::Mob(uuid)) = holder {
+                        for entity in find(&uuid.to_string()).await? {
+                            push(Frame {
+                                entity: Some(entity),
+                                ..frame.clone()
+                            });
+                        }
+                    }
+                }
+                // The other relations are not known to commands yet.
                 (
                     "on",
-                    "attacker" | "controller" | "leasher" | "origin" | "owner" | "passengers"
-                    | "target" | "vehicle",
+                    "attacker" | "controller" | "origin" | "owner" | "passengers" | "target"
+                    | "vehicle",
                 ) => {}
                 ("summon", kind) => {
                     let entity = self.summon_at(kind, frame.dimension, frame.xyz).await?;

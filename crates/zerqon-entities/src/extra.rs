@@ -19,6 +19,9 @@ pub struct Extra {
     pub mark: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<Uuid>,
+    /// Who holds its lead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leash: Option<crate::leash::Leash>,
     #[serde(skip_serializing_if = "is_default")]
     pub tame: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -178,6 +181,9 @@ impl Mob {
             MobKind::Llama | MobKind::TraderLlama => {
                 extra.variant = (random(rng) % 4) as i32;
                 extra.mark = 1 + (random(rng) % 3) as i32;
+                if self.kind == MobKind::TraderLlama {
+                    extra.timer = 47_999;
+                }
             }
             MobKind::Parrot => extra.variant = (random(rng) % 5) as i32,
             MobKind::Axolotl => {

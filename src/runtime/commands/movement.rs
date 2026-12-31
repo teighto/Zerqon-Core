@@ -218,12 +218,18 @@ impl State {
                 }
                 return Ok(());
             }
+            if subject.kind == "minecraft:item" {
+                if !drops.move_item(subject.id, xyz, [yaw, pitch]).await? {
+                    return Err(format!("{} is gone", subject.name).into());
+                }
+                return Ok(());
+            }
             drops.disembark(subject.uuid, None).await?;
         }
         let mobs = self
             .mobs_in(dimension)
             .filter(|mobs| mobs.contains(subject.id))
-            .ok_or("Only players, mobs and vehicles can be moved yet")?;
+            .ok_or("This kind of entity cannot be moved yet")?;
         let edit = MobEdit {
             position: Some(xyz),
             rotation: Some([yaw, pitch]),

@@ -66,12 +66,14 @@ struct LiveMobs {
     nests: nests::Nests,
     /// Dragons that fell and still fade.
     fallen: HashSet<i32>,
+    knots: leads::Knots,
 }
 
 mod dragons;
 mod effects;
 mod eggs;
 mod husbandry;
+mod leads;
 mod look;
 mod nests;
 mod projectiles;
@@ -645,6 +647,7 @@ impl Mobs {
                 nests: Default::default(),
                 tasks: Tasks::default(),
                 fallen: Default::default(),
+                knots: Default::default(),
             })),
             serial: tokio::sync::Mutex::new(()),
             explosions: Mutex::new(Vec::new()),
@@ -688,6 +691,7 @@ impl Mobs {
             live.engine.is_empty()
                 && live.arrows.is_empty()
                 && !live.dirty
+                && live.knots.is_empty()
                 && live.visible.values().all(|visible| visible.ids.is_empty())
         };
         let nests = self.nests(tick, &observers)?;
@@ -752,6 +756,8 @@ impl Mobs {
                             uuid: player.uuid,
                             id: player.id,
                             position: player.position.xyz,
+                            present: !player.spectator
+                                && targets.iter().any(|target| target.id == player.id),
                         })
                         .collect(),
                 );
@@ -1024,7 +1030,9 @@ impl Mobs {
                     } else {
                         None
                     };
-                let mut batches = live.batches(&observers, &changes, &data, radius)?;
+                let around = (&*data, &*ids, radius);
+                let mut batches = live.tend_knots(&observers, &view, around, &mut changes)?;
+                batches.extend(live.batches(&observers, &changes, &data, radius)?);
                 batches.extend(arrow_packets);
                 let grazing = husbandry::grass_edits(&view, &live.engine, &changes);
                 let landings: Vec<_> = changes
@@ -1051,6 +1059,7 @@ impl Mobs {
             known.rammed.extend(tasks.rammed);
             known.fallen.extend(tasks.fallen);
             known.touched.extend(tasks.touched);
+            known.leads.extend(tasks.leads);
         }
         if !landings.is_empty() {
             let mut known = self.landings.lock().map_err(|_| "mob lock poisoned")?;
@@ -1442,6 +1451,12 @@ impl Mobs {
     ) -> Result<Reply> {
         let _serial = self.serial.lock().await;
         let stack = inventory.held_stack(hand)?;
+        if self.knot(target)?.is_some() {
+            let click = (hand, stack);
+            return self
+                .use_knot((uuid, player_id), target, click, inventory)
+                .await;
+        }
         let item = match &stack {
             Some(stack) => inventory.item_key(stack)?,
             None => "minecraft:air".to_owned(),
@@ -1451,6 +1466,7 @@ impl Mobs {
             return Ok(Reply::Nothing);
         };
         let sneaking = self.players.is_sneaking(uuid, player_id)?;
+        self.meet(uuid)?;
         let tag = stack
             .as_ref()
             .filter(|_| item == "minecraft:name_tag")
@@ -1464,7 +1480,7 @@ impl Mobs {
             "minecraft:fire_charge" => Some(Igniter::FireCharge),
             _ => None,
         };
-        let (mob_id, capture, animal_action, care, with) = {
+        let (mob_id, capture, animal_action, care, with, tether) = {
             let live = self.live.lock().map_err(|_| "mob lock poisoned")?;
             let Some(mob) = live.engine.get(target) else {
                 return Ok(Reply::Nothing);
@@ -1485,7 +1501,12 @@ impl Mobs {
                 hand == zerqon_inventory::Hand::Main
                     || !matches!(care, Care::Sit | Care::Trade | Care::Mount)
             });
+            let tether = match &tag {
+                Some(_) => None,
+                None => leads::Tether::of(&live.engine, mob, uuid, &item, sneaking),
+            };
             let allowed = care.is_some()
+                || tether.is_some()
                 || animal_action.is_some()
                 || (igniter.is_some() && mob.can_ignite())
                 || capture.is_some()
@@ -1500,9 +1521,13 @@ impl Mobs {
             {
                 return Ok(Reply::Nothing);
             }
-            (mob.uuid, capture, animal_action, care, Being::mob(mob))
+            let with = Being::mob(mob);
+            (mob.uuid, capture, animal_action, care, with, tether)
         };
         drop(gameplay);
+        if let Some(tether) = tether {
+            return self.tether(uuid, tether, (hand, stack), inventory).await;
+        }
         if let Some(care) = care {
             return self
                 .tend(uuid, (target, mob_id, with), care, hand, stack, inventory)
@@ -1876,6 +1901,27 @@ impl LiveMobs {
                         }
                     }
                 }
+                EntityChange::Leash { id, event, lead } => {
+                    let Some(mob) = self.engine.get(*id) else {
+                        continue;
+                    };
+                    if *lead {
+                        let lost = *event == zerqon_entities::LeashEvent::Lost;
+                        self.tasks.leads.push((mob.position, lost));
+                    }
+                    let holder = match mob.extra.leash {
+                        Some(leash) => self.knots.holder(&self.engine, leash),
+                        None => Some(0),
+                    };
+                    if let Some(holder) = holder {
+                        emit(*id, leads::link(*id, holder));
+                    }
+                    if let Some(name) = leads::sound(*event)
+                        && let Some(sound) = mob_sound(mob, name, 1.0, 1.0)
+                    {
+                        emit(*id, sound);
+                    }
+                }
                 EntityChange::Status { id, status } => {
                     emit(*id, entity_packets::entity_event(*id, *status));
                 }
@@ -2196,7 +2242,14 @@ impl LiveMobs {
                 if old.peek() != Some(&mob.id) {
                     let packets = match spawn {
                         Some(packets) => packets,
-                        None => spawn.insert(spawn_packets(mob, data)?),
+                        None => {
+                            let mut packets = spawn_packets(mob, data)?.to_vec();
+                            let leash = mob.extra.leash;
+                            let holder =
+                                leash.and_then(|leash| self.knots.holder(&self.engine, leash));
+                            packets.extend(holder.map(|id| leads::link(mob.id, id).into()));
+                            spawn.insert(packets.into())
+                        }
                     };
                     batch.extend(packets.iter().cloned());
                     batch.extend(bucket_spawns.get(&mob.id).cloned());
@@ -2339,6 +2392,13 @@ pub(crate) struct ChunkView {
     daytime: bool,
 }
 impl ChunkView {
+    /// Whether a lead could be tied here. Unknown for land that is not loaded.
+    fn fence_at(&self, [x, y, z]: [i32; 3]) -> Option<bool> {
+        let chunk = self.chunks.get(&(x.div_euclid(16), z.div_euclid(16)))?;
+        let id = chunk.get_block(x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8)?;
+        let block = self.blocks.state(zerqon_blocks::StateId(id)).ok()?;
+        Some(block.tagged("fences"))
+    }
     fn direct_sky(&self, x: i32, y: i32, z: i32) -> bool {
         let Some(chunk) = self.chunks.get(&(x.div_euclid(16), z.div_euclid(16))) else {
             return false;
@@ -2762,6 +2822,7 @@ mod tests {
                 visible: HashMap::new(),
                 last_head: BTreeMap::new(),
                 fallen: HashSet::new(),
+                knots: Default::default(),
                 arrows: Vec::new(),
                 things: Vec::new(),
                 dirty: false,

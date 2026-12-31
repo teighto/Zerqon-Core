@@ -112,6 +112,15 @@ impl State {
         world: &impl zerqon_entities::WorldQuery,
     ) -> Result<Option<bool>> {
         let dimension = self.dimension_of(uuid);
+        if let Some(mobs) = self.mobs_in(dimension)
+            && let Some(at) = mobs.knot(target)?
+        {
+            let land = self.world_in(dimension).ok_or("World unavailable")?;
+            if !self.forbidden(uuid, land).covers(at) {
+                mobs.strike_knot((uuid, session), at).await?;
+            }
+            return Ok(Some(false));
+        }
         let Some(drops) = self.drops_in(dimension) else {
             return Ok(None);
         };

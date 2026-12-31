@@ -471,6 +471,13 @@ impl State {
                 if let Ok(values) = world.read_blocks(vec![position]).await
                     && let Ok(block) = rules.state(zerqon_blocks::StateId(values[0]))
                 {
+                    if request.hand == zerqon_inventory::Hand::Main
+                        && block.tagged("fences")
+                        && let Some(mobs) = self.mobs_in(dimension)
+                        && mobs.tie_to_post((uuid, entity_id), position).await?
+                    {
+                        return Ok(());
+                    }
                     if block.key().ends_with("_bed") && dimension != Dimension::Overworld {
                         return self.explode_bed(world, position, block).await;
                     }

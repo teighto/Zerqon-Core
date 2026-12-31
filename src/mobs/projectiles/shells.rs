@@ -27,6 +27,8 @@ pub(crate) struct Tasks {
     /// Places where a small fireball may start a fire.
     pub sparks: Vec<[i32; 3]>,
     pub gifts: Vec<zerqon_entities::Gift>,
+    /// Leads that fell down, and whether that is because somebody is gone.
+    pub leads: Vec<(Point, bool)>,
     /// Where the breath of a dragon burns, and whether it was a fireball.
     pub breaths: Vec<(Point, bool)>,
     /// Where a dragon began to die.

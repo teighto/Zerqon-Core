@@ -1,5 +1,5 @@
 //! Shulker boxes and copper chests on a real server.
-use super::commands::{all, until, wait_for};
+use super::commands::{all, until, until_within, wait_for};
 use super::*;
 
 const SOUND: i32 = 119;
@@ -186,8 +186,9 @@ async fn shulker_boxes_carry_their_items_and_copper_chests_keep_them() {
         ],
     )
     .await;
-    until(
+    until_within(
         &mut server,
+        240,
         "execute if block 1 101 3 exposed_copper_chest",
         "Test passed",
     )

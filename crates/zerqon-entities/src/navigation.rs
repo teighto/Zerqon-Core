@@ -429,6 +429,9 @@ pub struct Brain {
     /// Ticks without air.
     #[serde(default)]
     pub breath: u16,
+    /// Where the holder of its lead was a tick ago.
+    #[serde(skip)]
+    pub tether: Option<[f64; 3]>,
     #[serde(default)]
     pub beam: u16,
     #[serde(default)]

@@ -268,6 +268,7 @@ fn a_wolf_is_tamed_follows_and_fights_for_its_owner() {
         uuid: owner,
         id: PLAYER,
         position: [-20.5, 64.0, 0.5],
+        present: true,
     };
     world.set_people(vec![person]);
     let near = player(person.position, true);

@@ -31,14 +31,14 @@ pub(super) async fn places(client: &mut Client, block: [i32; 3], kind: i32) -> i
     panic!("nothing of type {kind} could be placed");
 }
 
-async fn hit(client: &mut Client, target: i32) {
+pub(super) async fn hit(client: &mut Client, target: i32) {
     let mut body = Vec::new();
     put_varint(target, &mut body);
     client.send(1, &body).await;
 }
 
 /// Reads until the entity has disappeared.
-async fn vanishes(client: &mut Client, target: i32) {
+pub(super) async fn vanishes(client: &mut Client, target: i32) {
     let mut ending = Vec::new();
     put_varint(target, &mut ending);
     timeout(Duration::from_secs(10), async {
@@ -54,11 +54,11 @@ async fn vanishes(client: &mut Client, target: i32) {
     .unwrap_or_else(|_| panic!("entity {target} never vanished"));
 }
 
-async fn select(client: &mut Client, slot: i16) {
+pub(super) async fn select(client: &mut Client, slot: i16) {
     client.send(54, &slot.to_be_bytes()).await;
 }
 
-async fn finish(server: Server, client: Client) {
+pub(super) async fn finish(server: Server, client: Client) {
     let mut server = server;
     drop(client);
     server.player_left("Driver").await;

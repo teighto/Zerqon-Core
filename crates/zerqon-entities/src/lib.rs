@@ -11,6 +11,7 @@ mod extra;
 mod husbandry;
 mod kind;
 mod kinds;
+mod leash;
 mod spawning;
 mod wild;
 pub use care::Care;
@@ -63,6 +64,7 @@ pub const VEHICLES: [&str; 27] = [
 ];
 
 pub use kind::{Category, MobKind, Motion, Shot, Temper};
+pub use leash::{Leash, LeashEvent, knot_position};
 pub use navigation::Brain as NavigationState;
 mod physics;
 pub use physics::{
@@ -448,6 +450,13 @@ pub enum EntityChange {
     /// Something that the client draws has changed.
     Look {
         id: i32,
+    },
+    /// A lead was tied or came off.
+    Leash {
+        id: i32,
+        event: LeashEvent,
+        /// Whether the lead falls down as an item.
+        lead: bool,
     },
     /// An event that the client knows by its number.
     Status {
@@ -901,6 +910,7 @@ impl EntityWorld {
             }
         }
         let bodies = self.near_dragons(players);
+        let anchors = self.anchors();
         // Rotate the first opportunity to spend the path budget. Deriving the
         // cursor from the persisted tick keeps snapshot replay deterministic.
         let offset = if self.entities.len() > ROUTES_PER_TICK {
@@ -991,7 +1001,31 @@ impl EntityWorld {
                 despawned.push(mob.id);
                 continue;
             }
+            let mut led = None;
+            if let Some(anchor) = anchors.get(&mob.id) {
+                let brain = self.brains.entry(mob.id).or_default();
+                let lost = match anchor {
+                    Some(anchor) if !dying => match mob.pull(anchor, brain.tether) {
+                        leash::Pull::Broken => Some(LeashEvent::Broken),
+                        pull => {
+                            led = Some((pull, anchor.position));
+                            brain.tether = Some(anchor.position);
+                            None
+                        }
+                    },
+                    _ => Some(LeashEvent::Lost),
+                };
+                if let Some(event) = lost {
+                    mob.extra.leash = None;
+                    changes.push(EntityChange::Leash {
+                        id: mob.id,
+                        event,
+                        lead: true,
+                    });
+                }
+            }
             let keeps = mob.kind.stays()
+                || led.is_some()
                 || mob.extra.persistent
                 || mob.extra.tame
                 || mob.extra.name.is_some()
@@ -1272,7 +1306,7 @@ impl EntityWorld {
             let owner = mob
                 .extra
                 .owner
-                .filter(|_| tame && !quiet)
+                .filter(|_| tame && !quiet && led.is_none())
                 .and_then(|owner| self.people.iter().find(|person| person.uuid == owner))
                 .filter(|person| distance_squared(mob.position, person.position) > 100.0);
             if let Some(owner) = owner
@@ -1563,6 +1597,13 @@ impl EntityWorld {
                     brain.next_path = 0;
                     brain.goal = None;
                 }
+            }
+            if let Some((leash::Pull::Slack, holder)) = led
+                && !panic
+                && !quiet
+                && mob.kind.stays_close()
+            {
+                goal = Some((holder, mob.kind.lead_speed(), 2.0));
             }
             if look.is_none() && !dying {
                 let range = mob.kind.look_distance();
@@ -2104,7 +2145,7 @@ impl EntityWorld {
                 changes.push(change);
             }
         }
-        for id in despawned {
+        for id in self.with_caravan(despawned) {
             if let Ok(change) = self.remove_with_reason(id, RemovalReason::Despawned) {
                 changes.push(change);
             }
